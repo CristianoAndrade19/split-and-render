@@ -5,8 +5,19 @@ import type { AnimationPose, KeyframeTransformState } from '../math/timelineOps'
 import {
   FULLSCREEN_VERTEX_SHADER,
   PASS1_FRAGMENT_SHADER,
+  PASS1_VERTEX_SHADER,
   PASS2_FRAGMENT_SHADER,
 } from './shaders';
+
+function detectWebKitOrIOS(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIOS =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|Android|Edg/i.test(ua);
+  return isIOS || isSafari;
+}
 
 export interface RenderFrameParams {
   source: TexImageSource;
@@ -87,15 +98,20 @@ export class VideoRenderer {
   private fboHeight = 0;
   private lastCurvesSig = '';
 
-  // 2D fallback canvas if direct HTMLVideoElement -> WebGL2 upload throws on certain mobile codecs
-  private fallbackBlitCanvas: HTMLCanvasElement | null = null;
-  private fallbackBlitCtx: CanvasRenderingContext2D | null = null;
+  // Pre-allocated 2D staging canvas: fixes iOS Safari Metal/ANGLE silent black video textures (HEVC/HDR/MOV)
+  private useStagingCanvas: boolean;
+  private maxFboDim: number;
+  private stagingCanvas: HTMLCanvasElement | null = null;
+  private stagingCtx: CanvasRenderingContext2D | null = null;
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
   private p2Locs: Record<string, WebGLUniformLocation | null> = {};
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, options?: { isExport?: boolean }) {
     this.canvas = canvas;
+    this.useStagingCanvas = detectWebKitOrIOS();
+    this.maxFboDim = options?.isExport ? 1920 : this.useStagingCanvas ? 960 : 1280;
+
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -109,7 +125,7 @@ export class VideoRenderer {
     }
     this.gl = gl;
 
-    this.pass1Program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, PASS1_FRAGMENT_SHADER);
+    this.pass1Program = createProgram(gl, PASS1_VERTEX_SHADER, PASS1_FRAGMENT_SHADER);
     this.pass2Program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, PASS2_FRAGMENT_SHADER);
 
     const quadData = new Float32Array([
@@ -263,33 +279,46 @@ export class VideoRenderer {
     return true;
   }
 
+  private ensureStagingCanvas(w: number, h: number): HTMLCanvasElement | null {
+    if (!this.stagingCanvas) {
+      this.stagingCanvas = document.createElement('canvas');
+      this.stagingCtx = this.stagingCanvas.getContext('2d', { alpha: false });
+    }
+    if (!this.stagingCanvas || !this.stagingCtx) return null;
+    if (this.stagingCanvas.width !== w || this.stagingCanvas.height !== h) {
+      this.stagingCanvas.width = w;
+      this.stagingCanvas.height = h;
+    }
+    return this.stagingCanvas;
+  }
+
   private uploadSourceTexture(source: TexImageSource, fboW: number, fboH: number) {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    // Keep UNPACK_FLIP_Y_WEBGL false (Y flip is handled in PASS1_VERTEX_SHADER)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+
+    const isVideoEl =
+      typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
+
+    // On iOS / Safari, always blit video via 2D canvas first so Metal/HEVC/HDR CVPixelBuffers never upload black
+    if (isVideoEl && this.useStagingCanvas) {
+      const stage = this.ensureStagingCanvas(fboW, fboH);
+      if (stage && this.stagingCtx) {
+        this.stagingCtx.drawImage(source, 0, 0, fboW, fboH);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
+        return;
+      }
+    }
+
     try {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     } catch {
-      // Fallback 2D blit for quirky iOS/HEVC video textures
-      if (!this.fallbackBlitCanvas) {
-        this.fallbackBlitCanvas = document.createElement('canvas');
-        this.fallbackBlitCtx = this.fallbackBlitCanvas.getContext('2d');
-      }
-      if (this.fallbackBlitCanvas && this.fallbackBlitCtx) {
-        if (this.fallbackBlitCanvas.width !== fboW || this.fallbackBlitCanvas.height !== fboH) {
-          this.fallbackBlitCanvas.width = fboW;
-          this.fallbackBlitCanvas.height = fboH;
-        }
-        this.fallbackBlitCtx.drawImage(source as CanvasImageSource, 0, 0, fboW, fboH);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          this.fallbackBlitCanvas,
-        );
+      const stage = this.ensureStagingCanvas(fboW, fboH);
+      if (stage && this.stagingCtx) {
+        this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, fboW, fboH);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
       }
     }
   }
@@ -327,9 +356,9 @@ export class VideoRenderer {
     }
 
     const maxDim = Math.max(sourceWidth, sourceHeight);
-    const fboScale = maxDim > 1920 ? 1920 / maxDim : 1;
-    const fboW = Math.max(2, Math.round(sourceWidth * fboScale));
-    const fboH = Math.max(2, Math.round(sourceHeight * fboScale));
+    const fboScale = maxDim > this.maxFboDim ? this.maxFboDim / maxDim : 1;
+    const fboW = Math.max(2, Math.round(sourceWidth * fboScale) & ~1);
+    const fboH = Math.max(2, Math.round(sourceHeight * fboScale) & ~1);
     this.ensurePass1FboSize(fboW, fboH);
 
     this.uploadSourceTexture(source, fboW, fboH);

@@ -152,13 +152,13 @@ function createExportDecoderVideo(): HTMLVideoElement {
   v.preload = 'auto';
   Object.assign(v.style, {
     position: 'fixed',
-    left: '0px',
-    top: '0px',
-    width: '2px',
-    height: '2px',
-    opacity: '0.001',
+    left: '4px',
+    top: '4px',
+    width: '16px',
+    height: '16px',
+    opacity: '0.02',
     pointerEvents: 'none',
-    zIndex: '-1',
+    zIndex: '0',
   });
   document.body.appendChild(v);
   return v;
@@ -568,7 +568,7 @@ async function exportWithWebCodecs(opts: {
   const webglCanvas = document.createElement('canvas');
   webglCanvas.width = width;
   webglCanvas.height = height;
-  const renderer = new VideoRenderer(webglCanvas);
+  const renderer = new VideoRenderer(webglCanvas, { isExport: true });
 
   const hasSubtitles = (project.textClips || []).length > 0;
   let compositeCanvas: HTMLCanvasElement | null = null;
@@ -759,7 +759,7 @@ async function exportWithMediaRecorder(opts: {
   const webglCanvas = document.createElement('canvas');
   webglCanvas.width = width;
   webglCanvas.height = height;
-  const renderer = new VideoRenderer(webglCanvas);
+  const renderer = new VideoRenderer(webglCanvas, { isExport: true });
 
   const compositeCanvas = document.createElement('canvas');
   compositeCanvas.width = width;

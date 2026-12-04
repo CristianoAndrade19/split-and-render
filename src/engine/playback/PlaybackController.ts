@@ -47,16 +47,17 @@ export class PlaybackController {
   constructor() {
     this.domHost = document.createElement('div');
     this.domHost.setAttribute('aria-hidden', 'true');
+    // Keep 16x16 active in viewport (opacity 0.02, zIndex 0 behind header) so iOS WebKit actively decodes frames even in Low Power Mode
     Object.assign(this.domHost.style, {
       position: 'fixed',
-      left: '0px',
-      top: '0px',
-      width: '2px',
-      height: '2px',
-      opacity: '0.001',
+      left: '4px',
+      top: '4px',
+      width: '16px',
+      height: '16px',
+      opacity: '0.02',
       overflow: 'hidden',
       pointerEvents: 'none',
-      zIndex: '-1',
+      zIndex: '0',
     });
     document.body.appendChild(this.domHost);
 
@@ -73,18 +74,20 @@ export class PlaybackController {
     v.setAttribute('webkit-playsinline', 'true');
     v.preload = 'auto';
     v.muted = true;
-    v.style.width = '2px';
-    v.style.height = '2px';
+    v.style.width = '16px';
+    v.style.height = '16px';
+    v.style.objectFit = 'cover';
 
-    // Always re-render canvas the moment the video finishes decoding a frame (fixes black screen!)
+    // Always re-render canvas the moment the video finishes decoding a frame
     const onFrameReady = () => {
-      if (this.activeSlot === slot && !this.isPlaying) {
+      if (this.activeSlot === slot) {
         this.renderCurrentFrame();
       }
     };
     v.addEventListener('loadeddata', onFrameReady);
     v.addEventListener('canplay', onFrameReady);
     v.addEventListener('seeked', onFrameReady);
+    v.addEventListener('timeupdate', onFrameReady);
     return v;
   }
 
@@ -239,7 +242,7 @@ export class PlaybackController {
     this.lastPerfNow = performance.now();
 
     // Synchronously start video & audio elements inside user gesture stack
-    this.syncActiveClipForPlayback(true, true);
+    this.syncActiveClipForPlayback(true);
     this.syncExternalAudioClips(true);
     this.notifyListeners();
 
@@ -281,7 +284,7 @@ export class PlaybackController {
     this.notifyListeners();
 
     if (this.isPlaying) {
-      this.syncActiveClipForPlayback(true, false);
+      this.syncActiveClipForPlayback(true);
       this.syncExternalAudioClips(true);
     } else {
       this.coalescedSeekAndRender(clamped);
@@ -410,7 +413,7 @@ export class PlaybackController {
     }
   }
 
-  private syncActiveClipForPlayback(forceSeek: boolean, fromUserGesture: boolean) {
+  private syncActiveClipForPlayback(forceSeek: boolean) {
     if (!this.project) return;
     const hit = findClipAtTime(this.project.clips, this.currentTime);
     if (!hit) {
@@ -461,7 +464,7 @@ export class PlaybackController {
     }
 
     if (video.paused) {
-      this.safePlayVideo(this.activeSlot, video, !fromUserGesture);
+      this.safePlayVideo(this.activeSlot, video, true);
     }
   }
 
@@ -556,7 +559,7 @@ export class PlaybackController {
       return;
     }
 
-    this.syncActiveClipForPlayback(false, false);
+    this.syncActiveClipForPlayback(false);
     this.syncExternalAudioClips(false);
 
     const updatedHit = findClipAtTime(this.project.clips, this.currentTime);

@@ -1,3 +1,18 @@
+export const PASS1_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_position;
+layout(location = 1) in vec2 a_texCoord;
+
+out vec2 v_uv;
+
+void main() {
+  // Flip Y in shader instead of UNPACK_FLIP_Y_WEBGL (avoids iOS Safari Metal black video bug)
+  v_uv = vec2(a_texCoord.x, 1.0 - a_texCoord.y);
+  gl_Position = vec4(a_position, 0.0, 1.0);
+}
+`;
+
 export const FULLSCREEN_VERTEX_SHADER = `#version 300 es
 precision highp float;
 
