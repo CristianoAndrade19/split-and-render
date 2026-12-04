@@ -3,7 +3,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 const config: CapacitorConfig = {
   appId: 'com.splitandrender.capcutclone',
   appName: 'CapCut Mobile',
-  webDir: 'dist',
+  webDir: 'docs',
   backgroundColor: '#000000',
   server: {
     androidScheme: 'https',

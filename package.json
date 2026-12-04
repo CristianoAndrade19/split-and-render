@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "cap:sync": "npx cap sync",
-    "deploy": "npm run build && gh-pages -d dist -t"
+    "deploy": "npm run build && gh-pages -d docs -t"
   },
   "dependencies": {
     "@capacitor/core": "^7.4.0",
