@@ -1,0 +1,162 @@
+import React, { useState } from 'react';
+import { ArrowUp, Check, ChevronDown, Loader2, X } from 'lucide-react';
+import { getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import type { PlaybackController } from '../../engine/playback/PlaybackController';
+import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
+import { ExportSettingsPopover } from './ExportSettingsPopover';
+
+interface TopBarProps {
+  playback: PlaybackController;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
+  const project = useEditorStore(getActiveProjectFromStore);
+  const saveStatus = useEditorStore((s) => s.saveStatus);
+  const saveProjectNow = useEditorStore((s) => s.saveProjectNow);
+  const closeProject = useEditorStore((s) => s.closeProject);
+  const setExportSettings = useEditorStore((s) => s.setExportSettings);
+  const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
+  const showToast = useEditorStore((s) => s.showToast);
+
+  const [showPopover, setShowPopover] = useState(false);
+
+  if (!project) return null;
+  const totalDuration = getTotalTimelineDuration(project.clips);
+
+  const handleClose = async () => {
+    playback.pause();
+    const thumb = playback.captureThumbnailDataUrl();
+    await closeProject(thumb);
+  };
+
+  const handleManualSave = async () => {
+    const thumb = playback.captureThumbnailDataUrl();
+    await saveProjectNow(thumb);
+    showToast('Projeto salvo no dispositivo');
+  };
+
+  const handleStartExport = () => {
+    if (project.clips.length === 0) {
+      showToast('Adicione um vídeo antes de exportar');
+      return;
+    }
+    playback.pause();
+    setShowPopover(false);
+    setShowExportModal(true);
+  };
+
+  return (
+    <header
+      style={{
+        height: 48,
+        padding: '0 10px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        background: '#000000',
+        position: 'relative',
+        flexShrink: 0,
+      }}
+    >
+      {/* Left: Close + Save Pill */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <button
+          type="button"
+          data-testid="close-project-btn"
+          className="cc-icon-btn"
+          onClick={handleClose}
+          aria-label="Voltar aos projetos"
+        >
+          <X size={21} />
+        </button>
+
+        <button
+          type="button"
+          data-testid="save-project-btn"
+          onClick={handleManualSave}
+          style={{
+            background: '#151518',
+            border: '1px solid rgba(255,255,255,0.08)',
+            borderRadius: 999,
+            padding: '4px 10px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            color: saveStatus === 'saved' ? '#9ca3af' : '#00E5DF',
+            fontSize: 11,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          {saveStatus === 'saving' ? (
+            <>
+              <Loader2 size={12} className="animate-spin" />
+              <span>Salvando</span>
+            </>
+          ) : (
+            <>
+              <Check size={12} color="#00E5DF" />
+              <span>Salvo</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Right: Resolution Pill + Export Button */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <button
+          type="button"
+          data-testid="export-settings-btn"
+          onClick={() => setShowPopover((v) => !v)}
+          className="tabular-nums"
+          style={{
+            background: '#19191d',
+            border: '1px solid rgba(255,255,255,0.1)',
+            borderRadius: 999,
+            padding: '5px 10px',
+            color: '#ffffff',
+            fontSize: 12,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            cursor: 'pointer',
+          }}
+        >
+          <span>{project.exportSettings.resolution.toUpperCase()}</span>
+          <span style={{ color: '#6b7280', fontSize: 10 }}>·</span>
+          <span style={{ color: '#00E5DF' }}>{project.exportSettings.fps}</span>
+          <ChevronDown size={13} color="#9ca3af" />
+        </button>
+
+        <button
+          type="button"
+          data-testid="export-btn"
+          className="cc-btn-cyan"
+          onClick={handleStartExport}
+          style={{
+            width: 34,
+            height: 32,
+            borderRadius: 8,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          title="Exportar vídeo MP4"
+          aria-label="Exportar vídeo"
+        >
+          <ArrowUp size={18} strokeWidth={2.8} />
+        </button>
+      </div>
+
+      {showPopover && (
+        <ExportSettingsPopover
+          settings={project.exportSettings}
+          totalDuration={totalDuration}
+          onChange={setExportSettings}
+          onClose={() => setShowPopover(false)}
+        />
+      )}
+    </header>
+  );
+};

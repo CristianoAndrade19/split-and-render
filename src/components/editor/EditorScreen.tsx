@@ -1,0 +1,138 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
+import { getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { PlaybackController } from '../../engine/playback/PlaybackController';
+import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
+import { formatTimePrecise } from '../../utils/format';
+import { AdjustPanel } from './AdjustPanel';
+import { AnimationPanel } from './AnimationPanel';
+import { ClipToolsBar } from './ClipToolsBar';
+import { ExportModal } from './ExportModal';
+import { PreviewStage } from './PreviewStage';
+import { Timeline } from './Timeline';
+import { TopBar } from './TopBar';
+
+export const EditorScreen: React.FC = () => {
+  const project = useEditorStore(getActiveProjectFromStore);
+  const undoStackLen = useEditorStore((s) => s.undoStack.length);
+  const redoStackLen = useEditorStore((s) => s.redoStack.length);
+  const isFullscreenPreview = useEditorStore((s) => s.isFullscreenPreview);
+  const setIsFullscreenPreview = useEditorStore((s) => s.setIsFullscreenPreview);
+  const undo = useEditorStore((s) => s.undo);
+  const redo = useEditorStore((s) => s.redo);
+
+  const playback = useMemo(() => new PlaybackController(), []);
+  const [timeSec, setTimeSec] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  useEffect(() => {
+    const unsub = playback.subscribe((t, playing) => {
+      setTimeSec(t);
+      setIsPlaying(playing);
+    });
+    return () => {
+      unsub();
+      playback.dispose();
+    };
+  }, [playback]);
+
+  if (!project) return null;
+  const totalDuration = getTotalTimelineDuration(project.clips);
+
+  return (
+    <div
+      data-testid="editor-screen"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+        background: '#000000',
+        position: 'relative',
+      }}
+    >
+      {!isFullscreenPreview && <TopBar playback={playback} />}
+
+      <PreviewStage playback={playback} />
+
+      {/* Transport Bar */}
+      <div
+        style={{
+          height: 42,
+          padding: '0 12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          background: '#000000',
+          borderTop: '1px solid rgba(255,255,255,0.05)',
+          flexShrink: 0,
+        }}
+      >
+        <div
+          className="tabular-nums"
+          style={{ fontSize: 11, fontWeight: 600, color: '#9ca3af', minWidth: 94 }}
+        >
+          <span style={{ color: '#ffffff' }}>{formatTimePrecise(timeSec)}</span>
+          <span> / {formatTimePrecise(totalDuration)}</span>
+        </div>
+
+        <button
+          type="button"
+          data-testid="play-pause-btn"
+          className="cc-icon-btn"
+          onClick={() => playback.togglePlay()}
+          style={{
+            width: 34,
+            height: 34,
+            borderRadius: '50%',
+            background: 'rgba(255,255,255,0.08)',
+          }}
+          aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+        >
+          {isPlaying ? <Pause size={17} fill="#ffffff" /> : <Play size={17} fill="#ffffff" />}
+        </button>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 94, justifyContent: 'flex-end' }}>
+          <button
+            type="button"
+            data-testid="undo-btn"
+            className="cc-icon-btn"
+            disabled={undoStackLen === 0}
+            onClick={undo}
+            aria-label="Desfazer"
+          >
+            <Undo2 size={17} />
+          </button>
+          <button
+            type="button"
+            data-testid="redo-btn"
+            className="cc-icon-btn"
+            disabled={redoStackLen === 0}
+            onClick={redo}
+            aria-label="Refazer"
+          >
+            <Redo2 size={17} />
+          </button>
+          <button
+            type="button"
+            className="cc-icon-btn"
+            onClick={() => setIsFullscreenPreview(!isFullscreenPreview)}
+            aria-label="Tela cheia"
+          >
+            <Maximize2 size={16} />
+          </button>
+        </div>
+      </div>
+
+      {!isFullscreenPreview && (
+        <>
+          <Timeline playback={playback} />
+          <AdjustPanel />
+          <AnimationPanel playback={playback} />
+          <ClipToolsBar playback={playback} />
+        </>
+      )}
+
+      <ExportModal />
+    </div>
+  );
+};

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#000000" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="CapCut" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>CapCut</title>
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <style>
+      @keyframes ccBootHint {
+        0%, 85% { opacity: 0; }
+        100% { opacity: 1; }
+      }
+      .cc-boot-hint {
+        opacity: 0;
+        animation: ccBootHint 2.2s ease forwards;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+        color: #e5e7eb;
+        background: #000000;
+      }
+    </style>
+    <script type="module" crossorigin src="./assets/index-CSb_cKeg.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BirFconv.css">
+  </head>
+  <body style="background:#000000;color:#ffffff;margin:0" class="bg-black text-white antialiased overflow-hidden select-none">
+    <div id="root">
+      <div class="cc-boot-hint">
+        <div style="color:#00E5DF;font-weight:800;font-size:18px;margin-bottom:10px;">
+          CapCut Mobile
+        </div>
+        <div style="max-width:340px;font-size:13px;line-height:1.5;color:#9ca3af;">
+          Se esta tela permanecer aqui, o GitHub Pages está servindo os arquivos crus da branch
+          <b>main</b> em vez da versão compilada. No repositório do GitHub, abra
+          <b>Settings → Pages</b> e mude <b>Source</b> para <b>GitHub Actions</b> (ou selecione a
+          branch <b>gh-pages</b>).
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
