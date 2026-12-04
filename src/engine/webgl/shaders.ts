@@ -274,7 +274,15 @@ uniform float u_videoAspect;
 uniform float u_canvasAspect;
 uniform int u_rotation; // 0, 1(90), 2(180), 3(270)
 uniform int u_mirrorH;
+uniform int u_mirrorV;
 uniform int u_scaleMode; // 0=fit, 1=fill
+
+// Recortar & Rotacao fina + Keyframes Zoom/Pan (estilo Vegas)
+uniform vec4 u_cropRect; // x=left, y=top, z=right, w=bottom (0..0.45)
+uniform float u_fineRotRad;
+uniform float u_kfZoom;
+uniform vec2 u_kfPan;
+uniform int u_effectPreset; // 0=none, 1=cinema-glow, 2=retro-vhs, 3=rgb-glitch, 4=blur-dream, 5=noir-grain
 
 // Animacao entrada/saida
 uniform float u_animScale;
@@ -301,14 +309,29 @@ float hash12(vec2 p) {
 }
 
 vec2 mapCanvasToVideoUv(vec2 canvasUv) {
-  // Translacao e escala da animacao centradas no canvas
-  vec2 p = canvasUv - 0.5 - u_animTranslate;
-  p /= max(0.05, u_animScale);
+  // Translacao e escala da animacao + Keyframe Zoom/Pan centrados no canvas
+  float totalScale = max(0.05, u_animScale * max(0.1, u_kfZoom));
+  vec2 p = canvasUv - 0.5 - u_animTranslate - u_kfPan;
+  p /= totalScale;
 
-  // Aspecto efetivo apos rotacao
+  // Rotacao fina (Recortar + Keyframe) corrigida pelo aspecto do canvas
+  if (abs(u_fineRotRad) > 0.0005) {
+    float c = cos(-u_fineRotRad);
+    float s = sin(-u_fineRotRad);
+    vec2 pa = vec2(p.x * u_canvasAspect, p.y);
+    pa = vec2(pa.x * c - pa.y * s, pa.x * s + pa.y * c);
+    p = vec2(pa.x / max(0.01, u_canvasAspect), pa.y);
+  }
+
+  // Dimensoes efetivas da janela recortada
+  float cropW = max(0.05, 1.0 - u_cropRect.x - u_cropRect.z);
+  float cropH = max(0.05, 1.0 - u_cropRect.y - u_cropRect.w);
+  float croppedVideoAspect = u_videoAspect * (cropW / cropH);
+
+  // Aspecto efetivo apos rotacao de 90/270 graus
   float effVideoAspect = (u_rotation == 1 || u_rotation == 3)
-    ? (1.0 / max(0.01, u_videoAspect))
-    : u_videoAspect;
+    ? (1.0 / max(0.01, croppedVideoAspect))
+    : croppedVideoAspect;
 
   vec2 fitScale;
   if (u_scaleMode == 0) {
@@ -332,6 +355,9 @@ vec2 mapCanvasToVideoUv(vec2 canvasUv) {
   if (u_mirrorH == 1) {
     uv.x = 1.0 - uv.x;
   }
+  if (u_mirrorV == 1) {
+    uv.y = 1.0 - uv.y;
+  }
 
   if (u_rotation == 1) {
     uv = vec2(uv.y, 1.0 - uv.x);
@@ -341,7 +367,15 @@ vec2 mapCanvasToVideoUv(vec2 canvasUv) {
     uv = vec2(1.0 - uv.y, uv.x);
   }
 
-  return uv;
+  // Rejeita fora do quadro recortado antes de remapear para o sub-retangulo
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    return vec2(-1.0);
+  }
+
+  // Mapeia [0..1] para a area recortada [left..1-right] x [bottom..1-top]
+  float mappedX = u_cropRect.x + uv.x * cropW;
+  float mappedY = u_cropRect.w + uv.y * cropH;
+  return vec2(mappedX, mappedY);
 }
 
 vec3 sampleVideoSafe(vec2 uv) {
@@ -356,11 +390,21 @@ void main() {
     return;
   }
 
+  // Efeito Glitch RGB (deslocamento horizontal animado por faixas)
+  if (u_bypassAdjust == 0 && u_effectPreset == 3) {
+    float band = floor(v_uv.y * 24.0);
+    float rnd = hash12(vec2(band, floor(u_time * 12.0)));
+    if (rnd > 0.72) {
+      uv.x = clamp(uv.x + (rnd - 0.85) * 0.08, 0.001, 0.999);
+    }
+  }
+
   vec3 col = sampleVideoSafe(uv);
 
-  // Desfoque de animacao (Blur In / Blur Out)
-  if (u_animBlur > 0.005) {
-    float r = u_animBlur * 10.0;
+  // Desfoque de animacao ou efeito Sonho Desfocado
+  float totalBlur = max(u_animBlur, (u_bypassAdjust == 0 && u_effectPreset == 4) ? 0.42 : 0.0);
+  if (totalBlur > 0.005) {
+    float r = totalBlur * 10.0;
     vec3 acc = col * 0.2;
     acc += sampleVideoSafe(uv + vec2(r, 0.0) * u_texelSize) * 0.1;
     acc += sampleVideoSafe(uv - vec2(r, 0.0) * u_texelSize) * 0.1;
@@ -374,6 +418,41 @@ void main() {
   }
 
   if (u_bypassAdjust == 0) {
+    // Efeito Brilho Cinema (bloom suave em altas-luzes)
+    if (u_effectPreset == 1) {
+      vec2 stepGlow = u_texelSize * 7.0;
+      vec3 glow = (
+        sampleVideoSafe(uv + vec2(stepGlow.x, 0.0)) +
+        sampleVideoSafe(uv - vec2(stepGlow.x, 0.0)) +
+        sampleVideoSafe(uv + vec2(0.0, stepGlow.y)) +
+        sampleVideoSafe(uv - vec2(0.0, stepGlow.y))
+      ) * 0.25;
+      vec3 bright = max(vec3(0.0), glow - 0.58);
+      col = clamp(col + bright * 0.65, 0.0, 1.0);
+    }
+
+    // Efeito VHS Retro (scanlines + crominancia deslocada)
+    if (u_effectPreset == 2) {
+      float shiftX = 0.005 + 0.002 * sin(u_time * 9.0);
+      col.r = sampleVideoSafe(uv + vec2(shiftX, 0.0)).r;
+      col.b = sampleVideoSafe(uv - vec2(shiftX, 0.0)).b;
+      float scan = 0.94 + 0.06 * sin(gl_FragCoord.y * 1.4);
+      col *= scan;
+    }
+
+    // Efeito Glitch RGB separacao de canais
+    if (u_effectPreset == 3) {
+      float gShift = 0.012 * (0.5 + 0.5 * sin(u_time * 18.0));
+      col.r = sampleVideoSafe(uv + vec2(gShift, 0.0)).r;
+      col.b = sampleVideoSafe(uv - vec2(gShift, 0.0)).b;
+    }
+
+    // Efeito Noir Granulado
+    if (u_effectPreset == 5) {
+      float l = dot(col, LUMA_W);
+      col = vec3(clamp((l - 0.48) * 1.35 + 0.48, 0.0, 1.0));
+    }
+
     // Aberracao Cromatica radial nas bordas
     if (u_aberration > 0.005) {
       vec2 radial = v_uv - 0.5;
@@ -421,11 +500,12 @@ void main() {
     }
 
     // Granulacao organica animada
-    if (u_grain > 0.005) {
+    float effGrain = max(u_grain, u_effectPreset == 5 ? 0.35 : (u_effectPreset == 2 ? 0.22 : 0.0));
+    if (effGrain > 0.005) {
       float n = hash12(floor(gl_FragCoord.xy * 0.75) + fract(u_time * 37.0) * 100.0) - 0.5;
       float l = dot(col, LUMA_W);
       float grainMask = 0.5 + 0.5 * (1.0 - l);
-      col = clamp(col + n * u_grain * 0.22 * grainMask, 0.0, 1.0);
+      col = clamp(col + n * effGrain * 0.22 * grainMask, 0.0, 1.0);
     }
   }
 

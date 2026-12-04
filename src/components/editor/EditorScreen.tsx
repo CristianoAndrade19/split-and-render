@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
-import { getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatTimePrecise } from '../../utils/format';
 import { AdjustPanel } from './AdjustPanel';
 import { AnimationPanel } from './AnimationPanel';
+import { AudioTextEffectPanels } from './AudioTextEffectPanels';
 import { ClipToolsBar } from './ClipToolsBar';
+import { CropTransformPanel } from './CropTransformPanel';
 import { ExportModal } from './ExportModal';
+import { KeyframeZoomPanel } from './KeyframeZoomPanel';
 import { PreviewStage } from './PreviewStage';
 import { Timeline } from './Timeline';
 import { TopBar } from './TopBar';
@@ -37,7 +40,7 @@ export const EditorScreen: React.FC = () => {
   }, [playback]);
 
   if (!project) return null;
-  const totalDuration = getTotalTimelineDuration(project.clips);
+  const totalDuration = getTotalProjectDuration(project);
 
   return (
     <div
@@ -57,7 +60,7 @@ export const EditorScreen: React.FC = () => {
       {/* Transport Bar */}
       <div
         style={{
-          height: 42,
+          height: 40,
           padding: '0 12px',
           display: 'flex',
           alignItems: 'center',
@@ -128,6 +131,9 @@ export const EditorScreen: React.FC = () => {
           <Timeline playback={playback} />
           <AdjustPanel />
           <AnimationPanel playback={playback} />
+          <KeyframeZoomPanel playback={playback} />
+          <CropTransformPanel />
+          <AudioTextEffectPanels playback={playback} />
           <ClipToolsBar playback={playback} />
         </>
       )}

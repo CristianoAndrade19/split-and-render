@@ -3,13 +3,22 @@ import {
   cloneAdjustments,
   createDefaultAdjustments,
 } from '../constants/adjustments';
-import { extractMediaMetadataAndThumbnails } from '../engine/media/thumbnailExtractor';
 import {
+  extractAudioMetadataAndWaveform,
+  extractThumbnailsProgressive,
+  extractVideoMetadataFast,
+} from '../engine/media/thumbnailExtractor';
+import {
+  createDefaultCrop,
   getClipDuration,
-  getTotalTimelineDuration,
+  getTotalProjectDuration,
   recomputeTimelineStarts,
+  splitAudioClipAtTime,
   splitClipAtPlayhead,
+  trimAudioClipFromSnapshot,
   trimClipEdge,
+  trimClipFromSnapshot,
+  trimOverlaySpan,
 } from '../engine/math/timelineOps';
 import {
   dbDeleteProjectAndOrphanMedia,
@@ -17,17 +26,25 @@ import {
   dbLoadAllProjects,
   dbSaveMediaAsset,
   dbSaveProject,
+  dbUpdateMediaThumbnails,
 } from '../storage/projectDb';
 import type {
   ActiveDrawer,
   AdjustToolKey,
+  AdjustmentLayerClip,
   AspectRatioOption,
+  AudioTrackClip,
   ClipAdjustments,
   ClipAnimation,
+  ClipCrop,
+  EffectPresetId,
   ExportSettings,
   MediaAsset,
   Project,
+  SelectedLayer,
+  TextOverlayClip,
   TimelineClip,
+  TransformKeyframe,
 } from '../types/editor';
 
 function makeId(prefix = 'id'): string {
@@ -46,6 +63,9 @@ function createEmptyProject(name: string): Project {
     updatedAt: now,
     aspectRatio: 'original',
     clips: [],
+    adjustmentClips: [],
+    audioClips: [],
+    textClips: [],
     globalAdjustments: createDefaultAdjustments(),
     hasGlobalAdjustmentLayer: false,
     globalMuted: false,
@@ -66,9 +86,10 @@ interface EditorState {
   mediaMap: Record<string, MediaAsset>;
   activeProjectId: string | null;
   selectedClipId: string | null;
+  selectedLayer: SelectedLayer;
   activeDrawer: ActiveDrawer;
   activeAdjustTool: AdjustToolKey;
-  adjustTarget: 'clip' | 'global';
+  adjustTarget: 'clip' | 'global' | 'layer';
   pxPerSec: number;
   saveStatus: SaveStatus;
   undoStack: Project[];
@@ -89,6 +110,7 @@ interface EditorState {
   createProjectWithSampleClips: () => Promise<void>;
   addMediaFilesToActiveProject: (files: File[]) => Promise<void>;
   addSampleUrlsToActiveProject: (samples: { name: string; url: string }[]) => Promise<void>;
+  addAudioFilesToActiveProject: (files: File[], startTimeSec: number) => Promise<void>;
   openProject: (projectId: string) => void;
   closeProject: (thumbnailDataUrl?: string) => Promise<void>;
   renameProject: (projectId: string, name: string) => Promise<void>;
@@ -98,25 +120,81 @@ interface EditorState {
 
   // Selection & UI
   selectClip: (clipId: string | null) => void;
-  setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global') => void;
+  selectLayer: (layer: SelectedLayer) => void;
+  setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global' | 'layer') => void;
   setActiveAdjustTool: (tool: AdjustToolKey) => void;
-  setAdjustTarget: (target: 'clip' | 'global') => void;
+  setAdjustTarget: (target: 'clip' | 'global' | 'layer') => void;
   setPxPerSec: (pxPerSec: number) => void;
 
-  // Timeline editing
+  // Video Timeline editing
   splitAtTime: (playheadSec: number) => { split: boolean; newClipId?: string };
   trimClip: (clipId: string, edge: 'start' | 'end', deltaSec: number, commitHistory?: boolean) => void;
+  trimClipAbsolute: (
+    clipId: string,
+    edge: 'start' | 'end',
+    initialTrimStart: number,
+    initialTrimEnd: number,
+    totalDeltaSec: number,
+  ) => void;
   commitHistorySnapshot: (beforeProject?: Project) => void;
   deleteSelectedClip: () => void;
   duplicateSelectedClip: () => void;
   toggleClipMirror: (clipId: string) => void;
+  toggleClipMirrorV: (clipId: string) => void;
   rotateClip: (clipId: string) => void;
   toggleClipScaleMode: (clipId: string) => void;
+  updateClipCrop: (clipId: string, patch: Partial<ClipCrop>, commit?: boolean) => void;
+  upsertClipKeyframe: (clipId: string, kf: Omit<TransformKeyframe, 'id'> & { id?: string }) => void;
+  deleteClipKeyframe: (clipId: string, kfId: string) => void;
   setClipSpeed: (clipId: string, speed: number, commit?: boolean) => void;
   setClipVolume: (clipId: string, volume: number, commit?: boolean) => void;
   toggleGlobalMuted: () => void;
   setAspectRatio: (ratio: AspectRatioOption) => void;
   setExportSettings: (patch: Partial<ExportSettings>) => void;
+
+  // Adjustment / Effect Layer clips
+  addAdjustmentLayerAt: (timeSec: number, effectPreset?: EffectPresetId, openAdjust?: boolean) => void;
+  updateAdjustmentClip: (
+    id: string,
+    patch: Partial<Omit<AdjustmentLayerClip, 'id'>>,
+    commit?: boolean,
+  ) => void;
+  trimAdjustmentClipAbsolute: (
+    id: string,
+    edge: 'start' | 'end',
+    initialStart: number,
+    initialDuration: number,
+    totalDeltaSec: number,
+  ) => void;
+  moveAdjustmentClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  deleteAdjustmentClip: (id: string) => void;
+
+  // Audio Layer clips
+  updateAudioClip: (id: string, patch: Partial<Omit<AudioTrackClip, 'id'>>, commit?: boolean) => void;
+  trimAudioClipAbsolute: (
+    id: string,
+    edge: 'start' | 'end',
+    initialStart: number,
+    initialTrimStart: number,
+    initialTrimEnd: number,
+    totalDeltaSec: number,
+  ) => void;
+  moveAudioClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  splitSelectedAudioAtTime: (playheadSec: number) => void;
+  deleteAudioClip: (id: string) => void;
+
+  // Text / Subtitles Layer clips
+  addTextClipAt: (timeSec: number, initialText?: string) => void;
+  updateTextClip: (id: string, patch: Partial<Omit<TextOverlayClip, 'id'>>, commit?: boolean) => void;
+  trimTextClipAbsolute: (
+    id: string,
+    edge: 'start' | 'end',
+    initialStart: number,
+    initialDuration: number,
+    totalDeltaSec: number,
+  ) => void;
+  moveTextClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  deleteTextClip: (id: string) => void;
 
   // Adjustments & Animations
   updateAdjustments: (
@@ -175,22 +253,75 @@ function replaceActiveProject(
   };
 }
 
-async function importBlobAsMediaAsset(name: string, blob: Blob): Promise<MediaAsset> {
+/**
+ * Instant video import (< 250ms even for large/long files):
+ * 1) Reads only metadata immediately so editor opens right away.
+ * 2) Extracts lightweight thumbnails & persists to IndexedDB asynchronously in background.
+ */
+async function importVideoFast(
+  name: string,
+  blob: Blob,
+  onBackgroundThumbs: (mediaId: string, thumbnails: string[]) => void,
+): Promise<MediaAsset> {
   const id = makeId('media');
   const objectUrl = URL.createObjectURL(blob);
-  const info = await extractMediaMetadataAndThumbnails(objectUrl, 10);
+  const meta = await extractVideoMetadataFast(objectUrl);
+
   const asset: MediaAsset = {
     id,
+    kind: 'video',
+    name,
+    blob,
+    objectUrl,
+    duration: meta.duration,
+    width: meta.width,
+    height: meta.height,
+    sizeBytes: blob.size,
+    thumbnails: [],
+  };
+
+  // Persist asset in background without blocking the UI
+  void dbSaveMediaAsset(asset).catch(() => {});
+
+  // Extract thumbnails progressively in background so long/heavy videos never stall import
+  const frameCount = meta.duration > 30 ? 8 : 6;
+  void extractThumbnailsProgressive(
+    objectUrl,
+    meta.duration,
+    meta.width,
+    meta.height,
+    (thumbs) => {
+      onBackgroundThumbs(id, thumbs);
+    },
+    frameCount,
+  ).then((finalThumbs) => {
+    if (finalThumbs.length > 0) {
+      onBackgroundThumbs(id, finalThumbs);
+      void dbUpdateMediaThumbnails(id, finalThumbs);
+    }
+  });
+
+  return asset;
+}
+
+async function importAudioFast(name: string, blob: Blob): Promise<MediaAsset> {
+  const id = makeId('audio');
+  const objectUrl = URL.createObjectURL(blob);
+  const info = await extractAudioMetadataAndWaveform(blob, objectUrl);
+  const asset: MediaAsset = {
+    id,
+    kind: 'audio',
     name,
     blob,
     objectUrl,
     duration: info.duration,
-    width: info.width,
-    height: info.height,
+    width: 0,
+    height: 0,
     sizeBytes: blob.size,
-    thumbnails: info.thumbnails,
+    thumbnails: [],
+    waveform: info.waveform,
   };
-  await dbSaveMediaAsset(asset);
+  void dbSaveMediaAsset(asset).catch(() => {});
   return asset;
 }
 
@@ -207,8 +338,11 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
     volume: 1,
     muted: false,
     mirrorH: false,
+    mirrorV: false,
     rotation: 0,
     scaleMode: 'fit',
+    crop: createDefaultCrop(),
+    keyframes: [],
     adjustments: createDefaultAdjustments(),
     animation: {
       inType: 'none',
@@ -219,622 +353,1177 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
   };
 }
 
-export const useEditorStore = create<EditorState>((set, get) => ({
-  initialized: false,
-  projects: [],
-  mediaMap: {},
-  activeProjectId: null,
-  selectedClipId: null,
-  activeDrawer: null,
-  activeAdjustTool: 'brightness',
-  adjustTarget: 'clip',
-  pxPerSec: 64,
-  saveStatus: 'saved',
-  undoStack: [],
-  redoStack: [],
-  showMediaPicker: false,
-  showExportModal: false,
-  isFullscreenPreview: false,
-  toastMessage: null,
+export const useEditorStore = create<EditorState>((set, get) => {
+  const handleBackgroundThumbs = (mediaId: string, thumbnails: string[]) => {
+    set((state) => {
+      const existing = state.mediaMap[mediaId];
+      if (!existing) return state;
+      const updatedAsset: MediaAsset = { ...existing, thumbnails };
+      const nextMediaMap = { ...state.mediaMap, [mediaId]: updatedAsset };
+      // Also backfill project thumbnail if missing
+      const firstThumb = thumbnails[0];
+      const nextProjects = firstThumb
+        ? state.projects.map((p) =>
+            !p.thumbnailDataUrl && p.clips.some((c) => c.mediaId === mediaId)
+              ? { ...p, thumbnailDataUrl: firstThumb }
+              : p,
+          )
+        : state.projects;
+      return { mediaMap: nextMediaMap, projects: nextProjects };
+    });
+  };
 
-  initStore: async () => {
-    if (get().initialized) return;
-    try {
-      const [projects, mediaMap] = await Promise.all([
-        dbLoadAllProjects(),
-        dbLoadAllMediaAssets(),
-      ]);
-      set({ projects, mediaMap, initialized: true });
-    } catch {
-      set({ initialized: true });
-    }
-  },
+  return {
+    initialized: false,
+    projects: [],
+    mediaMap: {},
+    activeProjectId: null,
+    selectedClipId: null,
+    selectedLayer: null,
+    activeDrawer: null,
+    activeAdjustTool: 'brightness',
+    adjustTarget: 'clip',
+    pxPerSec: 64,
+    saveStatus: 'saved',
+    undoStack: [],
+    redoStack: [],
+    showMediaPicker: false,
+    showExportModal: false,
+    isFullscreenPreview: false,
+    toastMessage: null,
 
-  showToast: (msg: string) => {
-    if (toastTimer !== null) clearTimeout(toastTimer);
-    set({ toastMessage: msg });
-    toastTimer = window.setTimeout(() => {
-      set({ toastMessage: null });
-    }, 2400);
-  },
-
-  setShowMediaPicker: (open) => set({ showMediaPicker: open }),
-  setShowExportModal: (open) => set({ showExportModal: open }),
-  setIsFullscreenPreview: (fs) => set({ isFullscreenPreview: fs }),
-
-  createProjectWithFiles: async (files, projectName) => {
-    if (files.length === 0) return;
-    const assets: MediaAsset[] = [];
-    for (const file of files) {
-      const asset = await importBlobAsMediaAsset(file.name.replace(/\.[^.]+$/, ''), file);
-      assets.push(asset);
-    }
-    const newMediaMap = { ...get().mediaMap };
-    for (const a of assets) newMediaMap[a.id] = a;
-
-    const projNumber = get().projects.length + 1;
-    const proj = createEmptyProject(projectName || `Projeto ${projNumber.toString().padStart(2, '0')}`);
-    proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
-    proj.thumbnailDataUrl = assets[0]?.thumbnails[0];
-
-    await dbSaveProject(proj);
-
-    set((state) => ({
-      mediaMap: newMediaMap,
-      projects: [proj, ...state.projects],
-      activeProjectId: proj.id,
-      selectedClipId: proj.clips[0]?.id ?? null,
-      activeDrawer: null,
-      undoStack: [],
-      redoStack: [],
-      saveStatus: 'saved',
-      showMediaPicker: false,
-    }));
-  },
-
-  createProjectWithSampleClips: async () => {
-    const base = import.meta.env.BASE_URL;
-    const samples = [
-      { name: 'Cena Urbana 1080p60', url: `${base}samples/cena-urbana-1080p60.mp4` },
-      { name: 'Cores Retrato 1080p60', url: `${base}samples/cores-retrato-1080p60.mp4` },
-    ];
-    const assets: MediaAsset[] = [];
-    for (const s of samples) {
-      const resp = await fetch(s.url);
-      if (!resp.ok) {
-        throw new Error(`Falha ao carregar vídeo de exemplo (${resp.status}).`);
+    initStore: async () => {
+      if (get().initialized) return;
+      try {
+        const [projects, mediaMap] = await Promise.all([
+          dbLoadAllProjects(),
+          dbLoadAllMediaAssets(),
+        ]);
+        set({ projects, mediaMap, initialized: true });
+      } catch {
+        set({ initialized: true });
       }
-      const blob = await resp.blob();
-      assets.push(await importBlobAsMediaAsset(s.name, blob));
-    }
-    const newMediaMap = { ...get().mediaMap };
-    for (const a of assets) newMediaMap[a.id] = a;
+    },
 
-    const projNumber = get().projects.length + 1;
-    const proj = createEmptyProject(`Projeto Demo ${projNumber.toString().padStart(2, '0')}`);
-    proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
-    proj.thumbnailDataUrl = assets[0]?.thumbnails[0];
+    showToast: (msg: string) => {
+      if (toastTimer !== null) clearTimeout(toastTimer);
+      set({ toastMessage: msg });
+      toastTimer = window.setTimeout(() => {
+        set({ toastMessage: null });
+      }, 2400);
+    },
 
-    await dbSaveProject(proj);
+    setShowMediaPicker: (open) => set({ showMediaPicker: open }),
+    setShowExportModal: (open) => set({ showExportModal: open }),
+    setIsFullscreenPreview: (fs) => set({ isFullscreenPreview: fs }),
 
-    set((state) => ({
-      mediaMap: newMediaMap,
-      projects: [proj, ...state.projects],
-      activeProjectId: proj.id,
-      selectedClipId: proj.clips[0]?.id ?? null,
-      activeDrawer: null,
-      undoStack: [],
-      redoStack: [],
-      saveStatus: 'saved',
-      showMediaPicker: false,
-    }));
-  },
-
-  addMediaFilesToActiveProject: async (files) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project || files.length === 0) return;
-
-    const assets: MediaAsset[] = [];
-    for (const f of files) {
-      assets.push(await importBlobAsMediaAsset(f.name.replace(/\.[^.]+$/, ''), f));
-    }
-    const newMediaMap = { ...get().mediaMap };
-    for (const a of assets) newMediaMap[a.id] = a;
-
-    const newClips = assets.map(buildClipFromAsset);
-    const updated: Project = {
-      ...project,
-      clips: recomputeTimelineStarts([...project.clips, ...newClips]),
-      thumbnailDataUrl: project.thumbnailDataUrl || assets[0]?.thumbnails[0],
-    };
-
-    const patch = replaceActiveProject(get(), updated, project);
-    set({
-      ...patch,
-      mediaMap: newMediaMap,
-      selectedClipId: newClips[0]?.id ?? get().selectedClipId,
-      showMediaPicker: false,
-    });
-    scheduleAutoSave(updated, set);
-  },
-
-  addSampleUrlsToActiveProject: async (samples) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project || samples.length === 0) return;
-
-    const assets: MediaAsset[] = [];
-    for (const s of samples) {
-      const resp = await fetch(s.url);
-      if (!resp.ok) {
-        throw new Error(`Falha ao carregar vídeo de exemplo (${resp.status}).`);
-      }
-      const blob = await resp.blob();
-      assets.push(await importBlobAsMediaAsset(s.name, blob));
-    }
-    const newMediaMap = { ...get().mediaMap };
-    for (const a of assets) newMediaMap[a.id] = a;
-
-    const newClips = assets.map(buildClipFromAsset);
-    const updated: Project = {
-      ...project,
-      clips: recomputeTimelineStarts([...project.clips, ...newClips]),
-      thumbnailDataUrl: project.thumbnailDataUrl || assets[0]?.thumbnails[0],
-    };
-
-    const patch = replaceActiveProject(get(), updated, project);
-    set({
-      ...patch,
-      mediaMap: newMediaMap,
-      selectedClipId: newClips[0]?.id ?? get().selectedClipId,
-      showMediaPicker: false,
-    });
-    scheduleAutoSave(updated, set);
-  },
-
-  openProject: (projectId) => {
-    const proj = get().projects.find((p) => p.id === projectId);
-    if (!proj) return;
-    set({
-      activeProjectId: proj.id,
-      selectedClipId: null,
-      activeDrawer: null,
-      undoStack: [],
-      redoStack: [],
-      saveStatus: 'saved',
-      isFullscreenPreview: false,
-    });
-  },
-
-  closeProject: async (thumbnailDataUrl) => {
-    await get().saveProjectNow(thumbnailDataUrl);
-    set({
-      activeProjectId: null,
-      selectedClipId: null,
-      activeDrawer: null,
-      isFullscreenPreview: false,
-      undoStack: [],
-      redoStack: [],
-    });
-  },
-
-  renameProject: async (projectId, name) => {
-    const clean = name.trim();
-    if (!clean) return;
-    const target = get().projects.find((p) => p.id === projectId);
-    if (!target) return;
-    const updated = { ...target, name: clean, updatedAt: Date.now() };
-    await dbSaveProject(updated);
-    set((s) => ({
-      projects: s.projects.map((p) => (p.id === projectId ? updated : p)),
-    }));
-  },
-
-  duplicateProject: async (projectId) => {
-    const target = get().projects.find((p) => p.id === projectId);
-    if (!target) return;
-    const now = Date.now();
-    const copy: Project = {
-      ...structuredClone(target),
-      id: makeId('proj'),
-      name: `${target.name} (cópia)`,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await dbSaveProject(copy);
-    set((s) => ({ projects: [copy, ...s.projects] }));
-    get().showToast('Projeto duplicado');
-  },
-
-  deleteProject: async (projectId) => {
-    const deletedMediaIds = await dbDeleteProjectAndOrphanMedia(projectId);
-    set((s) => {
-      const nextMedia = { ...s.mediaMap };
-      for (const mId of deletedMediaIds) {
-        if (nextMedia[mId]) {
-          URL.revokeObjectURL(nextMedia[mId].objectUrl);
-          delete nextMedia[mId];
-        }
-      }
-      return {
-        projects: s.projects.filter((p) => p.id !== projectId),
-        mediaMap: nextMedia,
-        activeProjectId: s.activeProjectId === projectId ? null : s.activeProjectId,
-      };
-    });
-  },
-
-  saveProjectNow: async (thumbnailDataUrl) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    if (saveTimer !== null) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
-    set({ saveStatus: 'saving' });
-    const stamped: Project = {
-      ...project,
-      updatedAt: Date.now(),
-      ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
-    };
-    await dbSaveProject(stamped);
-    set((s) => ({
-      saveStatus: 'saved',
-      projects: s.projects.map((p) => (p.id === stamped.id ? stamped : p)),
-    }));
-  },
-
-  selectClip: (clipId) =>
-    set((state) => ({
-      selectedClipId: clipId,
-      adjustTarget: clipId ? 'clip' : 'global',
-      activeDrawer:
-        clipId === null &&
-        (state.activeDrawer === 'animation' ||
-          state.activeDrawer === 'speed' ||
-          state.activeDrawer === 'volume')
-          ? null
-          : state.activeDrawer,
-    })),
-
-  setActiveDrawer: (drawer, target) =>
-    set((state) => ({
-      activeDrawer: drawer,
-      adjustTarget: target ?? (state.selectedClipId ? 'clip' : 'global'),
-    })),
-
-  setActiveAdjustTool: (tool) => set({ activeAdjustTool: tool }),
-  setAdjustTarget: (target) => set({ adjustTarget: target }),
-  setPxPerSec: (pxPerSec) => set({ pxPerSec: Math.max(24, Math.min(220, pxPerSec)) }),
-
-  splitAtTime: (playheadSec) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return { split: false };
-
-    let targetId = state.selectedClipId;
-    if (!targetId) {
-      const under = project.clips.find(
-        (c) =>
-          playheadSec >= c.timelineStart &&
-          playheadSec <= c.timelineStart + getClipDuration(c),
+    createProjectWithFiles: async (files, projectName) => {
+      if (files.length === 0) return;
+      const assets = await Promise.all(
+        files.map((file) =>
+          importVideoFast(file.name.replace(/\.[^.]+$/, ''), file, handleBackgroundThumbs),
+        ),
       );
-      targetId = under?.id ?? null;
-    }
-    if (!targetId) return { split: false };
+      const newMediaMap = { ...get().mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
 
-    const res = splitClipAtPlayhead(project.clips, targetId, playheadSec, () => makeId('clip'));
-    if (!res) {
-      state.showToast('Posicione a agulha longe das extremidades do clipe');
-      return { split: false };
-    }
+      const projNumber = get().projects.length + 1;
+      const proj = createEmptyProject(
+        projectName || `Projeto ${projNumber.toString().padStart(2, '0')}`,
+      );
+      proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
 
-    const updated: Project = { ...project, clips: res.clips };
-    const patch = replaceActiveProject(state, updated, project);
-    set({ ...patch, selectedClipId: res.rightClipId });
-    scheduleAutoSave(updated, set);
-    return { split: true, newClipId: res.rightClipId };
-  },
+      void dbSaveProject(proj).catch(() => {});
 
-  trimClip: (clipId, edge, deltaSec, commitHistory = false) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const nextClips = trimClipEdge(project.clips, clipId, edge, deltaSec);
-    const updated: Project = { ...project, clips: nextClips };
-    const patch = replaceActiveProject(state, updated, commitHistory ? project : undefined);
-    set(patch);
-    scheduleAutoSave(updated, set);
-  },
+      const firstClipId = proj.clips[0]?.id ?? null;
+      set((state) => ({
+        mediaMap: newMediaMap,
+        projects: [proj, ...state.projects],
+        activeProjectId: proj.id,
+        selectedClipId: firstClipId,
+        selectedLayer: firstClipId ? { kind: 'video', id: firstClipId } : null,
+        activeDrawer: null,
+        undoStack: [],
+        redoStack: [],
+        saveStatus: 'saved',
+        showMediaPicker: false,
+      }));
+    },
 
-  commitHistorySnapshot: (beforeProject) => {
-    const state = get();
-    const current = getActiveProject(state);
-    const snap = beforeProject ?? current;
-    if (!snap) return;
-    set({
-      undoStack: [...state.undoStack.slice(-39), structuredClone(snap)],
-      redoStack: [],
-    });
-  },
+    createProjectWithSampleClips: async () => {
+      const base = import.meta.env.BASE_URL;
+      const samples = [
+        { name: 'Cena Urbana 1080p60', url: `${base}samples/cena-urbana-1080p60.mp4` },
+        { name: 'Cores Retrato 1080p60', url: `${base}samples/cores-retrato-1080p60.mp4` },
+      ];
+      const assets: MediaAsset[] = [];
+      for (const s of samples) {
+        const resp = await fetch(s.url);
+        if (!resp.ok) {
+          throw new Error(`Falha ao carregar vídeo de exemplo (${resp.status}).`);
+        }
+        const blob = await resp.blob();
+        assets.push(await importVideoFast(s.name, blob, handleBackgroundThumbs));
+      }
+      const newMediaMap = { ...get().mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
 
-  deleteSelectedClip: () => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project || !state.selectedClipId) return;
-    const nextClips = recomputeTimelineStarts(
-      project.clips.filter((c) => c.id !== state.selectedClipId),
-    );
-    const updated: Project = { ...project, clips: nextClips };
-    const patch = replaceActiveProject(state, updated, project);
-    set({
-      ...patch,
-      selectedClipId: null,
-      activeDrawer: null,
-    });
-    scheduleAutoSave(updated, set);
-  },
+      const projNumber = get().projects.length + 1;
+      const proj = createEmptyProject(`Projeto Demo ${projNumber.toString().padStart(2, '0')}`);
+      proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
 
-  duplicateSelectedClip: () => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project || !state.selectedClipId) return;
-    const idx = project.clips.findIndex((c) => c.id === state.selectedClipId);
-    if (idx === -1) return;
-    const orig = project.clips[idx];
-    const copy: TimelineClip = {
-      ...structuredClone(orig),
-      id: makeId('clip'),
-    };
-    const next = [...project.clips];
-    next.splice(idx + 1, 0, copy);
-    const updated: Project = { ...project, clips: recomputeTimelineStarts(next) };
-    const patch = replaceActiveProject(state, updated, project);
-    set({ ...patch, selectedClipId: copy.id });
-    scheduleAutoSave(updated, set);
-    state.showToast('Clipe duplicado');
-  },
+      void dbSaveProject(proj).catch(() => {});
 
-  toggleClipMirror: (clipId) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) =>
-        c.id === clipId ? { ...c, mirrorH: !c.mirrorH } : c,
-      ),
-    };
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-  },
+      const firstClipId = proj.clips[0]?.id ?? null;
+      set((state) => ({
+        mediaMap: newMediaMap,
+        projects: [proj, ...state.projects],
+        activeProjectId: proj.id,
+        selectedClipId: firstClipId,
+        selectedLayer: firstClipId ? { kind: 'video', id: firstClipId } : null,
+        activeDrawer: null,
+        undoStack: [],
+        redoStack: [],
+        saveStatus: 'saved',
+        showMediaPicker: false,
+      }));
+    },
 
-  rotateClip: (clipId) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) =>
-        c.id === clipId
-          ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) }
-          : c,
-      ),
-    };
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-  },
+    addMediaFilesToActiveProject: async (files) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || files.length === 0) return;
 
-  toggleClipScaleMode: (clipId) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) =>
-        c.id === clipId
-          ? { ...c, scaleMode: c.scaleMode === 'fit' ? 'fill' : 'fit' }
-          : c,
-      ),
-    };
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-  },
+      const assets = await Promise.all(
+        files.map((f) =>
+          importVideoFast(f.name.replace(/\.[^.]+$/, ''), f, handleBackgroundThumbs),
+        ),
+      );
+      const newMediaMap = { ...get().mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
 
-  setClipSpeed: (clipId, speed, commit = false) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const clamped = Math.max(0.25, Math.min(4, Number(speed.toFixed(2))));
-    const nextClips = recomputeTimelineStarts(
-      project.clips.map((c) => (c.id === clipId ? { ...c, speed: clamped } : c)),
-    );
-    const updated: Project = { ...project, clips: nextClips };
-    set(replaceActiveProject(state, updated, commit ? project : undefined));
-    scheduleAutoSave(updated, set);
-  },
+      const newClips = assets.map(buildClipFromAsset);
+      const updated: Project = {
+        ...project,
+        clips: recomputeTimelineStarts([...project.clips, ...newClips]),
+      };
 
-  setClipVolume: (clipId, volume, commit = false) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const clamped = Math.max(0, Math.min(2, Number(volume.toFixed(2))));
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) =>
-        c.id === clipId ? { ...c, volume: clamped, muted: clamped === 0 } : c,
-      ),
-    };
-    set(replaceActiveProject(state, updated, commit ? project : undefined));
-    scheduleAutoSave(updated, set);
-  },
+      const patch = replaceActiveProject(get(), updated, project);
+      const firstId = newClips[0]?.id ?? get().selectedClipId;
+      set({
+        ...patch,
+        mediaMap: newMediaMap,
+        selectedClipId: firstId,
+        selectedLayer: firstId ? { kind: 'video', id: firstId } : get().selectedLayer,
+        showMediaPicker: false,
+      });
+      scheduleAutoSave(updated, set);
+    },
 
-  toggleGlobalMuted: () => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = { ...project, globalMuted: !project.globalMuted };
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-  },
+    addSampleUrlsToActiveProject: async (samples) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || samples.length === 0) return;
 
-  setAspectRatio: (ratio) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = { ...project, aspectRatio: ratio };
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-  },
+      const assets: MediaAsset[] = [];
+      for (const s of samples) {
+        const resp = await fetch(s.url);
+        if (!resp.ok) {
+          throw new Error(`Falha ao carregar vídeo de exemplo (${resp.status}).`);
+        }
+        const blob = await resp.blob();
+        assets.push(await importVideoFast(s.name, blob, handleBackgroundThumbs));
+      }
+      const newMediaMap = { ...get().mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
 
-  setExportSettings: (patchSettings) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const updated: Project = {
-      ...project,
-      exportSettings: { ...project.exportSettings, ...patchSettings },
-    };
-    set(replaceActiveProject(state, updated));
-    scheduleAutoSave(updated, set);
-  },
+      const newClips = assets.map(buildClipFromAsset);
+      const updated: Project = {
+        ...project,
+        clips: recomputeTimelineStarts([...project.clips, ...newClips]),
+      };
 
-  updateAdjustments: (updater, commit = false) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
+      const patch = replaceActiveProject(get(), updated, project);
+      const firstId = newClips[0]?.id ?? get().selectedClipId;
+      set({
+        ...patch,
+        mediaMap: newMediaMap,
+        selectedClipId: firstId,
+        selectedLayer: firstId ? { kind: 'video', id: firstId } : get().selectedLayer,
+        showMediaPicker: false,
+      });
+      scheduleAutoSave(updated, set);
+    },
 
-    const targetIsClip = state.adjustTarget === 'clip' && state.selectedClipId !== null;
-    let updated: Project;
-    if (targetIsClip) {
-      updated = {
+    addAudioFilesToActiveProject: async (files, startTimeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || files.length === 0) return;
+
+      const assets = await Promise.all(
+        files.map((f) => importAudioFast(f.name.replace(/\.[^.]+$/, ''), f)),
+      );
+      const newMediaMap = { ...get().mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
+
+      let cursor = Math.max(0, startTimeSec);
+      const videoEnd = getTotalProjectDuration(project);
+      const newAudioClips: AudioTrackClip[] = assets.map((asset) => {
+        const maxDefaultEnd = videoEnd > 0 ? Math.min(asset.duration, Math.max(1, videoEnd - cursor)) : asset.duration;
+        const trimEnd = maxDefaultEnd >= 0.5 ? maxDefaultEnd : asset.duration;
+        const clip: AudioTrackClip = {
+          id: makeId('aud'),
+          mediaId: asset.id,
+          name: asset.name,
+          sourceDuration: asset.duration,
+          trimStart: 0,
+          trimEnd,
+          timelineStart: Number(cursor.toFixed(3)),
+          volume: 1,
+          muted: false,
+          fadeIn: 0,
+          fadeOut: 0,
+        };
+        cursor += trimEnd;
+        return clip;
+      });
+
+      const updated: Project = {
+        ...project,
+        audioClips: [...(project.audioClips || []), ...newAudioClips],
+      };
+      const patch = replaceActiveProject(get(), updated, project);
+      const firstAudio = newAudioClips[0];
+      set({
+        ...patch,
+        mediaMap: newMediaMap,
+        selectedClipId: null,
+        selectedLayer: firstAudio ? { kind: 'audio', id: firstAudio.id } : null,
+        activeDrawer: 'audio',
+      });
+      scheduleAutoSave(updated, set);
+      get().showToast(`Áudio "${firstAudio.name}" adicionado`);
+    },
+
+    openProject: (projectId) => {
+      const proj = get().projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      set({
+        activeProjectId: proj.id,
+        selectedClipId: null,
+        selectedLayer: null,
+        activeDrawer: null,
+        undoStack: [],
+        redoStack: [],
+        saveStatus: 'saved',
+        isFullscreenPreview: false,
+      });
+    },
+
+    closeProject: async (thumbnailDataUrl) => {
+      await get().saveProjectNow(thumbnailDataUrl);
+      set({
+        activeProjectId: null,
+        selectedClipId: null,
+        selectedLayer: null,
+        activeDrawer: null,
+        isFullscreenPreview: false,
+        undoStack: [],
+        redoStack: [],
+      });
+    },
+
+    renameProject: async (projectId, name) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const target = get().projects.find((p) => p.id === projectId);
+      if (!target) return;
+      const updated = { ...target, name: clean, updatedAt: Date.now() };
+      await dbSaveProject(updated);
+      set((s) => ({
+        projects: s.projects.map((p) => (p.id === projectId ? updated : p)),
+      }));
+    },
+
+    duplicateProject: async (projectId) => {
+      const target = get().projects.find((p) => p.id === projectId);
+      if (!target) return;
+      const now = Date.now();
+      const copy: Project = {
+        ...structuredClone(target),
+        id: makeId('proj'),
+        name: `${target.name} (cópia)`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await dbSaveProject(copy);
+      set((s) => ({ projects: [copy, ...s.projects] }));
+      get().showToast('Projeto duplicado');
+    },
+
+    deleteProject: async (projectId) => {
+      const deletedMediaIds = await dbDeleteProjectAndOrphanMedia(projectId);
+      set((s) => {
+        const nextMedia = { ...s.mediaMap };
+        for (const mId of deletedMediaIds) {
+          if (nextMedia[mId]) {
+            URL.revokeObjectURL(nextMedia[mId].objectUrl);
+            delete nextMedia[mId];
+          }
+        }
+        return {
+          projects: s.projects.filter((p) => p.id !== projectId),
+          mediaMap: nextMedia,
+          activeProjectId: s.activeProjectId === projectId ? null : s.activeProjectId,
+        };
+      });
+    },
+
+    saveProjectNow: async (thumbnailDataUrl) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      set({ saveStatus: 'saving' });
+      const stamped: Project = {
+        ...project,
+        updatedAt: Date.now(),
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+      };
+      try {
+        await dbSaveProject(stamped);
+        set((s) => ({
+          saveStatus: 'saved',
+          projects: s.projects.map((p) => (p.id === stamped.id ? stamped : p)),
+        }));
+      } catch {
+        set({ saveStatus: 'unsaved' });
+      }
+    },
+
+    selectClip: (clipId) =>
+      set((state) => ({
+        selectedClipId: clipId,
+        selectedLayer: clipId ? { kind: 'video', id: clipId } : null,
+        adjustTarget: clipId ? 'clip' : 'global',
+        activeDrawer:
+          clipId === null &&
+          (state.activeDrawer === 'animation' ||
+            state.activeDrawer === 'keyframes' ||
+            state.activeDrawer === 'crop' ||
+            state.activeDrawer === 'speed' ||
+            state.activeDrawer === 'volume')
+            ? null
+            : state.activeDrawer,
+      })),
+
+    selectLayer: (layer) =>
+      set((state) => ({
+        selectedLayer: layer,
+        selectedClipId: layer?.kind === 'video' ? layer.id : null,
+        adjustTarget:
+          layer?.kind === 'adjustment'
+            ? 'layer'
+            : layer?.kind === 'video'
+              ? 'clip'
+              : 'global',
+        activeDrawer:
+          layer === null
+            ? null
+            : layer.kind === 'audio' && state.activeDrawer !== 'audio'
+              ? null
+              : layer.kind === 'text' && state.activeDrawer !== 'text'
+                ? null
+                : state.activeDrawer,
+      })),
+
+    setActiveDrawer: (drawer, target) =>
+      set((state) => {
+        const inferredTarget =
+          target ??
+          (state.selectedLayer?.kind === 'adjustment'
+            ? 'layer'
+            : state.selectedClipId
+              ? 'clip'
+              : 'global');
+        return {
+          activeDrawer: drawer,
+          adjustTarget: inferredTarget,
+        };
+      }),
+
+    setActiveAdjustTool: (tool) => set({ activeAdjustTool: tool }),
+    setAdjustTarget: (target) => set({ adjustTarget: target }),
+    setPxPerSec: (pxPerSec) => set({ pxPerSec: Math.max(20, Math.min(240, pxPerSec)) }),
+
+    splitAtTime: (playheadSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return { split: false };
+
+      let targetId = state.selectedClipId;
+      if (!targetId) {
+        const under = project.clips.find(
+          (c) =>
+            playheadSec >= c.timelineStart &&
+            playheadSec <= c.timelineStart + getClipDuration(c),
+        );
+        targetId = under?.id ?? null;
+      }
+      if (!targetId) return { split: false };
+
+      const res = splitClipAtPlayhead(project.clips, targetId, playheadSec, () => makeId('clip'));
+      if (!res) {
+        state.showToast('Posicione a agulha longe das extremidades do clipe');
+        return { split: false };
+      }
+
+      const updated: Project = { ...project, clips: res.clips };
+      const patch = replaceActiveProject(state, updated, project);
+      set({
+        ...patch,
+        selectedClipId: res.rightClipId,
+        selectedLayer: { kind: 'video', id: res.rightClipId },
+      });
+      scheduleAutoSave(updated, set);
+      return { split: true, newClipId: res.rightClipId };
+    },
+
+    trimClip: (clipId, edge, deltaSec, commitHistory = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextClips = trimClipEdge(project.clips, clipId, edge, deltaSec);
+      const updated: Project = { ...project, clips: nextClips };
+      const patch = replaceActiveProject(state, updated, commitHistory ? project : undefined);
+      set(patch);
+      scheduleAutoSave(updated, set);
+    },
+
+    trimClipAbsolute: (clipId, edge, initialTrimStart, initialTrimEnd, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextClips = trimClipFromSnapshot(
+        project.clips,
+        clipId,
+        edge,
+        initialTrimStart,
+        initialTrimEnd,
+        totalDeltaSec,
+      );
+      const updated: Project = { ...project, clips: nextClips };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    commitHistorySnapshot: (beforeProject) => {
+      const state = get();
+      const current = getActiveProject(state);
+      const snap = beforeProject ?? current;
+      if (!snap) return;
+      set({
+        undoStack: [...state.undoStack.slice(-39), structuredClone(snap)],
+        redoStack: [],
+      });
+    },
+
+    deleteSelectedClip: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || !state.selectedClipId) return;
+      const nextClips = recomputeTimelineStarts(
+        project.clips.filter((c) => c.id !== state.selectedClipId),
+      );
+      const updated: Project = { ...project, clips: nextClips };
+      const patch = replaceActiveProject(state, updated, project);
+      set({
+        ...patch,
+        selectedClipId: null,
+        selectedLayer: null,
+        activeDrawer: null,
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    duplicateSelectedClip: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || !state.selectedClipId) return;
+      const idx = project.clips.findIndex((c) => c.id === state.selectedClipId);
+      if (idx === -1) return;
+      const orig = project.clips[idx];
+      const copy: TimelineClip = {
+        ...structuredClone(orig),
+        id: makeId('clip'),
+      };
+      const next = [...project.clips];
+      next.splice(idx + 1, 0, copy);
+      const updated: Project = { ...project, clips: recomputeTimelineStarts(next) };
+      const patch = replaceActiveProject(state, updated, project);
+      set({
+        ...patch,
+        selectedClipId: copy.id,
+        selectedLayer: { kind: 'video', id: copy.id },
+      });
+      scheduleAutoSave(updated, set);
+      state.showToast('Clipe duplicado');
+    },
+
+    toggleClipMirror: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
         ...project,
         clips: project.clips.map((c) =>
-          c.id === state.selectedClipId ? { ...c, adjustments: updater(c.adjustments) } : c,
+          c.id === clipId ? { ...c, mirrorH: !c.mirrorH } : c,
         ),
       };
-    } else {
-      updated = {
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    toggleClipMirrorV: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
         ...project,
-        hasGlobalAdjustmentLayer: true,
-        globalAdjustments: updater(project.globalAdjustments),
+        clips: project.clips.map((c) =>
+          c.id === clipId ? { ...c, mirrorV: !c.mirrorV } : c,
+        ),
       };
-    }
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
 
-    set(replaceActiveProject(state, updated, commit ? project : undefined));
-    scheduleAutoSave(updated, set);
-  },
+    rotateClip: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId
+            ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) }
+            : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
 
-  applyClipAdjustmentsToAll: () => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const sourceAdj =
-      state.adjustTarget === 'clip' && state.selectedClipId
-        ? project.clips.find((c) => c.id === state.selectedClipId)?.adjustments
-        : project.globalAdjustments;
-    if (!sourceAdj) return;
+    toggleClipScaleMode: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId
+            ? { ...c, scaleMode: c.scaleMode === 'fit' ? 'fill' : 'fit' }
+            : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
 
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) => ({ ...c, adjustments: cloneAdjustments(sourceAdj) })),
-      globalAdjustments:
-        state.adjustTarget === 'global' ? project.globalAdjustments : createDefaultAdjustments(),
-      hasGlobalAdjustmentLayer: state.adjustTarget === 'global',
-    };
+    updateClipCrop: (clipId, cropPatch, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const prev = c.crop || createDefaultCrop();
+          const next: ClipCrop = {
+            ...prev,
+            ...cropPatch,
+          };
+          // Prevent overlapping opposite crop edges
+          next.left = Math.max(0, Math.min(0.45, next.left));
+          next.right = Math.max(0, Math.min(0.45, next.right));
+          next.top = Math.max(0, Math.min(0.45, next.top));
+          next.bottom = Math.max(0, Math.min(0.45, next.bottom));
+          next.fineRotationDeg = Math.max(-45, Math.min(45, next.fineRotationDeg));
+          return { ...c, crop: next };
+        }),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
 
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-    state.showToast('Ajustes aplicados a todos os clipes');
-  },
+    upsertClipKeyframe: (clipId, kf) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const dur = getClipDuration(c);
+          const clampedTime = Math.max(0, Math.min(dur, Number(kf.time.toFixed(2))));
+          const list = [...(c.keyframes || [])];
+          const existingIdx = kf.id
+            ? list.findIndex((x) => x.id === kf.id)
+            : list.findIndex((x) => Math.abs(x.time - clampedTime) < 0.06);
 
-  resetActiveAdjustments: () => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
-    const def = createDefaultAdjustments();
-    const targetIsClip = state.adjustTarget === 'clip' && state.selectedClipId !== null;
+          const nextItem: TransformKeyframe = {
+            id: existingIdx !== -1 ? list[existingIdx].id : kf.id || makeId('kf'),
+            time: clampedTime,
+            zoom: Math.max(1, Math.min(4, Number(kf.zoom.toFixed(2)))),
+            panX: Math.max(-1, Math.min(1, Number(kf.panX.toFixed(3)))),
+            panY: Math.max(-1, Math.min(1, Number(kf.panY.toFixed(3)))),
+            rotationDeg: Math.max(-180, Math.min(180, Math.round(kf.rotationDeg || 0))),
+            easing: kf.easing || 'ease-in-out',
+          };
 
-    const updated: Project = targetIsClip
-      ? {
+          if (existingIdx !== -1) {
+            list[existingIdx] = nextItem;
+          } else {
+            list.push(nextItem);
+          }
+          list.sort((a, b) => a.time - b.time);
+          return { ...c, keyframes: list };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteClipKeyframe: (clipId, kfId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId
+            ? { ...c, keyframes: (c.keyframes || []).filter((k) => k.id !== kfId) }
+            : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    setClipSpeed: (clipId, speed, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clamped = Math.max(0.25, Math.min(4, Number(speed.toFixed(2))));
+      const nextClips = recomputeTimelineStarts(
+        project.clips.map((c) => (c.id === clipId ? { ...c, speed: clamped } : c)),
+      );
+      const updated: Project = { ...project, clips: nextClips };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    setClipVolume: (clipId, volume, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clamped = Math.max(0, Math.min(2, Number(volume.toFixed(2))));
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId ? { ...c, volume: clamped, muted: clamped === 0 } : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    toggleGlobalMuted: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = { ...project, globalMuted: !project.globalMuted };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    setAspectRatio: (ratio) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = { ...project, aspectRatio: ratio };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    setExportSettings: (patchSettings) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        exportSettings: { ...project.exportSettings, ...patchSettings },
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    // ---- Adjustment / Effect Layer Clips ----
+    addAdjustmentLayerAt: (timeSec, effectPreset = 'none', openAdjust = true) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const total = Math.max(3, getTotalProjectDuration(project));
+      const start = Math.max(0, Math.min(Math.max(0, total - 0.5), Number(timeSec.toFixed(2))));
+      const duration = Number(Math.min(3.0, Math.max(1.0, total - start)).toFixed(2));
+      const newLayer: AdjustmentLayerClip = {
+        id: makeId('adj'),
+        name: effectPreset === 'none' ? 'Ajuste de Cor' : `Efeito`,
+        timelineStart: start,
+        duration,
+        adjustments: createDefaultAdjustments(),
+        effectPreset,
+      };
+      const updated: Project = {
+        ...project,
+        adjustmentClips: [...(project.adjustmentClips || []), newLayer],
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: null,
+        selectedLayer: { kind: 'adjustment', id: newLayer.id },
+        adjustTarget: 'layer',
+        activeDrawer: openAdjust ? 'adjust' : 'effects',
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    updateAdjustmentClip: (id, patchItem, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).map((a) =>
+          a.id === id ? { ...a, ...patchItem } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    trimAdjustmentClipAbsolute: (id, edge, initialStart, initialDuration, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const { timelineStart, duration } = trimOverlaySpan(
+        initialStart,
+        initialDuration,
+        edge,
+        totalDeltaSec,
+      );
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).map((a) =>
+          a.id === id ? { ...a, timelineStart, duration } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    moveAdjustmentClipAbsolute: (id, initialStart, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextStart = Math.max(0, Number((initialStart + totalDeltaSec).toFixed(3)));
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).map((a) =>
+          a.id === id ? { ...a, timelineStart: nextStart } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteAdjustmentClip: (id) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).filter((a) => a.id !== id),
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: state.selectedLayer?.id === id ? null : state.selectedLayer,
+        activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    // ---- Audio Layer Clips ----
+    updateAudioClip: (id, patchItem, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === id ? { ...a, ...patchItem } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    trimAudioClipAbsolute: (
+      id,
+      edge,
+      initialStart,
+      initialTrimStart,
+      initialTrimEnd,
+      totalDeltaSec,
+    ) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === id
+            ? trimAudioClipFromSnapshot(
+                a,
+                edge,
+                initialStart,
+                initialTrimStart,
+                initialTrimEnd,
+                totalDeltaSec,
+              )
+            : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    moveAudioClipAbsolute: (id, initialStart, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextStart = Math.max(0, Number((initialStart + totalDeltaSec).toFixed(3)));
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === id ? { ...a, timelineStart: nextStart } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    splitSelectedAudioAtTime: (playheadSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || state.selectedLayer?.kind !== 'audio') return;
+      const res = splitAudioClipAtTime(
+        project.audioClips || [],
+        state.selectedLayer.id,
+        playheadSec,
+        () => makeId('aud'),
+      );
+      if (!res) {
+        state.showToast('Posicione a agulha dentro da faixa de áudio para dividir');
+        return;
+      }
+      const updated: Project = { ...project, audioClips: res.clips };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: { kind: 'audio', id: res.rightId },
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteAudioClip: (id) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).filter((a) => a.id !== id),
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: state.selectedLayer?.id === id ? null : state.selectedLayer,
+        activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    // ---- Text / Subtitles Layer Clips ----
+    addTextClipAt: (timeSec, initialText = 'Digite sua legenda') => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const total = Math.max(3, getTotalProjectDuration(project));
+      const start = Math.max(0, Math.min(Math.max(0, total - 0.5), Number(timeSec.toFixed(2))));
+      const duration = Number(Math.min(3.0, Math.max(1.2, total - start)).toFixed(2));
+      const newText: TextOverlayClip = {
+        id: makeId('txt'),
+        text: initialText,
+        timelineStart: start,
+        duration,
+        x: 0.5,
+        y: 0.82,
+        fontSize: 34,
+        stylePreset: 'classic-outline',
+        fadeIn: 0.2,
+        fadeOut: 0.2,
+      };
+      const updated: Project = {
+        ...project,
+        textClips: [...(project.textClips || []), newText],
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: null,
+        selectedLayer: { kind: 'text', id: newText.id },
+        activeDrawer: 'text',
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    updateTextClip: (id, patchItem, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        textClips: (project.textClips || []).map((t) =>
+          t.id === id ? { ...t, ...patchItem } : t,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    trimTextClipAbsolute: (id, edge, initialStart, initialDuration, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const { timelineStart, duration } = trimOverlaySpan(
+        initialStart,
+        initialDuration,
+        edge,
+        totalDeltaSec,
+      );
+      const updated: Project = {
+        ...project,
+        textClips: (project.textClips || []).map((t) =>
+          t.id === id ? { ...t, timelineStart, duration } : t,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    moveTextClipAbsolute: (id, initialStart, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextStart = Math.max(0, Number((initialStart + totalDeltaSec).toFixed(3)));
+      const updated: Project = {
+        ...project,
+        textClips: (project.textClips || []).map((t) =>
+          t.id === id ? { ...t, timelineStart: nextStart } : t,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteTextClip: (id) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        textClips: (project.textClips || []).filter((t) => t.id !== id),
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: state.selectedLayer?.id === id ? null : state.selectedLayer,
+        activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
+      });
+      scheduleAutoSave(updated, set);
+    },
+
+    // ---- Color Adjustments & Animations ----
+    updateAdjustments: (updater, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+
+      let updated: Project;
+      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+        const layerId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          adjustmentClips: (project.adjustmentClips || []).map((l) =>
+            l.id === layerId ? { ...l, adjustments: updater(l.adjustments) } : l,
+          ),
+        };
+      } else if (state.adjustTarget === 'clip' && state.selectedClipId !== null) {
+        updated = {
+          ...project,
+          clips: project.clips.map((c) =>
+            c.id === state.selectedClipId ? { ...c, adjustments: updater(c.adjustments) } : c,
+          ),
+        };
+      } else {
+        updated = {
+          ...project,
+          hasGlobalAdjustmentLayer: true,
+          globalAdjustments: updater(project.globalAdjustments),
+        };
+      }
+
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    applyClipAdjustmentsToAll: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      let sourceAdj: ClipAdjustments | undefined;
+      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+        sourceAdj = (project.adjustmentClips || []).find(
+          (l) => l.id === state.selectedLayer?.id,
+        )?.adjustments;
+      } else if (state.adjustTarget === 'clip' && state.selectedClipId) {
+        sourceAdj = project.clips.find((c) => c.id === state.selectedClipId)?.adjustments;
+      } else {
+        sourceAdj = project.globalAdjustments;
+      }
+      if (!sourceAdj) return;
+
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => ({ ...c, adjustments: cloneAdjustments(sourceAdj!) })),
+        globalAdjustments: createDefaultAdjustments(),
+        hasGlobalAdjustmentLayer: false,
+      };
+
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Ajustes aplicados a todos os clipes');
+    },
+
+    resetActiveAdjustments: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const def = createDefaultAdjustments();
+
+      let updated: Project;
+      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+        const layerId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          adjustmentClips: (project.adjustmentClips || []).map((l) =>
+            l.id === layerId ? { ...l, adjustments: def, effectPreset: 'none' } : l,
+          ),
+        };
+      } else if (state.adjustTarget === 'clip' && state.selectedClipId !== null) {
+        updated = {
           ...project,
           clips: project.clips.map((c) =>
             c.id === state.selectedClipId ? { ...c, adjustments: def } : c,
           ),
-        }
-      : {
+        };
+      } else {
+        updated = {
           ...project,
           globalAdjustments: def,
           hasGlobalAdjustmentLayer: false,
         };
+      }
 
-    set(replaceActiveProject(state, updated, project));
-    scheduleAutoSave(updated, set);
-    state.showToast('Ajustes redefinidos');
-  },
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Ajustes redefinidos');
+    },
 
-  updateClipAnimation: (clipId, patchAnim, commit = false) => {
-    const state = get();
-    const project = getActiveProject(state);
-    if (!project) return;
+    updateClipAnimation: (clipId, patchAnim, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
 
-    const updated: Project = {
-      ...project,
-      clips: project.clips.map((c) => {
-        if (c.id !== clipId) return c;
-        const dur = getClipDuration(c);
-        const merged = { ...c.animation, ...patchAnim };
-        merged.inDuration = Math.max(0.1, Math.min(dur, merged.inDuration));
-        merged.outDuration = Math.max(0.1, Math.min(dur, merged.outDuration));
-        return { ...c, animation: merged };
-      }),
-    };
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          const dur = getClipDuration(c);
+          const merged = { ...c.animation, ...patchAnim };
+          merged.inDuration = Math.max(0.1, Math.min(dur, merged.inDuration));
+          merged.outDuration = Math.max(0.1, Math.min(dur, merged.outDuration));
+          return { ...c, animation: merged };
+        }),
+      };
 
-    set(replaceActiveProject(state, updated, commit ? project : undefined));
-    scheduleAutoSave(updated, set);
-  },
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
 
-  undo: () => {
-    const state = get();
-    const current = getActiveProject(state);
-    if (!current || state.undoStack.length === 0) return;
-    const prev = state.undoStack[state.undoStack.length - 1];
-    const nextUndo = state.undoStack.slice(0, -1);
-    const nextProjects = state.projects.map((p) => (p.id === prev.id ? prev : p));
-    set({
-      projects: nextProjects,
-      undoStack: nextUndo,
-      redoStack: [...state.redoStack.slice(-39), structuredClone(current)],
-      selectedClipId:
-        prev.clips.some((c) => c.id === state.selectedClipId) ? state.selectedClipId : null,
-    });
-    scheduleAutoSave(prev, set);
-  },
+    undo: () => {
+      const state = get();
+      const current = getActiveProject(state);
+      if (!current || state.undoStack.length === 0) return;
+      const prev = state.undoStack[state.undoStack.length - 1];
+      const nextUndo = state.undoStack.slice(0, -1);
+      const nextProjects = state.projects.map((p) => (p.id === prev.id ? prev : p));
+      set({
+        projects: nextProjects,
+        undoStack: nextUndo,
+        redoStack: [...state.redoStack.slice(-39), structuredClone(current)],
+        selectedClipId: prev.clips.some((c) => c.id === state.selectedClipId)
+          ? state.selectedClipId
+          : null,
+        selectedLayer: null,
+      });
+      scheduleAutoSave(prev, set);
+    },
 
-  redo: () => {
-    const state = get();
-    const current = getActiveProject(state);
-    if (!current || state.redoStack.length === 0) return;
-    const next = state.redoStack[state.redoStack.length - 1];
-    const nextRedo = state.redoStack.slice(0, -1);
-    const nextProjects = state.projects.map((p) => (p.id === next.id ? next : p));
-    set({
-      projects: nextProjects,
-      redoStack: nextRedo,
-      undoStack: [...state.undoStack.slice(-39), structuredClone(current)],
-      selectedClipId:
-        next.clips.some((c) => c.id === state.selectedClipId) ? state.selectedClipId : null,
-    });
-    scheduleAutoSave(next, set);
-  },
-}));
+    redo: () => {
+      const state = get();
+      const current = getActiveProject(state);
+      if (!current || state.redoStack.length === 0) return;
+      const next = state.redoStack[state.redoStack.length - 1];
+      const nextRedo = state.redoStack.slice(0, -1);
+      const nextProjects = state.projects.map((p) => (p.id === next.id ? next : p));
+      set({
+        projects: nextProjects,
+        redoStack: nextRedo,
+        undoStack: [...state.undoStack.slice(-39), structuredClone(current)],
+        selectedClipId: next.clips.some((c) => c.id === state.selectedClipId)
+          ? state.selectedClipId
+          : null,
+        selectedLayer: null,
+      });
+      scheduleAutoSave(next, set);
+    },
+  };
+});
 
 export function getActiveProjectFromStore(state: EditorState): Project | null {
   return getActiveProject(state);
 }
 
 export function getProjectDuration(project: Project): number {
-  return getTotalTimelineDuration(project.clips);
+  return getTotalProjectDuration(project);
 }

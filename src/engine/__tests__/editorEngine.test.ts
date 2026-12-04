@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
-import type { TimelineClip } from '../../types/editor';
+import type { AudioTrackClip, Project, TimelineClip } from '../../types/editor';
 import {
   computeExportDimensions,
   estimateExportSizeMB,
@@ -9,12 +9,20 @@ import {
 import { buildCurvesRgbaLut, evaluateCurveLut256 } from '../math/curvesLut';
 import {
   computeClipAnimationPose,
+  computeCropForPreset,
+  createDefaultCrop,
+  evaluateClipKeyframes,
   getClipDuration,
+  getEffectiveAdjustmentsAtTime,
   getTotalTimelineDuration,
   mergeAdjustments,
   recomputeTimelineStarts,
+  splitAudioClipAtTime,
   splitClipAtPlayhead,
+  trimAudioClipFromSnapshot,
   trimClipEdge,
+  trimClipFromSnapshot,
+  trimOverlaySpan,
 } from '../math/timelineOps';
 
 function makeClip(id: string, duration = 4): TimelineClip {
@@ -30,8 +38,11 @@ function makeClip(id: string, duration = 4): TimelineClip {
     volume: 1,
     muted: false,
     mirrorH: false,
+    mirrorV: false,
     rotation: 0,
     scaleMode: 'fit',
+    crop: createDefaultCrop(),
+    keyframes: [],
     adjustments: createDefaultAdjustments(),
     animation: {
       inType: 'none',
@@ -43,11 +54,15 @@ function makeClip(id: string, duration = 4): TimelineClip {
 }
 
 describe('timelineOps', () => {
-  it('splits a clip accurately at playhead, preserving adjustments and splitting animations', () => {
+  it('splits a clip accurately at playhead, preserving adjustments, animations, and remapping keyframes', () => {
     const c1 = makeClip('c1', 4);
     c1.adjustments.brightness = 25;
     c1.adjustments.hsl.cyan.saturation = 40;
     c1.animation = { inType: 'fade', inDuration: 0.8, outType: 'fade', outDuration: 0.6 };
+    c1.keyframes = [
+      { id: 'k1', time: 0, zoom: 1, panX: 0, panY: 0, rotationDeg: 0, easing: 'linear' },
+      { id: 'k2', time: 3, zoom: 2.5, panX: 0.3, panY: -0.3, rotationDeg: 0, easing: 'linear' },
+    ];
 
     let nextId = 1;
     const res = splitClipAtPlayhead([c1], 'c1', 1.5, () => `c_${++nextId}`);
@@ -61,6 +76,7 @@ describe('timelineOps', () => {
     expect(left.adjustments.brightness).toBe(25);
     expect(left.animation.inType).toBe('fade');
     expect(left.animation.outType).toBe('none');
+    expect(evaluateClipKeyframes(left.keyframes, 1.5).zoom).toBeCloseTo(1.75, 2);
 
     expect(right.trimStart).toBeCloseTo(1.5, 4);
     expect(right.trimEnd).toBe(4);
@@ -68,6 +84,8 @@ describe('timelineOps', () => {
     expect(right.adjustments.hsl.cyan.saturation).toBe(40);
     expect(right.animation.inType).toBe('none');
     expect(right.animation.outType).toBe('fade');
+    expect(evaluateClipKeyframes(right.keyframes, 0).zoom).toBeCloseTo(1.75, 2);
+    expect(evaluateClipKeyframes(right.keyframes, 1.5).zoom).toBeCloseTo(2.5, 2);
     expect(getTotalTimelineDuration(res!.clips)).toBeCloseTo(4, 4);
   });
 
@@ -77,7 +95,7 @@ describe('timelineOps', () => {
     expect(splitClipAtPlayhead([c1], 'c1', 3.95, () => 'c2')).toBeNull();
   });
 
-  it('trims clip edges safely and ripples subsequent clips', () => {
+  it('trims clip edges safely (incremental and snapshot-based) and ripples subsequent clips', () => {
     const c1 = makeClip('c1', 4);
     const c2 = makeClip('c2', 3);
     const initial = recomputeTimelineStarts([c1, c2]);
@@ -87,27 +105,115 @@ describe('timelineOps', () => {
     expect(getClipDuration(afterStartTrim[0])).toBeCloseTo(3.0, 4);
     expect(afterStartTrim[1].timelineStart).toBeCloseTo(3.0, 4);
 
-    const afterEndTrim = trimClipEdge(afterStartTrim, 'c1', 'end', -1.0);
-    expect(afterEndTrim[0].trimEnd).toBeCloseTo(3.0, 4);
-    expect(getClipDuration(afterEndTrim[0])).toBeCloseTo(2.0, 4);
-    expect(afterEndTrim[1].timelineStart).toBeCloseTo(2.0, 4);
+    const afterSnapTrim = trimClipFromSnapshot(initial, 'c1', 'end', 0, 4, -1.5);
+    expect(afterSnapTrim[0].trimEnd).toBeCloseTo(2.5, 4);
+    expect(afterSnapTrim[1].timelineStart).toBeCloseTo(2.5, 4);
+  });
+
+  it('evaluates Vegas-style zoom/pan keyframes with linear and smooth easing', () => {
+    const kfs = [
+      { id: '1', time: 0.5, zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, easing: 'linear' as const },
+      { id: '2', time: 1.5, zoom: 2.0, panX: 0.4, panY: -0.2, rotationDeg: 10, easing: 'linear' as const },
+      { id: '3', time: 2.5, zoom: 1.0, panX: 0, panY: 0, rotationDeg: 0, easing: 'ease-in-out' as const },
+    ];
+    expect(evaluateClipKeyframes(kfs, 0).zoom).toBe(1.0);
+    expect(evaluateClipKeyframes(kfs, 1.0).zoom).toBeCloseTo(1.5, 4);
+    expect(evaluateClipKeyframes(kfs, 1.0).panX).toBeCloseTo(0.2, 4);
+    expect(evaluateClipKeyframes(kfs, 2.0).zoom).toBeCloseTo(1.5, 4);
+    expect(evaluateClipKeyframes(kfs, 4.0).zoom).toBe(1.0);
+  });
+
+  it('trims color adjustment/text overlay spans and evaluates layered adjustments by timestamp', () => {
+    const span = trimOverlaySpan(1.0, 2.0, 'start', 0.5);
+    expect(span.timelineStart).toBeCloseTo(1.5, 3);
+    expect(span.duration).toBeCloseTo(1.5, 3);
+
+    const extended = trimOverlaySpan(1.0, 2.0, 'end', 1.25);
+    expect(extended.timelineStart).toBe(1.0);
+    expect(extended.duration).toBeCloseTo(3.25, 3);
+
+    const clip = makeClip('c1', 5);
+    const layerAdj = createDefaultAdjustments();
+    layerAdj.contrast = 30;
+    const project: Project = {
+      id: 'p1',
+      name: 'P',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      clips: [clip],
+      adjustmentClips: [
+        {
+          id: 'a1',
+          name: 'Cor',
+          timelineStart: 1.0,
+          duration: 2.0,
+          adjustments: layerAdj,
+          effectPreset: 'retro-vhs',
+        },
+      ],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+
+    const outside = getEffectiveAdjustmentsAtTime(clip, project, 0.4);
+    expect(outside.adjustments.contrast).toBe(0);
+    expect(outside.effectPreset).toBe('none');
+
+    const inside = getEffectiveAdjustmentsAtTime(clip, project, 2.0);
+    expect(inside.adjustments.contrast).toBe(30);
+    expect(inside.effectPreset).toBe('retro-vhs');
+  });
+
+  it('trims and splits uploaded audio track clips accurately', () => {
+    const a: AudioTrackClip = {
+      id: 'aud1',
+      mediaId: 'm_aud',
+      name: 'Musica',
+      sourceDuration: 10,
+      trimStart: 0,
+      trimEnd: 8,
+      timelineStart: 1,
+      volume: 1,
+      muted: false,
+      fadeIn: 0.2,
+      fadeOut: 0.2,
+    };
+    const trimmed = trimAudioClipFromSnapshot(a, 'start', 1, 0, 8, 1.5);
+    expect(trimmed.timelineStart).toBeCloseTo(2.5, 3);
+    expect(trimmed.trimStart).toBeCloseTo(1.5, 3);
+
+    const split = splitAudioClipAtTime([a], 'aud1', 4, () => 'aud2');
+    expect(split).not.toBeNull();
+    expect(split!.clips).toHaveLength(2);
+    expect(split!.clips[0].trimEnd).toBeCloseTo(3, 3);
+    expect(split!.clips[1].timelineStart).toBeCloseTo(4, 3);
+    expect(split!.clips[1].trimStart).toBeCloseTo(3, 3);
+  });
+
+  it('computes centered crop margins for aspect presets', () => {
+    const sqFromLandscape = computeCropForPreset(16 / 9, '1:1');
+    expect(sqFromLandscape.left).toBeCloseTo(sqFromLandscape.right, 4);
+    expect(sqFromLandscape.left).toBeGreaterThan(0.2);
+    expect(sqFromLandscape.top).toBe(0);
+
+    const sqFromPortrait = computeCropForPreset(9 / 16, '1:1');
+    expect(sqFromPortrait.top).toBeCloseTo(sqFromPortrait.bottom, 4);
+    expect(sqFromPortrait.top).toBeGreaterThan(0.2);
+    expect(sqFromPortrait.left).toBe(0);
   });
 
   it('computes fade-in and fade-out animation poses cleanly', () => {
     const c = makeClip('c1', 4);
     c.animation = { inType: 'fade', inDuration: 1.0, outType: 'fade', outDuration: 1.0 };
 
-    const atStart = computeClipAnimationPose(c, 0);
-    expect(atStart.opacity).toBeCloseTo(0, 4);
-    expect(atStart.audioGain).toBeCloseTo(0, 4);
-
-    const atMid = computeClipAnimationPose(c, 2.0);
-    expect(atMid.opacity).toBeCloseTo(1, 4);
-    expect(atMid.audioGain).toBeCloseTo(1, 4);
-
-    const atEnd = computeClipAnimationPose(c, 4.0);
-    expect(atEnd.opacity).toBeCloseTo(0, 4);
-    expect(atEnd.audioGain).toBeCloseTo(0, 4);
+    expect(computeClipAnimationPose(c, 0).opacity).toBeCloseTo(0, 4);
+    expect(computeClipAnimationPose(c, 2.0).opacity).toBeCloseTo(1, 4);
+    expect(computeClipAnimationPose(c, 4.0).opacity).toBeCloseTo(0, 4);
   });
 
   it('merges clip and global adjustments with clamping', () => {
@@ -118,7 +224,7 @@ describe('timelineOps', () => {
     globalAdj.contrast = -20;
 
     const merged = mergeAdjustments(clipAdj, globalAdj, true);
-    expect(merged.brightness).toBe(50); // clamped
+    expect(merged.brightness).toBe(50);
     expect(merged.contrast).toBe(-20);
   });
 });

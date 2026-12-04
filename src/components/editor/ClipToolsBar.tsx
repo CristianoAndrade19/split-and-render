@@ -3,16 +3,16 @@ import {
   Check,
   ChevronLeft,
   Copy,
-  FlipHorizontal2,
+  Crop,
+  Diamond,
   Gauge,
-  Maximize2,
-  Plus,
+  Music,
   Ratio,
-  RotateCw,
   Scissors,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Type,
   Volume2,
 } from 'lucide-react';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
@@ -36,21 +36,26 @@ const ASPECT_OPTIONS: { value: AspectRatioOption; label: string }[] = [
 export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedLayer = useEditorStore((s) => s.selectedLayer);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
 
   const selectClip = useEditorStore((s) => s.selectClip);
+  const selectLayer = useEditorStore((s) => s.selectLayer);
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
-  const setShowMediaPicker = useEditorStore((s) => s.setShowMediaPicker);
   const splitAtTime = useEditorStore((s) => s.splitAtTime);
   const deleteSelectedClip = useEditorStore((s) => s.deleteSelectedClip);
   const duplicateSelectedClip = useEditorStore((s) => s.duplicateSelectedClip);
-  const toggleClipMirror = useEditorStore((s) => s.toggleClipMirror);
-  const rotateClip = useEditorStore((s) => s.rotateClip);
-  const toggleClipScaleMode = useEditorStore((s) => s.toggleClipScaleMode);
   const setClipSpeed = useEditorStore((s) => s.setClipSpeed);
   const setClipVolume = useEditorStore((s) => s.setClipVolume);
   const setAspectRatio = useEditorStore((s) => s.setAspectRatio);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
+
+  const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
+  const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
+  const splitSelectedAudioAtTime = useEditorStore((s) => s.splitSelectedAudioAtTime);
+  const deleteAudioClip = useEditorStore((s) => s.deleteAudioClip);
+  const addTextClipAt = useEditorStore((s) => s.addTextClipAt);
+  const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
@@ -163,7 +168,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     return (
       <div style={miniDrawerStyle}>
         <div style={miniHeaderStyle}>
-          <span style={{ fontSize: 13, fontWeight: 700 }}>Proporção</span>
+          <span style={{ fontSize: 13, fontWeight: 700 }}>Proporção do projeto</span>
           <button
             type="button"
             className="cc-icon-btn"
@@ -203,12 +208,112 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     );
   }
 
-  // When Adjust, Filters or Animation drawer is open, it renders its own panel instead of ClipToolsBar
-  if (activeDrawer === 'adjust' || activeDrawer === 'filters' || activeDrawer === 'animation') {
+  // Dedicated full drawers hide ClipToolsBar
+  if (
+    activeDrawer === 'adjust' ||
+    activeDrawer === 'filters' ||
+    activeDrawer === 'animation' ||
+    activeDrawer === 'keyframes' ||
+    activeDrawer === 'crop' ||
+    activeDrawer === 'audio' ||
+    activeDrawer === 'effects' ||
+    activeDrawer === 'text'
+  ) {
     return null;
   }
 
-  // Contextual Bottom Toolbar: Clip Selected vs Root
+  // Contextual Bar: Selected Adjustment/Effect Layer
+  if (selectedLayer?.kind === 'adjustment') {
+    return (
+      <div style={toolbarContainerStyle}>
+        <button type="button" onClick={() => selectLayer(null)} style={backBtnStyle}>
+          <ChevronLeft size={18} />
+        </button>
+        <div className="no-scrollbar" style={carouselStyle}>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer('adjust', 'layer')}
+            style={toolBtnStyle}
+          >
+            <SlidersHorizontal size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 600 }}>Ajustar Cor</span>
+          </button>
+          <button type="button" onClick={() => setActiveDrawer('effects')} style={toolBtnStyle}>
+            <Sparkles size={19} color="#a855f7" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Efeito</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => deleteAdjustmentClip(selectedLayer.id)}
+            style={toolBtnStyle}
+          >
+            <Trash2 size={19} color="#ff453a" />
+            <span style={{ fontSize: 10, color: '#ff453a' }}>Excluir</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Contextual Bar: Selected Audio Layer
+  if (selectedLayer?.kind === 'audio') {
+    return (
+      <div style={toolbarContainerStyle}>
+        <button type="button" onClick={() => selectLayer(null)} style={backBtnStyle}>
+          <ChevronLeft size={18} />
+        </button>
+        <div className="no-scrollbar" style={carouselStyle}>
+          <button type="button" onClick={() => setActiveDrawer('audio')} style={toolBtnStyle}>
+            <Volume2 size={19} color="#10b981" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Volume / Fade</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => splitSelectedAudioAtTime(playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Scissors size={19} color="#ffffff" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Dividir</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => deleteAudioClip(selectedLayer.id)}
+            style={toolBtnStyle}
+          >
+            <Trash2 size={19} color="#ff453a" />
+            <span style={{ fontSize: 10, color: '#ff453a' }}>Excluir</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Contextual Bar: Selected Text/Subtitles Layer
+  if (selectedLayer?.kind === 'text') {
+    return (
+      <div style={toolbarContainerStyle}>
+        <button type="button" onClick={() => selectLayer(null)} style={backBtnStyle}>
+          <ChevronLeft size={18} />
+        </button>
+        <div className="no-scrollbar" style={carouselStyle}>
+          <button type="button" onClick={() => setActiveDrawer('text')} style={toolBtnStyle}>
+            <Type size={19} color="#f59e0b" />
+            <span style={{ fontSize: 10, color: '#fde68a', fontWeight: 600 }}>Editar texto</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => deleteTextClip(selectedLayer.id)}
+            style={toolBtnStyle}
+          >
+            <Trash2 size={19} color="#ff453a" />
+            <span style={{ fontSize: 10, color: '#ff453a' }}>Excluir</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Contextual Bar: Video Clip Selected
   if (selectedClip) {
     const clipTools = [
       {
@@ -221,12 +326,22 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         },
       },
       {
-        id: 'animation',
-        label: 'Animação',
-        icon: Sparkles,
+        id: 'keyframes',
+        label: 'Zoom ◆',
+        icon: Diamond,
+        accent: '#facc15',
         onClick: () => {
           playback.pause();
-          setActiveDrawer('animation', 'clip');
+          setActiveDrawer('keyframes', 'clip');
+        },
+      },
+      {
+        id: 'crop',
+        label: 'Recortar',
+        icon: Crop,
+        onClick: () => {
+          playback.pause();
+          setActiveDrawer('crop', 'clip');
         },
       },
       {
@@ -234,6 +349,15 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         label: 'Ajustar',
         icon: SlidersHorizontal,
         onClick: () => setActiveDrawer('adjust', 'clip'),
+      },
+      {
+        id: 'animation',
+        label: 'Animação',
+        icon: Sparkles,
+        onClick: () => {
+          playback.pause();
+          setActiveDrawer('animation', 'clip');
+        },
       },
       {
         id: 'speed',
@@ -248,35 +372,17 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         onClick: () => setActiveDrawer('volume', 'clip'),
       },
       {
+        id: 'duplicate',
+        label: 'Duplicar',
+        icon: Copy,
+        onClick: duplicateSelectedClip,
+      },
+      {
         id: 'delete',
         label: 'Excluir',
         icon: Trash2,
         danger: true,
         onClick: deleteSelectedClip,
-      },
-      {
-        id: 'mirror',
-        label: 'Espelhar',
-        icon: FlipHorizontal2,
-        onClick: () => toggleClipMirror(selectedClip.id),
-      },
-      {
-        id: 'rotate',
-        label: 'Girar',
-        icon: RotateCw,
-        onClick: () => rotateClip(selectedClip.id),
-      },
-      {
-        id: 'fill',
-        label: selectedClip.scaleMode === 'fill' ? 'Ajustar tela' : 'Preencher',
-        icon: Maximize2,
-        onClick: () => toggleClipScaleMode(selectedClip.id),
-      },
-      {
-        id: 'duplicate',
-        label: 'Duplicar',
-        icon: Copy,
-        onClick: duplicateSelectedClip,
       },
     ];
 
@@ -286,19 +392,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           type="button"
           data-testid="deselect-clip-btn"
           onClick={() => selectClip(null)}
-          style={{
-            width: 34,
-            height: 46,
-            borderRadius: 10,
-            background: '#1a1a1f',
-            border: '1px solid rgba(255,255,255,0.08)',
-            color: '#ffffff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-            cursor: 'pointer',
-          }}
+          style={backBtnStyle}
           aria-label="Voltar às ferramentas principais"
         >
           <ChevronLeft size={18} />
@@ -315,8 +409,17 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
                 onClick={tool.onClick}
                 style={toolBtnStyle}
               >
-                <Icon size={19} color={tool.danger ? '#ff453a' : '#ffffff'} />
-                <span style={{ fontSize: 10, fontWeight: 500, color: tool.danger ? '#ff453a' : '#d1d5db' }}>
+                <Icon
+                  size={19}
+                  color={tool.danger ? '#ff453a' : tool.accent || '#ffffff'}
+                />
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 500,
+                    color: tool.danger ? '#ff453a' : tool.accent || '#d1d5db',
+                  }}
+                >
                   {tool.label}
                 </span>
               </button>
@@ -327,7 +430,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     );
   }
 
-  // Root Mode (no clip selected)
+  // Root Mode (CapCut Main Bottom Bar: Editar, Áudio, Legendas, Efeitos, Ajustar, Proporção)
   const rootTools = [
     {
       id: 'edit',
@@ -338,22 +441,37 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
       },
     },
     {
-      id: 'add',
-      label: 'Adicionar',
-      icon: Plus,
-      onClick: () => setShowMediaPicker(true),
+      id: 'audio',
+      label: 'Áudio',
+      icon: Music,
+      onClick: () => setActiveDrawer('audio'),
     },
     {
-      id: 'adjust-global',
+      id: 'text',
+      label: 'Legendas',
+      icon: Type,
+      onClick: () => {
+        if ((project.textClips || []).length === 0) {
+          addTextClipAt(playback.getTime());
+        } else {
+          setActiveDrawer('text');
+        }
+      },
+    },
+    {
+      id: 'effects',
+      label: 'Efeitos',
+      icon: Sparkles,
+      onClick: () => setActiveDrawer('effects'),
+    },
+    {
+      id: 'adjust-layer',
       label: 'Ajustar',
       icon: SlidersHorizontal,
-      onClick: () => setActiveDrawer('adjust', 'global'),
-    },
-    {
-      id: 'filters-global',
-      label: 'Filtros',
-      icon: Sparkles,
-      onClick: () => setActiveDrawer('filters', 'global'),
+      onClick: () => {
+        // Creates or opens a trimmable color adjustment layer on the timeline
+        addAdjustmentLayerAt(playback.getTime(), 'none', true);
+      },
     },
     {
       id: 'aspect',
@@ -399,6 +517,20 @@ const toolbarContainerStyle: React.CSSProperties = {
   flexShrink: 0,
 };
 
+const backBtnStyle: React.CSSProperties = {
+  width: 34,
+  height: 46,
+  borderRadius: 10,
+  background: '#1a1a1f',
+  border: '1px solid rgba(255,255,255,0.08)',
+  color: '#ffffff',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  flexShrink: 0,
+  cursor: 'pointer',
+};
+
 const carouselStyle: React.CSSProperties = {
   flex: 1,
   display: 'flex',
@@ -409,7 +541,7 @@ const carouselStyle: React.CSSProperties = {
 
 const toolBtnStyle: React.CSSProperties = {
   flexShrink: 0,
-  minWidth: 56,
+  minWidth: 54,
   height: 50,
   background: 'transparent',
   border: 'none',

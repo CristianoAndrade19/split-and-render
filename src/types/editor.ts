@@ -125,8 +125,91 @@ export interface ClipAnimation {
   outDuration: number;
 }
 
+export type KeyframeEasing = 'linear' | 'ease-in-out' | 'ease-out' | 'ease-in';
+
+export interface TransformKeyframe {
+  id: string;
+  time: number; // local seconds inside the clip (0..clipDuration)
+  zoom: number; // 1.0..4.0
+  panX: number; // -1..1
+  panY: number; // -1..1
+  rotationDeg: number; // -180..180
+  easing: KeyframeEasing;
+}
+
+export type CropPreset =
+  | 'free'
+  | 'original'
+  | '9:16'
+  | '16:9'
+  | '1:1'
+  | '4:5'
+  | '4:3'
+  | '3:4';
+
+export interface ClipCrop {
+  left: number; // 0..0.45
+  right: number; // 0..0.45
+  top: number; // 0..0.45
+  bottom: number; // 0..0.45
+  fineRotationDeg: number; // -45..45
+  preset: CropPreset;
+}
+
+export type EffectPresetId =
+  | 'none'
+  | 'cinema-glow'
+  | 'retro-vhs'
+  | 'rgb-glitch'
+  | 'blur-dream'
+  | 'noir-grain';
+
+export interface AdjustmentLayerClip {
+  id: string;
+  name: string;
+  timelineStart: number;
+  duration: number;
+  adjustments: ClipAdjustments;
+  effectPreset: EffectPresetId;
+}
+
+export interface AudioTrackClip {
+  id: string;
+  mediaId: string;
+  name: string;
+  sourceDuration: number;
+  trimStart: number;
+  trimEnd: number;
+  timelineStart: number;
+  volume: number; // 0..2
+  muted: boolean;
+  fadeIn: number;
+  fadeOut: number;
+}
+
+export type TextStylePreset =
+  | 'classic-outline'
+  | 'box-dark'
+  | 'yellow-sub'
+  | 'cyan-bold'
+  | 'clean-white';
+
+export interface TextOverlayClip {
+  id: string;
+  text: string;
+  timelineStart: number;
+  duration: number;
+  x: number; // 0..1
+  y: number; // 0..1
+  fontSize: number; // 18..64
+  stylePreset: TextStylePreset;
+  fadeIn: number;
+  fadeOut: number;
+}
+
 export interface MediaAsset {
   id: string;
+  kind?: 'video' | 'audio';
   name: string;
   blob: Blob;
   objectUrl: string;
@@ -135,6 +218,7 @@ export interface MediaAsset {
   height: number;
   sizeBytes: number;
   thumbnails: string[];
+  waveform?: number[];
 }
 
 export interface TimelineClip {
@@ -149,8 +233,11 @@ export interface TimelineClip {
   volume: number; // 0..2 (1 = 100%)
   muted: boolean;
   mirrorH: boolean;
+  mirrorV: boolean;
   rotation: 0 | 90 | 180 | 270;
   scaleMode: 'fit' | 'fill';
+  crop: ClipCrop;
+  keyframes: TransformKeyframe[];
   adjustments: ClipAdjustments;
   animation: ClipAnimation;
 }
@@ -175,6 +262,9 @@ export interface Project {
   updatedAt: number;
   aspectRatio: AspectRatioOption;
   clips: TimelineClip[];
+  adjustmentClips: AdjustmentLayerClip[];
+  audioClips: AudioTrackClip[];
+  textClips: TextOverlayClip[];
   globalAdjustments: ClipAdjustments;
   hasGlobalAdjustmentLayer: boolean;
   globalMuted: boolean;
@@ -182,11 +272,23 @@ export interface Project {
   thumbnailDataUrl?: string;
 }
 
+export type SelectedLayer =
+  | { kind: 'video'; id: string }
+  | { kind: 'adjustment'; id: string }
+  | { kind: 'audio'; id: string }
+  | { kind: 'text'; id: string }
+  | null;
+
 export type ActiveDrawer =
   | null
   | 'adjust'
   | 'filters'
   | 'animation'
+  | 'keyframes'
+  | 'crop'
   | 'speed'
   | 'volume'
-  | 'aspect';
+  | 'aspect'
+  | 'audio'
+  | 'effects'
+  | 'text';

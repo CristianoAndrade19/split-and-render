@@ -1,4 +1,4 @@
-const CACHE_NAME = 'capcut-mobile-v2';
+const CACHE_NAME = 'capcut-mobile-v3';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

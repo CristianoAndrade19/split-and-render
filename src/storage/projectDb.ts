@@ -1,3 +1,4 @@
+import { normalizeProject } from '../engine/math/timelineOps';
 import type { MediaAsset, Project } from '../types/editor';
 
 const DB_NAME = 'CapCutCloneDB';
@@ -5,8 +6,12 @@ const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_MEDIA = 'mediaAssets';
 
+// For files larger than 80 MB, avoid duplicating into an ArrayBuffer in RAM on iPhone
+const MAX_ARRAYBUFFER_BYTES = 80 * 1024 * 1024;
+
 interface StoredMediaRecord {
   id: string;
+  kind?: 'video' | 'audio';
   name: string;
   data?: ArrayBuffer;
   mimeType?: string;
@@ -16,6 +21,7 @@ interface StoredMediaRecord {
   height: number;
   sizeBytes: number;
   thumbnails: string[];
+  waveform?: number[];
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -51,27 +57,59 @@ function txComplete(tx: IDBTransaction): Promise<void> {
 }
 
 export async function dbSaveMediaAsset(asset: MediaAsset): Promise<void> {
-  // Read ArrayBuffer BEFORE opening the IDB transaction (fixes iOS Safari WebKit File/Blob tx auto-commit bug)
-  const data = await asset.blob.arrayBuffer();
-  const mimeType = asset.blob.type || 'video/mp4';
+  const mimeType = asset.blob.type || (asset.kind === 'audio' ? 'audio/mpeg' : 'video/mp4');
+  let data: ArrayBuffer | undefined;
+  let blobField: Blob | undefined;
+
+  if (asset.sizeBytes <= MAX_ARRAYBUFFER_BYTES) {
+    // Read ArrayBuffer BEFORE opening the IDB transaction (prevents iOS Safari File/IDB tx abort)
+    data = await asset.blob.arrayBuffer();
+  } else {
+    blobField = asset.blob;
+  }
 
   const db = await openDb();
-  const tx = db.transaction(STORE_MEDIA, 'readwrite');
-  const store = tx.objectStore(STORE_MEDIA);
-  const record: StoredMediaRecord = {
-    id: asset.id,
-    name: asset.name,
-    data,
-    mimeType,
-    duration: asset.duration,
-    width: asset.width,
-    height: asset.height,
-    sizeBytes: asset.sizeBytes,
-    thumbnails: asset.thumbnails,
-  };
-  store.put(record);
-  await txComplete(tx);
-  db.close();
+  try {
+    const tx = db.transaction(STORE_MEDIA, 'readwrite');
+    const store = tx.objectStore(STORE_MEDIA);
+    const record: StoredMediaRecord = {
+      id: asset.id,
+      kind: asset.kind || 'video',
+      name: asset.name,
+      ...(data ? { data } : { blob: blobField }),
+      mimeType,
+      duration: asset.duration,
+      width: asset.width,
+      height: asset.height,
+      sizeBytes: asset.sizeBytes,
+      thumbnails: asset.thumbnails,
+      waveform: asset.waveform,
+    };
+    store.put(record);
+    await txComplete(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function dbUpdateMediaThumbnails(mediaId: string, thumbnails: string[]): Promise<void> {
+  try {
+    const db = await openDb();
+    try {
+      const tx = db.transaction(STORE_MEDIA, 'readwrite');
+      const store = tx.objectStore(STORE_MEDIA);
+      const existing = (await reqToPromise(store.get(mediaId))) as StoredMediaRecord | undefined;
+      if (existing) {
+        existing.thumbnails = thumbnails;
+        store.put(existing);
+      }
+      await txComplete(tx);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Non-fatal background cache update
+  }
 }
 
 export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>> {
@@ -89,13 +127,15 @@ export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>
     if (!blob) continue;
     map[r.id] = {
       id: r.id,
+      kind: r.kind || 'video',
       name: r.name,
       blob,
       duration: r.duration,
       width: r.width,
       height: r.height,
       sizeBytes: r.sizeBytes,
-      thumbnails: r.thumbnails,
+      thumbnails: r.thumbnails || [],
+      waveform: r.waveform,
       objectUrl: URL.createObjectURL(blob),
     };
   }
@@ -115,7 +155,7 @@ export async function dbLoadAllProjects(): Promise<Project[]> {
   const tx = db.transaction(STORE_PROJECTS, 'readonly');
   const list = (await reqToPromise(tx.objectStore(STORE_PROJECTS).getAll())) as Project[];
   db.close();
-  return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  return list.map(normalizeProject).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function dbDeleteProjectAndOrphanMedia(projectId: string): Promise<string[]> {
@@ -128,8 +168,11 @@ export async function dbDeleteProjectAndOrphanMedia(projectId: string): Promise<
   const remainingProjects = allProjects.filter((p) => p.id !== projectId);
   const usedMediaIds = new Set<string>();
   for (const p of remainingProjects) {
-    for (const c of p.clips) {
+    for (const c of p.clips || []) {
       usedMediaIds.add(c.mediaId);
+    }
+    for (const a of p.audioClips || []) {
+      usedMediaIds.add(a.mediaId);
     }
   }
 

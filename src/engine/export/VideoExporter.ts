@@ -9,11 +9,14 @@ import type {
 } from '../../types/editor';
 import {
   computeClipAnimationPose,
+  evaluateClipKeyframes,
   findClipAtTime,
+  getAudioClipDuration,
   getClipDuration,
-  getTotalTimelineDuration,
-  mergeAdjustments,
+  getEffectiveAdjustmentsAtTime,
+  getTotalProjectDuration,
 } from '../math/timelineOps';
+import { drawTextOverlays } from '../render/textOverlayRenderer';
 import { VideoRenderer } from '../webgl/VideoRenderer';
 
 export interface ExportProgress {
@@ -140,6 +143,27 @@ function seekVideoExact(video: HTMLVideoElement, timeSec: number): Promise<void>
   });
 }
 
+function createExportDecoderVideo(): HTMLVideoElement {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.setAttribute('playsinline', 'true');
+  v.setAttribute('webkit-playsinline', 'true');
+  v.preload = 'auto';
+  Object.assign(v.style, {
+    position: 'fixed',
+    left: '0px',
+    top: '0px',
+    width: '2px',
+    height: '2px',
+    opacity: '0.001',
+    pointerEvents: 'none',
+    zIndex: '-1',
+  });
+  document.body.appendChild(v);
+  return v;
+}
+
 async function selectSupportedVideoConfig(
   width: number,
   height: number,
@@ -149,11 +173,11 @@ async function selectSupportedVideoConfig(
   if (typeof VideoEncoder === 'undefined') return null;
 
   const codecs = [
-    'avc1.640032', // High Profile Level 5.0 (1080p60+)
-    'avc1.64002a', // High Profile Level 4.2 (1080p60 standard)
-    'avc1.4d002a', // Main Profile Level 4.2
-    'avc1.42002a', // Baseline Profile Level 4.2
-    'avc1.640028', // High Profile Level 4.0 fallback for 30fps/720p
+    'avc1.640032',
+    'avc1.64002a',
+    'avc1.4d002a',
+    'avc1.42002a',
+    'avc1.640028',
   ];
 
   const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
@@ -234,8 +258,9 @@ async function renderMixedAudioBuffer(
   totalDuration: number,
 ): Promise<AudioBuffer | null> {
   if (project.globalMuted) return null;
-  const hasAnyAudioClip = project.clips.some((c) => !c.muted && c.volume > 0.001);
-  if (!hasAnyAudioClip) return null;
+  const hasVideoAudio = project.clips.some((c) => !c.muted && c.volume > 0.001);
+  const hasExternalAudio = (project.audioClips || []).some((c) => !c.muted && c.volume > 0.001);
+  if (!hasVideoAudio && !hasExternalAudio) return null;
 
   const sampleRate = 48000;
   const totalSamples = Math.max(1, Math.ceil(totalDuration * sampleRate));
@@ -248,12 +273,7 @@ async function renderMixedAudioBuffer(
   const offlineCtx = new OfflineCtx(2, totalSamples, sampleRate);
   const decodedCache = new Map<string, AudioBuffer | null>();
 
-  let scheduledAny = false;
-  for (const clip of project.clips) {
-    if (clip.muted || clip.volume <= 0.001) continue;
-    const asset = mediaMap[clip.mediaId];
-    if (!asset) continue;
-
+  const decodeAsset = async (asset: MediaAsset): Promise<AudioBuffer | null> => {
     let decoded = decodedCache.get(asset.id);
     if (decoded === undefined) {
       try {
@@ -264,6 +284,17 @@ async function renderMixedAudioBuffer(
       }
       decodedCache.set(asset.id, decoded);
     }
+    return decoded;
+  };
+
+  let scheduledAny = false;
+
+  // 1. Video clip audio tracks
+  for (const clip of project.clips) {
+    if (clip.muted || clip.volume <= 0.001) continue;
+    const asset = mediaMap[clip.mediaId];
+    if (!asset) continue;
+    const decoded = await decodeAsset(asset);
     if (!decoded) continue;
 
     const src = offlineCtx.createBufferSource();
@@ -291,9 +322,40 @@ async function renderMixedAudioBuffer(
 
     src.connect(gainNode);
     gainNode.connect(offlineCtx.destination);
+    src.start(clip.timelineStart, clip.trimStart, Math.max(0.01, clip.trimEnd - clip.trimStart));
+    scheduledAny = true;
+  }
 
-    const sourceDurationToPlay = Math.max(0.01, clip.trimEnd - clip.trimStart);
-    src.start(clip.timelineStart, clip.trimStart, sourceDurationToPlay);
+  // 2. Uploaded external audio layer clips
+  for (const aClip of project.audioClips || []) {
+    if (aClip.muted || aClip.volume <= 0.001) continue;
+    const asset = mediaMap[aClip.mediaId];
+    if (!asset) continue;
+    const decoded = await decodeAsset(asset);
+    if (!decoded) continue;
+
+    const src = offlineCtx.createBufferSource();
+    src.buffer = decoded;
+
+    const gainNode = offlineCtx.createGain();
+    const baseGain = Math.max(0, Math.min(2, aClip.volume));
+    const dur = getAudioClipDuration(aClip);
+
+    gainNode.gain.setValueAtTime(baseGain, aClip.timelineStart);
+    if (aClip.fadeIn > 0.02) {
+      const endIn = aClip.timelineStart + Math.min(dur, aClip.fadeIn);
+      gainNode.gain.setValueAtTime(0.0001, aClip.timelineStart);
+      gainNode.gain.linearRampToValueAtTime(baseGain, endIn);
+    }
+    if (aClip.fadeOut > 0.02) {
+      const startOut = Math.max(aClip.timelineStart, aClip.timelineStart + dur - Math.min(dur, aClip.fadeOut));
+      gainNode.gain.setValueAtTime(baseGain, startOut);
+      gainNode.gain.linearRampToValueAtTime(0.0001, aClip.timelineStart + dur);
+    }
+
+    src.connect(gainNode);
+    gainNode.connect(offlineCtx.destination);
+    src.start(aClip.timelineStart, aClip.trimStart, dur);
     scheduledAny = true;
   }
 
@@ -307,7 +369,7 @@ export async function exportProjectVideo(
   onProgress: (p: ExportProgress) => void,
   signal?: AbortSignal,
 ): Promise<ExportResult> {
-  const totalDuration = getTotalTimelineDuration(project.clips);
+  const totalDuration = getTotalProjectDuration(project);
   if (totalDuration <= 0 || project.clips.length === 0) {
     throw new Error('Adicione pelo menos um vídeo ao projeto antes de exportar.');
   }
@@ -345,7 +407,6 @@ export async function exportProjectVideo(
     });
   }
 
-  // Fallback for browsers without WebCodecs VideoEncoder
   return await exportWithMediaRecorder({
     project,
     mediaMap,
@@ -359,6 +420,79 @@ export async function exportProjectVideo(
     onProgress,
     signal,
   });
+}
+
+async function renderExportFrameToComposite(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+  decoderVideo: HTMLVideoElement,
+  loadedMediaRef: { current: string | null },
+  renderer: VideoRenderer,
+  webglCanvas: HTMLCanvasElement,
+  compositeCtx: CanvasRenderingContext2D | null,
+  width: number,
+  height: number,
+  t: number,
+) {
+  const hit = findClipAtTime(project.clips, t);
+  if (hit) {
+    const asset = mediaMap[hit.clip.mediaId];
+    if (asset) {
+      if (loadedMediaRef.current !== asset.id) {
+        if (asset.objectUrl.startsWith('http')) {
+          decoderVideo.crossOrigin = 'anonymous';
+        } else {
+          decoderVideo.removeAttribute('crossorigin');
+        }
+        decoderVideo.src = asset.objectUrl;
+        await new Promise<void>((resolve) => {
+          const ok = () => {
+            decoderVideo.removeEventListener('loadedmetadata', ok);
+            resolve();
+          };
+          if (decoderVideo.readyState >= 1) {
+            resolve();
+            return;
+          }
+          decoderVideo.addEventListener('loadedmetadata', ok, { once: true });
+          decoderVideo.load();
+        });
+        loadedMediaRef.current = asset.id;
+      }
+
+      await seekVideoExact(decoderVideo, hit.sourceTime);
+
+      const { adjustments, effectPreset } = getEffectiveAdjustmentsAtTime(hit.clip, project, t);
+      const pose = computeClipAnimationPose(hit.clip, hit.localTime);
+      const keyframe = evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
+
+      renderer.renderFrame({
+        source: decoderVideo,
+        sourceWidth: decoderVideo.videoWidth || asset.width,
+        sourceHeight: decoderVideo.videoHeight || asset.height,
+        adjustments,
+        effectPreset,
+        bypassAdjustments: false,
+        rotation: hit.clip.rotation,
+        mirrorH: hit.clip.mirrorH,
+        mirrorV: hit.clip.mirrorV,
+        scaleMode: hit.clip.scaleMode,
+        crop: hit.clip.crop,
+        keyframe,
+        pose,
+        timeSec: t,
+      });
+    } else {
+      renderer.clearBlack();
+    }
+  } else {
+    renderer.clearBlack();
+  }
+
+  if (compositeCtx) {
+    compositeCtx.drawImage(webglCanvas, 0, 0, width, height);
+    drawTextOverlays(compositeCtx, width, height, project.textClips, t);
+  }
 }
 
 async function exportWithWebCodecs(opts: {
@@ -431,18 +565,24 @@ async function exportWithWebCodecs(opts: {
     audioEncoder.configure(audioSupport.encoderConfig);
   }
 
-  const exportCanvas = document.createElement('canvas');
-  exportCanvas.width = width;
-  exportCanvas.height = height;
-  const renderer = new VideoRenderer(exportCanvas);
+  const webglCanvas = document.createElement('canvas');
+  webglCanvas.width = width;
+  webglCanvas.height = height;
+  const renderer = new VideoRenderer(webglCanvas);
 
-  const decoderVideo = document.createElement('video');
-  decoderVideo.muted = true;
-  decoderVideo.playsInline = true;
-  decoderVideo.setAttribute('playsinline', 'true');
-  decoderVideo.setAttribute('webkit-playsinline', 'true');
-  decoderVideo.preload = 'auto';
-  let loadedMediaId: string | null = null;
+  const hasSubtitles = (project.textClips || []).length > 0;
+  let compositeCanvas: HTMLCanvasElement | null = null;
+  let compositeCtx: CanvasRenderingContext2D | null = null;
+  if (hasSubtitles) {
+    compositeCanvas = document.createElement('canvas');
+    compositeCanvas.width = width;
+    compositeCanvas.height = height;
+    compositeCtx = compositeCanvas.getContext('2d');
+  }
+  const frameSourceCanvas = compositeCanvas ?? webglCanvas;
+
+  const decoderVideo = createExportDecoderVideo();
+  const loadedMediaRef = { current: null as string | null };
 
   const startWall = performance.now();
   const frameDurationUs = Math.round(1_000_000 / fps);
@@ -455,61 +595,19 @@ async function exportWithWebCodecs(opts: {
       if (encoderError) throw encoderError;
 
       const t = Math.min(totalDuration - 0.0005, frameIdx / fps);
-      const hit = findClipAtTime(project.clips, t);
-      if (hit) {
-        const asset = mediaMap[hit.clip.mediaId];
-        if (asset) {
-          if (loadedMediaId !== asset.id) {
-            if (asset.objectUrl.startsWith('http')) {
-              decoderVideo.crossOrigin = 'anonymous';
-            } else {
-              decoderVideo.removeAttribute('crossorigin');
-            }
-            decoderVideo.src = asset.objectUrl;
-            await new Promise<void>((resolve) => {
-              const ok = () => {
-                decoderVideo.removeEventListener('loadedmetadata', ok);
-                resolve();
-              };
-              if (decoderVideo.readyState >= 1) {
-                resolve();
-                return;
-              }
-              decoderVideo.addEventListener('loadedmetadata', ok, { once: true });
-              decoderVideo.load();
-            });
-            loadedMediaId = asset.id;
-          }
+      await renderExportFrameToComposite(
+        project,
+        mediaMap,
+        decoderVideo,
+        loadedMediaRef,
+        renderer,
+        webglCanvas,
+        compositeCtx,
+        width,
+        height,
+        t,
+      );
 
-          await seekVideoExact(decoderVideo, hit.sourceTime);
-
-          const effectiveAdjustments = mergeAdjustments(
-            hit.clip.adjustments,
-            project.globalAdjustments,
-            project.hasGlobalAdjustmentLayer,
-          );
-          const pose = computeClipAnimationPose(hit.clip, hit.localTime);
-
-          renderer.renderFrame({
-            source: decoderVideo,
-            sourceWidth: decoderVideo.videoWidth || asset.width,
-            sourceHeight: decoderVideo.videoHeight || asset.height,
-            adjustments: effectiveAdjustments,
-            bypassAdjustments: false,
-            rotation: hit.clip.rotation,
-            mirrorH: hit.clip.mirrorH,
-            scaleMode: hit.clip.scaleMode,
-            pose,
-            timeSec: t,
-          });
-        } else {
-          renderer.clearBlack();
-        }
-      } else {
-        renderer.clearBlack();
-      }
-
-      // Backpressure guard for mobile memory safety
       while (videoEncoder.encodeQueueSize > 8) {
         await new Promise((r) => setTimeout(r, 4));
         if (signal?.aborted) {
@@ -518,7 +616,7 @@ async function exportWithWebCodecs(opts: {
       }
 
       const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
-      const vf = new VideoFrame(exportCanvas, {
+      const vf = new VideoFrame(frameSourceCanvas, {
         timestamp: timestampUs,
         duration: frameDurationUs,
       });
@@ -528,7 +626,10 @@ async function exportWithWebCodecs(opts: {
       if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
         const elapsedSec = Math.max(0.05, (performance.now() - startWall) / 1000);
         const videoProgress = (frameIdx + 1) / totalFrames;
-        const percent = Math.min(audioEncoder ? 90 : 97, Math.round(videoProgress * (audioEncoder ? 90 : 97)));
+        const percent = Math.min(
+          audioEncoder ? 90 : 97,
+          Math.round(videoProgress * (audioEncoder ? 90 : 97)),
+        );
         onProgress({
           percent,
           currentFrame: frameIdx + 1,
@@ -536,7 +637,6 @@ async function exportWithWebCodecs(opts: {
           fpsSpeed: Number(((frameIdx + 1) / elapsedSec).toFixed(1)),
           stage: 'rendering',
         });
-        // Yield briefly to keep UI responsive
         await new Promise((r) => setTimeout(r, 0));
       }
     }
@@ -656,17 +756,18 @@ async function exportWithMediaRecorder(opts: {
     signal,
   } = opts;
 
-  const exportCanvas = document.createElement('canvas');
-  exportCanvas.width = width;
-  exportCanvas.height = height;
-  const renderer = new VideoRenderer(exportCanvas);
+  const webglCanvas = document.createElement('canvas');
+  webglCanvas.width = width;
+  webglCanvas.height = height;
+  const renderer = new VideoRenderer(webglCanvas);
 
-  const decoderVideo = document.createElement('video');
-  decoderVideo.muted = true;
-  decoderVideo.playsInline = true;
-  decoderVideo.setAttribute('playsinline', 'true');
-  decoderVideo.setAttribute('webkit-playsinline', 'true');
-  let loadedMediaId: string | null = null;
+  const compositeCanvas = document.createElement('canvas');
+  compositeCanvas.width = width;
+  compositeCanvas.height = height;
+  const compositeCtx = compositeCanvas.getContext('2d');
+
+  const decoderVideo = createExportDecoderVideo();
+  const loadedMediaRef = { current: null as string | null };
 
   const mimeType = MediaRecorder.isTypeSupported('video/mp4')
     ? 'video/mp4'
@@ -674,7 +775,7 @@ async function exportWithMediaRecorder(opts: {
       ? 'video/webm;codecs=vp9'
       : 'video/webm';
 
-  const stream = exportCanvas.captureStream(fps);
+  const stream = compositeCanvas.captureStream(fps);
   let recorder: MediaRecorder;
   try {
     recorder = new MediaRecorder(stream, {
@@ -707,47 +808,18 @@ async function exportWithMediaRecorder(opts: {
         throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
       }
       const t = Math.min(totalDuration - 0.0005, frameIdx / fps);
-      const hit = findClipAtTime(project.clips, t);
-      if (hit) {
-        const asset = mediaMap[hit.clip.mediaId];
-        if (asset) {
-          if (loadedMediaId !== asset.id) {
-            if (asset.objectUrl.startsWith('http')) {
-              decoderVideo.crossOrigin = 'anonymous';
-            } else {
-              decoderVideo.removeAttribute('crossorigin');
-            }
-            decoderVideo.src = asset.objectUrl;
-            await new Promise<void>((resolve) => {
-              if (decoderVideo.readyState >= 1) {
-                resolve();
-                return;
-              }
-              decoderVideo.addEventListener('loadedmetadata', () => resolve(), { once: true });
-              decoderVideo.load();
-            });
-            loadedMediaId = asset.id;
-          }
-          await seekVideoExact(decoderVideo, hit.sourceTime);
-          const eff = mergeAdjustments(
-            hit.clip.adjustments,
-            project.globalAdjustments,
-            project.hasGlobalAdjustmentLayer,
-          );
-          const pose = computeClipAnimationPose(hit.clip, hit.localTime);
-          renderer.renderFrame({
-            source: decoderVideo,
-            sourceWidth: decoderVideo.videoWidth || asset.width,
-            sourceHeight: decoderVideo.videoHeight || asset.height,
-            adjustments: eff,
-            rotation: hit.clip.rotation,
-            mirrorH: hit.clip.mirrorH,
-            scaleMode: hit.clip.scaleMode,
-            pose,
-            timeSec: t,
-          });
-        }
-      }
+      await renderExportFrameToComposite(
+        project,
+        mediaMap,
+        decoderVideo,
+        loadedMediaRef,
+        renderer,
+        webglCanvas,
+        compositeCtx,
+        width,
+        height,
+        t,
+      );
       onProgress({
         percent: Math.round(((frameIdx + 1) / totalFrames) * 98),
         currentFrame: frameIdx + 1,

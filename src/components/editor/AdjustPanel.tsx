@@ -61,6 +61,7 @@ const TOOL_ICONS: Record<AdjustToolKey, React.ComponentType<{ size?: number; col
 export const AdjustPanel: React.FC = () => {
   const project = useEditorStore(getActiveProjectFromStore);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedLayer = useEditorStore((s) => s.selectedLayer);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
   const activeAdjustTool = useEditorStore((s) => s.activeAdjustTool);
   const adjustTarget = useEditorStore((s) => s.adjustTarget);
@@ -80,8 +81,17 @@ export const AdjustPanel: React.FC = () => {
   const selectedClip = selectedClipId
     ? project.clips.find((c) => c.id === selectedClipId) ?? null
     : null;
+  const selectedAdjLayer =
+    selectedLayer?.kind === 'adjustment'
+      ? (project.adjustmentClips || []).find((l) => l.id === selectedLayer.id) ?? null
+      : null;
+
   const activeAdj: ClipAdjustments =
-    adjustTarget === 'clip' && selectedClip ? selectedClip.adjustments : project.globalAdjustments;
+    adjustTarget === 'layer' && selectedAdjLayer
+      ? selectedAdjLayer.adjustments
+      : adjustTarget === 'clip' && selectedClip
+        ? selectedClip.adjustments
+        : project.globalAdjustments;
 
   const handleCommitStart = () => {
     beforeCommitRef.current = structuredClone(project);
@@ -166,7 +176,11 @@ export const AdjustPanel: React.FC = () => {
               borderRadius: 999,
             }}
           >
-            {adjustTarget === 'global' ? 'Ajuste Global' : selectedClip?.name || 'Clipe'}
+            {adjustTarget === 'layer' && selectedAdjLayer
+              ? `Camada: ${selectedAdjLayer.name}`
+              : adjustTarget === 'global'
+                ? 'Ajuste Global'
+                : selectedClip?.name || 'Clipe'}
           </span>
 
           <button

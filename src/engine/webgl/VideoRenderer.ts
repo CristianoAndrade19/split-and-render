@@ -1,7 +1,7 @@
 import { HSL_CHANNELS, isCurvesModified } from '../../constants/adjustments';
-import type { ClipAdjustments } from '../../types/editor';
+import type { ClipAdjustments, ClipCrop, EffectPresetId } from '../../types/editor';
 import { buildCurvesRgbaLut } from '../math/curvesLut';
-import type { AnimationPose } from '../math/timelineOps';
+import type { AnimationPose, KeyframeTransformState } from '../math/timelineOps';
 import {
   FULLSCREEN_VERTEX_SHADER,
   PASS1_FRAGMENT_SHADER,
@@ -13,13 +13,26 @@ export interface RenderFrameParams {
   sourceWidth: number;
   sourceHeight: number;
   adjustments: ClipAdjustments;
+  effectPreset?: EffectPresetId;
   bypassAdjustments?: boolean;
   rotation: 0 | 90 | 180 | 270;
   mirrorH: boolean;
+  mirrorV?: boolean;
   scaleMode: 'fit' | 'fill';
+  crop?: ClipCrop;
+  keyframe?: KeyframeTransformState;
   pose: AnimationPose;
   timeSec: number;
 }
+
+const EFFECT_INDEX: Record<EffectPresetId, number> = {
+  none: 0,
+  'cinema-glow': 1,
+  'retro-vhs': 2,
+  'rgb-glitch': 3,
+  'blur-dream': 4,
+  'noir-grain': 5,
+};
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
@@ -74,9 +87,11 @@ export class VideoRenderer {
   private fboHeight = 0;
   private lastCurvesSig = '';
 
-  // Cached uniform locations for Pass 1
+  // 2D fallback canvas if direct HTMLVideoElement -> WebGL2 upload throws on certain mobile codecs
+  private fallbackBlitCanvas: HTMLCanvasElement | null = null;
+  private fallbackBlitCtx: CanvasRenderingContext2D | null = null;
+
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
-  // Cached uniform locations for Pass 2
   private p2Locs: Record<string, WebGLUniformLocation | null> = {};
 
   constructor(canvas: HTMLCanvasElement) {
@@ -97,7 +112,6 @@ export class VideoRenderer {
     this.pass1Program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, PASS1_FRAGMENT_SHADER);
     this.pass2Program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, PASS2_FRAGMENT_SHADER);
 
-    // Fullscreen quad: position (x,y) + texcoord (u,v)
     const quadData = new Float32Array([
       -1, -1, 0, 0,
        1, -1, 1, 0,
@@ -180,7 +194,13 @@ export class VideoRenderer {
       'u_canvasAspect',
       'u_rotation',
       'u_mirrorH',
+      'u_mirrorV',
       'u_scaleMode',
+      'u_cropRect',
+      'u_fineRotRad',
+      'u_kfZoom',
+      'u_kfPan',
+      'u_effectPreset',
       'u_animScale',
       'u_animTranslate',
       'u_animOpacity',
@@ -243,6 +263,37 @@ export class VideoRenderer {
     return true;
   }
 
+  private uploadSourceTexture(source: TexImageSource, fboW: number, fboH: number) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } catch {
+      // Fallback 2D blit for quirky iOS/HEVC video textures
+      if (!this.fallbackBlitCanvas) {
+        this.fallbackBlitCanvas = document.createElement('canvas');
+        this.fallbackBlitCtx = this.fallbackBlitCanvas.getContext('2d');
+      }
+      if (this.fallbackBlitCanvas && this.fallbackBlitCtx) {
+        if (this.fallbackBlitCanvas.width !== fboW || this.fallbackBlitCanvas.height !== fboH) {
+          this.fallbackBlitCanvas.width = fboW;
+          this.fallbackBlitCanvas.height = fboH;
+        }
+        this.fallbackBlitCtx.drawImage(source as CanvasImageSource, 0, 0, fboW, fboH);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          this.fallbackBlitCanvas,
+        );
+      }
+    }
+  }
+
   public clearBlack() {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -258,10 +309,14 @@ export class VideoRenderer {
       sourceWidth,
       sourceHeight,
       adjustments,
+      effectPreset = 'none',
       bypassAdjustments = false,
       rotation,
       mirrorH,
+      mirrorV = false,
       scaleMode,
+      crop,
+      keyframe,
       pose,
       timeSec,
     } = params;
@@ -271,18 +326,13 @@ export class VideoRenderer {
       return;
     }
 
-    // Upload video texture (flip Y so UV (0,0) is bottom-left in OpenGL)
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-
-    // Ensure intermediate FBO matches source video resolution (capped at 1920px for fast mobile fillrate)
     const maxDim = Math.max(sourceWidth, sourceHeight);
     const fboScale = maxDim > 1920 ? 1920 / maxDim : 1;
     const fboW = Math.max(2, Math.round(sourceWidth * fboScale));
     const fboH = Math.max(2, Math.round(sourceHeight * fboScale));
     this.ensurePass1FboSize(fboW, fboH);
+
+    this.uploadSourceTexture(source, fboW, fboH);
 
     const hasCurves = !bypassAdjustments && this.uploadCurvesIfNeeded(adjustments);
 
@@ -323,13 +373,18 @@ export class VideoRenderer {
     const cw = adjustments.colorWheels;
     gl.uniform3f(this.p1Locs.u_wheelShadows, cw.shadows.x, cw.shadows.y, cw.shadows.luma / 50);
     gl.uniform3f(this.p1Locs.u_wheelMidtones, cw.midtones.x, cw.midtones.y, cw.midtones.luma / 50);
-    gl.uniform3f(this.p1Locs.u_wheelHighlights, cw.highlights.x, cw.highlights.y, cw.highlights.luma / 50);
+    gl.uniform3f(
+      this.p1Locs.u_wheelHighlights,
+      cw.highlights.x,
+      cw.highlights.y,
+      cw.highlights.luma / 50,
+    );
     gl.uniform3f(this.p1Locs.u_wheelGlobal, cw.global.x, cw.global.y, cw.global.luma / 50);
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // ---- PASS 2: Transform, Animations, Sharpen, Clarity, Vignette, Grain, Aberration ----
+    // ---- PASS 2: Crop, Rotation, Keyframe Zoom/Pan, Animations, Effects, Details ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(this.pass2Program);
@@ -345,7 +400,21 @@ export class VideoRenderer {
     const rotIdx = rotation === 90 ? 1 : rotation === 180 ? 2 : rotation === 270 ? 3 : 0;
     gl.uniform1i(this.p2Locs.u_rotation, rotIdx);
     gl.uniform1i(this.p2Locs.u_mirrorH, mirrorH ? 1 : 0);
+    gl.uniform1i(this.p2Locs.u_mirrorV, mirrorV ? 1 : 0);
     gl.uniform1i(this.p2Locs.u_scaleMode, scaleMode === 'fill' ? 1 : 0);
+
+    gl.uniform4f(
+      this.p2Locs.u_cropRect,
+      crop?.left ?? 0,
+      crop?.top ?? 0,
+      crop?.right ?? 0,
+      crop?.bottom ?? 0,
+    );
+    const totalRotDeg = (crop?.fineRotationDeg ?? 0) + (keyframe?.rotationDeg ?? 0);
+    gl.uniform1f(this.p2Locs.u_fineRotRad, (totalRotDeg * Math.PI) / 180);
+    gl.uniform1f(this.p2Locs.u_kfZoom, keyframe?.zoom ?? 1);
+    gl.uniform2f(this.p2Locs.u_kfPan, (keyframe?.panX ?? 0) * 0.5, (keyframe?.panY ?? 0) * 0.5);
+    gl.uniform1i(this.p2Locs.u_effectPreset, EFFECT_INDEX[effectPreset] ?? 0);
 
     gl.uniform1f(this.p2Locs.u_animScale, pose.scale);
     gl.uniform2f(this.p2Locs.u_animTranslate, pose.translateX, pose.translateY);

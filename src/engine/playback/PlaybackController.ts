@@ -1,22 +1,33 @@
-import type { MediaAsset, Project, TimelineClip } from '../../types/editor';
+import type { AudioTrackClip, MediaAsset, Project, TimelineClip } from '../../types/editor';
 import {
   computeClipAnimationPose,
+  evaluateClipKeyframes,
   findClipAtTime,
-  getTotalTimelineDuration,
-  mergeAdjustments,
+  getAudioClipDuration,
+  getEffectiveAdjustmentsAtTime,
+  getTotalProjectDuration,
 } from '../math/timelineOps';
+import { drawTextOverlays } from '../render/textOverlayRenderer';
 import type { VideoRenderer } from '../webgl/VideoRenderer';
 
 type TimeListener = (timeSec: number, isPlaying: boolean) => void;
 
 export class PlaybackController {
+  // Hidden DOM host so iOS Safari / WebKit actively decodes video frames & outputs audio
+  private domHost: HTMLDivElement;
   private videoA: HTMLVideoElement;
   private videoB: HTMLVideoElement;
   private activeSlot: 'A' | 'B' = 'A';
   private loadedMediaA: string | null = null;
   private loadedMediaB: string | null = null;
+  private playPendingA = false;
+  private playPendingB = false;
+
+  // External audio track player pool (keyed by AudioTrackClip.id)
+  private audioElements = new Map<string, { el: HTMLAudioElement; mediaId: string }>();
 
   private renderer: VideoRenderer | null = null;
+  private overlayCanvas: HTMLCanvasElement | null = null;
   private project: Project | null = null;
   private mediaMap: Record<string, MediaAsset> = {};
 
@@ -27,7 +38,6 @@ export class PlaybackController {
   private rafId: number | null = null;
   private lastPerfNow = 0;
 
-  // Coalescing seek state for buttery smooth mobile scrubbing
   private pendingSeekTime: number | null = null;
   private isSeeking = false;
   private currentClipId: string | null = null;
@@ -35,22 +45,54 @@ export class PlaybackController {
   private listeners = new Set<TimeListener>();
 
   constructor() {
-    this.videoA = this.createVideoElement();
-    this.videoB = this.createVideoElement();
+    this.domHost = document.createElement('div');
+    this.domHost.setAttribute('aria-hidden', 'true');
+    Object.assign(this.domHost.style, {
+      position: 'fixed',
+      left: '0px',
+      top: '0px',
+      width: '2px',
+      height: '2px',
+      opacity: '0.001',
+      overflow: 'hidden',
+      pointerEvents: 'none',
+      zIndex: '-1',
+    });
+    document.body.appendChild(this.domHost);
+
+    this.videoA = this.createVideoElement('A');
+    this.videoB = this.createVideoElement('B');
+    this.domHost.appendChild(this.videoA);
+    this.domHost.appendChild(this.videoB);
   }
 
-  private createVideoElement(): HTMLVideoElement {
+  private createVideoElement(slot: 'A' | 'B'): HTMLVideoElement {
     const v = document.createElement('video');
     v.playsInline = true;
     v.setAttribute('playsinline', 'true');
     v.setAttribute('webkit-playsinline', 'true');
     v.preload = 'auto';
     v.muted = true;
+    v.style.width = '2px';
+    v.style.height = '2px';
+
+    // Always re-render canvas the moment the video finishes decoding a frame (fixes black screen!)
+    const onFrameReady = () => {
+      if (this.activeSlot === slot && !this.isPlaying) {
+        this.renderCurrentFrame();
+      }
+    };
+    v.addEventListener('loadeddata', onFrameReady);
+    v.addEventListener('canplay', onFrameReady);
+    v.addEventListener('seeked', onFrameReady);
     return v;
   }
 
-  public attachRenderer(renderer: VideoRenderer | null) {
+  public attachRenderer(renderer: VideoRenderer | null, overlayCanvas?: HTMLCanvasElement | null) {
     this.renderer = renderer;
+    if (overlayCanvas !== undefined) {
+      this.overlayCanvas = overlayCanvas;
+    }
     if (renderer) {
       this.renderAtTime(this.currentTime, true);
     }
@@ -71,14 +113,43 @@ export class PlaybackController {
     if (!project) {
       this.pause();
       this.renderer?.clearBlack();
+      this.clearOverlay();
       return;
     }
-    const total = getTotalTimelineDuration(project.clips);
+    this.syncAudioPoolElements(project);
+    const total = getTotalProjectDuration(project);
     if (this.currentTime > total) {
       this.currentTime = Math.max(0, total);
     }
     if (!this.isPlaying) {
       this.renderAtTime(this.currentTime, true);
+    }
+  }
+
+  private syncAudioPoolElements(project: Project) {
+    const activeIds = new Set((project.audioClips || []).map((c) => c.id));
+    for (const [id, entry] of this.audioElements.entries()) {
+      if (!activeIds.has(id)) {
+        entry.el.pause();
+        entry.el.src = '';
+        entry.el.remove();
+        this.audioElements.delete(id);
+      }
+    }
+    for (const clip of project.audioClips || []) {
+      const asset = this.mediaMap[clip.mediaId];
+      if (!asset) continue;
+      const existing = this.audioElements.get(clip.id);
+      if (!existing) {
+        const el = document.createElement('audio');
+        el.preload = 'auto';
+        el.src = asset.objectUrl;
+        this.domHost.appendChild(el);
+        this.audioElements.set(clip.id, { el, mediaId: clip.mediaId });
+      } else if (existing.mediaId !== clip.mediaId) {
+        existing.el.src = asset.objectUrl;
+        existing.mediaId = clip.mediaId;
+      }
     }
   }
 
@@ -146,23 +217,30 @@ export class PlaybackController {
       !standbyVideo.seeking
     ) {
       try {
-        standbyVideo.currentTime = nextClip.trimStart;
+        standbyVideo.currentTime = Math.max(0.001, nextClip.trimStart);
       } catch {
         // Ignore seek errors before metadata is ready
       }
     }
   }
 
+  /**
+   * Starts synchronized playback directly inside the user click/tap gesture so iOS Safari unlocks audio!
+   */
   public play() {
-    if (!this.project || this.project.clips.length === 0) return;
-    const total = getTotalTimelineDuration(this.project.clips);
+    if (!this.project) return;
+    const total = getTotalProjectDuration(this.project);
+    if (total <= 0) return;
     if (this.currentTime >= total - 0.02) {
       this.currentTime = 0;
     }
 
     this.isPlaying = true;
     this.lastPerfNow = performance.now();
-    this.syncActiveClipForPlayback(true);
+
+    // Synchronously start video & audio elements inside user gesture stack
+    this.syncActiveClipForPlayback(true, true);
+    this.syncExternalAudioClips(true);
     this.notifyListeners();
 
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -178,6 +256,11 @@ export class PlaybackController {
     }
     this.videoA.pause();
     this.videoB.pause();
+    this.playPendingA = false;
+    this.playPendingB = false;
+    for (const entry of this.audioElements.values()) {
+      entry.el.pause();
+    }
     this.notifyListeners();
     this.renderAtTime(this.currentTime, true);
   }
@@ -192,13 +275,14 @@ export class PlaybackController {
 
   public seek(timeSec: number) {
     if (!this.project) return;
-    const total = getTotalTimelineDuration(this.project.clips);
+    const total = getTotalProjectDuration(this.project);
     const clamped = Math.max(0, Math.min(total, timeSec));
     this.currentTime = clamped;
     this.notifyListeners();
 
     if (this.isPlaying) {
-      this.syncActiveClipForPlayback(true);
+      this.syncActiveClipForPlayback(true, false);
+      this.syncExternalAudioClips(true);
     } else {
       this.coalescedSeekAndRender(clamped);
     }
@@ -217,6 +301,7 @@ export class PlaybackController {
     const hit = findClipAtTime(this.project.clips, timeSec);
     if (!hit) {
       this.renderer?.clearBlack();
+      this.renderTextOverlayAt(timeSec);
       return;
     }
 
@@ -236,7 +321,6 @@ export class PlaybackController {
 
     this.preloadNextClip(index);
     const video = this.getActiveVideo();
-    video.muted = true;
 
     const drawWhenReady = () => {
       this.isSeeking = false;
@@ -262,8 +346,14 @@ export class PlaybackController {
       };
       const onSeeked = () => {
         video.removeEventListener('seeked', onSeeked);
+        clearTimeout(metaTimer);
         drawWhenReady();
       };
+      const metaTimer = window.setTimeout(() => {
+        video.removeEventListener('loadedmetadata', onMeta);
+        video.removeEventListener('seeked', onSeeked);
+        drawWhenReady();
+      }, 900);
       video.addEventListener('loadedmetadata', onMeta, { once: true });
       video.addEventListener('seeked', onSeeked, { once: true });
       return;
@@ -280,11 +370,10 @@ export class PlaybackController {
       clearTimeout(fallbackTimer);
       drawWhenReady();
     };
-    // Safety timeout in case browser drops seeked event on rapid scrub
     const fallbackTimer = window.setTimeout(() => {
       video.removeEventListener('seeked', onSeeked);
       drawWhenReady();
-    }, 220);
+    }, 260);
 
     video.addEventListener('seeked', onSeeked, { once: true });
     try {
@@ -296,11 +385,37 @@ export class PlaybackController {
     }
   }
 
-  private syncActiveClipForPlayback(forceSeek: boolean) {
+  private safePlayVideo(slot: 'A' | 'B', video: HTMLVideoElement, allowMuteFallback: boolean) {
+    const isPending = slot === 'A' ? this.playPendingA : this.playPendingB;
+    if (isPending || !video.paused) return;
+    if (slot === 'A') this.playPendingA = true;
+    else this.playPendingB = true;
+
+    const p = video.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (slot === 'A') this.playPendingA = false;
+        else this.playPendingB = false;
+      }).catch((err) => {
+        if (slot === 'A') this.playPendingA = false;
+        else this.playPendingB = false;
+        if (allowMuteFallback && err?.name === 'NotAllowedError' && !video.muted) {
+          video.muted = true;
+          video.play().catch(() => {});
+        }
+      });
+    } else {
+      if (slot === 'A') this.playPendingA = false;
+      else this.playPendingB = false;
+    }
+  }
+
+  private syncActiveClipForPlayback(forceSeek: boolean, fromUserGesture: boolean) {
     if (!this.project) return;
     const hit = findClipAtTime(this.project.clips, this.currentTime);
     if (!hit) {
-      this.pause();
+      this.videoA.pause();
+      this.videoB.pause();
       return;
     }
 
@@ -336,7 +451,7 @@ export class PlaybackController {
     }
 
     if ((forceSeek || switchedClip) && video.readyState >= 1) {
-      if (Math.abs(video.currentTime - sourceTime) > 0.06) {
+      if (Math.abs(video.currentTime - sourceTime) > 0.08) {
         try {
           video.currentTime = sourceTime;
         } catch {
@@ -346,11 +461,56 @@ export class PlaybackController {
     }
 
     if (video.paused) {
-      video.play().catch(() => {
-        // Autoplay fallback if audio blocked: mute and retry
-        video.muted = true;
-        video.play().catch(() => {});
-      });
+      this.safePlayVideo(this.activeSlot, video, !fromUserGesture);
+    }
+  }
+
+  private syncExternalAudioClips(forceSeek: boolean) {
+    if (!this.project) return;
+    const clips: AudioTrackClip[] = this.project.audioClips || [];
+    for (const clip of clips) {
+      const entry = this.audioElements.get(clip.id);
+      if (!entry) continue;
+      const el = entry.el;
+      const dur = getAudioClipDuration(clip);
+      const end = clip.timelineStart + dur;
+      const isInRange =
+        this.isPlaying &&
+        this.currentTime >= clip.timelineStart - 0.02 &&
+        this.currentTime < end - 0.01;
+
+      if (!isInRange) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+
+      const local = Math.max(0, this.currentTime - clip.timelineStart);
+      const sourceTime = clip.trimStart + local;
+      const rem = dur - local;
+      let fadeGain = 1;
+      if (clip.fadeIn > 0 && local < clip.fadeIn) {
+        fadeGain *= Math.max(0, Math.min(1, local / clip.fadeIn));
+      }
+      if (clip.fadeOut > 0 && rem < clip.fadeOut) {
+        fadeGain *= Math.max(0, Math.min(1, rem / clip.fadeOut));
+      }
+
+      const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
+      el.muted = shouldMute;
+      if (!shouldMute) {
+        el.volume = Math.max(0, Math.min(1, clip.volume * fadeGain));
+      }
+
+      if (el.readyState >= 1 && (forceSeek || Math.abs(el.currentTime - sourceTime) > 0.2)) {
+        try {
+          el.currentTime = sourceTime;
+        } catch {
+          // ignore
+        }
+      }
+      if (el.paused) {
+        el.play().catch(() => {});
+      }
     }
   }
 
@@ -359,22 +519,17 @@ export class PlaybackController {
     const dt = Math.min(0.1, Math.max(0, (now - this.lastPerfNow) / 1000));
     this.lastPerfNow = now;
 
-    const total = getTotalTimelineDuration(this.project.clips);
+    const total = getTotalProjectDuration(this.project);
     if (total <= 0) {
       this.pause();
       return;
     }
 
     const hit = findClipAtTime(this.project.clips, this.currentTime);
-    if (!hit) {
-      this.currentTime = total;
-      this.pause();
-      return;
-    }
-
     const video = this.getActiveVideo();
-    // Advance timeline time smoothly using actual video clock if playing steadily, else dt
+
     if (
+      hit &&
       this.currentClipId === hit.clip.id &&
       !video.paused &&
       !video.seeking &&
@@ -382,7 +537,10 @@ export class PlaybackController {
     ) {
       const videoDerivedTime =
         hit.clip.timelineStart + (video.currentTime - hit.clip.trimStart) / hit.clip.speed;
-      if (Number.isFinite(videoDerivedTime) && Math.abs(videoDerivedTime - this.currentTime) < 0.25) {
+      if (
+        Number.isFinite(videoDerivedTime) &&
+        Math.abs(videoDerivedTime - this.currentTime) < 0.25
+      ) {
         this.currentTime = Math.max(this.currentTime, videoDerivedTime);
       } else {
         this.currentTime += dt;
@@ -398,10 +556,15 @@ export class PlaybackController {
       return;
     }
 
-    this.syncActiveClipForPlayback(false);
+    this.syncActiveClipForPlayback(false, false);
+    this.syncExternalAudioClips(false);
+
     const updatedHit = findClipAtTime(this.project.clips, this.currentTime);
     if (updatedHit) {
       this.renderClipFrame(updatedHit.clip, updatedHit.localTime, this.getActiveVideo());
+    } else {
+      this.renderer?.clearBlack();
+      this.renderTextOverlayAt(this.currentTime);
     }
     this.notifyListeners();
 
@@ -415,6 +578,7 @@ export class PlaybackController {
   public renderAtTime(timeSec: number, seekIfPaused: boolean) {
     if (!this.project) {
       this.renderer?.clearBlack();
+      this.clearOverlay();
       return;
     }
     if (seekIfPaused && !this.isPlaying) {
@@ -424,34 +588,64 @@ export class PlaybackController {
     const hit = findClipAtTime(this.project.clips, timeSec);
     if (!hit) {
       this.renderer?.clearBlack();
+      this.renderTextOverlayAt(timeSec);
       return;
     }
     this.renderClipFrame(hit.clip, hit.localTime, this.getActiveVideo());
+  }
+
+  private clearOverlay() {
+    if (!this.overlayCanvas) return;
+    const ctx = this.overlayCanvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+    }
+  }
+
+  private renderTextOverlayAt(timeSec: number) {
+    if (!this.overlayCanvas || !this.project) return;
+    const ctx = this.overlayCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+    drawTextOverlays(
+      ctx,
+      this.overlayCanvas.width,
+      this.overlayCanvas.height,
+      this.project.textClips,
+      timeSec,
+    );
   }
 
   private renderClipFrame(clip: TimelineClip, localTime: number, video: HTMLVideoElement) {
     if (!this.renderer || !this.project) return;
     if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
 
-    const effectiveAdjustments = mergeAdjustments(
-      clip.adjustments,
-      this.project.globalAdjustments,
-      this.project.hasGlobalAdjustmentLayer,
+    const { adjustments, effectPreset } = getEffectiveAdjustmentsAtTime(
+      clip,
+      this.project,
+      this.currentTime,
     );
     const pose = computeClipAnimationPose(clip, localTime);
+    const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
 
     this.renderer.renderFrame({
       source: video,
       sourceWidth: video.videoWidth,
       sourceHeight: video.videoHeight,
-      adjustments: effectiveAdjustments,
+      adjustments,
+      effectPreset,
       bypassAdjustments: this.bypassAdjustments,
       rotation: clip.rotation,
       mirrorH: clip.mirrorH,
+      mirrorV: clip.mirrorV,
       scaleMode: clip.scaleMode,
+      crop: clip.crop,
+      keyframe,
       pose,
       timeSec: this.currentTime,
     });
+
+    this.renderTextOverlayAt(this.currentTime);
   }
 
   public captureThumbnailDataUrl(): string | undefined {
@@ -467,6 +661,9 @@ export class PlaybackController {
       const ctx = thumbCanvas.getContext('2d');
       if (!ctx) return undefined;
       ctx.drawImage(canvas, 0, 0, targetW, targetH);
+      if (this.overlayCanvas && this.overlayCanvas.width > 0) {
+        ctx.drawImage(this.overlayCanvas, 0, 0, targetW, targetH);
+      }
       return thumbCanvas.toDataURL('image/jpeg', 0.72);
     } catch {
       return undefined;
@@ -477,6 +674,12 @@ export class PlaybackController {
     this.pause();
     this.videoA.src = '';
     this.videoB.src = '';
+    for (const entry of this.audioElements.values()) {
+      entry.el.src = '';
+      entry.el.remove();
+    }
+    this.audioElements.clear();
+    this.domHost.remove();
     this.listeners.clear();
   }
 }
