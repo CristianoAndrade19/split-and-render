@@ -91,23 +91,28 @@ export async function extractThumbnailsProgressive(
   height: number,
   onBatch: (thumbnails: string[]) => void,
   frameCount = 6,
+  delayMs = 0,
 ): Promise<string[]> {
+  if (delayMs > 0) {
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
   video.setAttribute('playsinline', 'true');
   video.setAttribute('webkit-playsinline', 'true');
-  video.preload = 'auto';
+  // Use preload="metadata" so 4K/long videos don't buffer gigabytes into RAM just for thumbnails
+  video.preload = 'metadata';
   if (objectUrl.startsWith('http')) {
     video.crossOrigin = 'anonymous';
   }
   video.src = objectUrl;
 
-  // Keep briefly attached in a 1px invisible node so iOS Safari decodes frames cleanly
+  // Keep briefly attached in a 16px low-opacity node so iOS Safari decodes frames cleanly
   video.style.position = 'fixed';
-  video.style.width = '1px';
-  video.style.height = '1px';
-  video.style.opacity = '0.001';
+  video.style.width = '16px';
+  video.style.height = '16px';
+  video.style.opacity = '0.01';
   video.style.pointerEvents = 'none';
   video.style.left = '0';
   video.style.top = '0';
@@ -122,7 +127,7 @@ export async function extractThumbnailsProgressive(
         video.removeEventListener('error', done);
         resolve();
       };
-      const t = window.setTimeout(done, 4000);
+      const t = window.setTimeout(done, 4500);
       if (video.readyState >= 1) {
         done();
         return;
@@ -132,8 +137,8 @@ export async function extractThumbnailsProgressive(
       video.load();
     });
 
-    const thumbH = 68;
-    const thumbW = Math.max(38, Math.round((width / Math.max(1, height)) * thumbH));
+    const thumbH = 56;
+    const thumbW = Math.max(32, Math.round((width / Math.max(1, height)) * thumbH));
     const canvas = document.createElement('canvas');
     canvas.width = thumbW;
     canvas.height = thumbH;
@@ -142,13 +147,13 @@ export async function extractThumbnailsProgressive(
 
     for (let i = 0; i < frameCount; i++) {
       const t = Math.min(
-        Math.max(0.05, duration - 0.05),
-        Math.max(0.05, ((i + 0.15) / frameCount) * duration),
+        Math.max(0.1, duration - 0.1),
+        Math.max(0.1, ((i + 0.15) / frameCount) * duration),
       );
       await seekVideo(video, t);
       try {
         ctx.drawImage(video, 0, 0, thumbW, thumbH);
-        const url = canvas.toDataURL('image/jpeg', 0.55);
+        const url = canvas.toDataURL('image/jpeg', 0.52);
         thumbnails.push(url);
         if (i === 0 || i === frameCount - 1 || i % 2 === 1) {
           onBatch([...thumbnails]);
@@ -156,8 +161,8 @@ export async function extractThumbnailsProgressive(
       } catch {
         // Ignore single frame draw errors
       }
-      // Yield to main thread so playback/UI stays 60fps
-      await new Promise((r) => setTimeout(r, 16));
+      // Yield generously to keep playback decoder smooth on 4K videos
+      await new Promise((r) => setTimeout(r, 40));
     }
   } finally {
     video.src = '';

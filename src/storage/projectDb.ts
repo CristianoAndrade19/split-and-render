@@ -6,8 +6,10 @@ const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_MEDIA = 'mediaAssets';
 
-// For files larger than 80 MB, avoid duplicating into an ArrayBuffer in RAM on iPhone
+// For files <= 80 MB, read ArrayBuffer before IDB tx (iOS Safari File serialization fix).
+// For files > 180 MB (e.g. long 4K60 videos), stream directly from OS File without copying GBs into IndexedDB!
 const MAX_ARRAYBUFFER_BYTES = 80 * 1024 * 1024;
+export const MAX_PERSIST_MEDIA_BYTES = 180 * 1024 * 1024;
 
 interface StoredMediaRecord {
   id: string;
@@ -56,7 +58,12 @@ function txComplete(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export async function dbSaveMediaAsset(asset: MediaAsset): Promise<void> {
+export async function dbSaveMediaAsset(asset: MediaAsset): Promise<boolean> {
+  if (asset.sizeBytes > MAX_PERSIST_MEDIA_BYTES) {
+    // Skip copying multi-hundred-MB / multi-GB 4K videos into IndexedDB to avoid saturating iPhone storage & RAM
+    return false;
+  }
+
   const mimeType = asset.blob.type || (asset.kind === 'audio' ? 'audio/mpeg' : 'video/mp4');
   let data: ArrayBuffer | undefined;
   let blobField: Blob | undefined;
@@ -87,6 +94,7 @@ export async function dbSaveMediaAsset(asset: MediaAsset): Promise<void> {
     };
     store.put(record);
     await txComplete(tx);
+    return true;
   } finally {
     db.close();
   }

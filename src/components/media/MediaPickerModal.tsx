@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
-import { Check, Film, FolderPlus, Sparkles, X } from 'lucide-react';
+import { Check, Film, FolderPlus, HardDrive, Sparkles, X } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
+import { formatBytes } from '../../utils/format';
 
 interface SampleItem {
   id: string;
@@ -42,6 +43,7 @@ export const MediaPickerModal: React.FC = () => {
   const createProjectWithSampleClips = useEditorStore((s) => s.createProjectWithSampleClips);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const turboFilesInputRef = useRef<HTMLInputElement | null>(null);
   const [tab, setTab] = useState<'device' | 'samples'>('device');
   const [queuedFiles, setQueuedFiles] = useState<{ file: File; previewUrl: string }[]>([]);
   const [selectedSampleIds, setSelectedSampleIds] = useState<string[]>([
@@ -187,6 +189,13 @@ export const MediaPickerModal: React.FC = () => {
           onChange={handleFilePick}
           style={{ display: 'none' }}
         />
+        <input
+          ref={turboFilesInputRef}
+          type="file"
+          multiple
+          onChange={handleFilePick}
+          style={{ display: 'none' }}
+        />
 
         {tab === 'device' ? (
           <div>
@@ -195,7 +204,7 @@ export const MediaPickerModal: React.FC = () => {
               onClick={() => fileInputRef.current?.click()}
               style={{
                 width: '100%',
-                padding: '18px 14px',
+                padding: '16px 14px',
                 borderRadius: 12,
                 background: '#141418',
                 border: '1.5px dashed rgba(0, 229, 223, 0.45)',
@@ -203,18 +212,56 @@ export const MediaPickerModal: React.FC = () => {
                 display: 'flex',
                 flexDirection: 'column',
                 alignItems: 'center',
-                gap: 8,
+                gap: 6,
                 cursor: 'pointer',
               }}
             >
-              <FolderPlus size={26} color="#00E5DF" />
+              <FolderPlus size={24} color="#00E5DF" />
               <span style={{ fontSize: 14, fontWeight: 700 }}>
-                Selecionar vídeos do dispositivo
+                Selecionar vídeos da Galeria
               </span>
               <span style={{ fontSize: 11, color: '#9ca3af' }}>
                 MP4, MOV, WebM · Suporta múltiplos clipes
               </span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => turboFilesInputRef.current?.click()}
+              style={{
+                width: '100%',
+                marginTop: 8,
+                padding: '11px 12px',
+                borderRadius: 10,
+                background: '#12181a',
+                border: '1px solid rgba(0, 229, 223, 0.25)',
+                color: '#00E5DF',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              <HardDrive size={15} />
+              <span>Modo Turbo 4K / Arquivos (sem converter no iOS)</span>
+            </button>
+
+            <div
+              style={{
+                marginTop: 8,
+                fontSize: 11,
+                color: '#6b7280',
+                lineHeight: 1.4,
+                textAlign: 'center',
+                padding: '0 6px',
+              }}
+            >
+              Dica iPhone para vídeos 4K longos: na Galeria toque em <b>Opções → Formato: Atual</b>{' '}
+              ou salve em <b>Arquivos</b> e use o Modo Turbo acima para evitar a demora de conversão do iOS.
+            </div>
 
             {queuedFiles.length === 0 ? (
               <div
@@ -270,12 +317,37 @@ export const MediaPickerModal: React.FC = () => {
                       border: '2px solid #00E5DF',
                     }}
                   >
-                    <video
-                      src={item.previewUrl}
-                      muted
-                      playsInline
-                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                    />
+                    {item.file.size > 120 * 1024 * 1024 ? (
+                      <div
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 6,
+                          padding: 8,
+                          background: 'linear-gradient(135deg, #161b22, #0d1117)',
+                        }}
+                      >
+                        <Film size={24} color="#00E5DF" />
+                        <span
+                          className="tabular-nums"
+                          style={{ fontSize: 10, fontWeight: 700, color: '#00E5DF' }}
+                        >
+                          {formatBytes(item.file.size)}
+                        </span>
+                      </div>
+                    ) : (
+                      <video
+                        src={item.previewUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                      />
+                    )}
                     <div
                       style={{
                         position: 'absolute',

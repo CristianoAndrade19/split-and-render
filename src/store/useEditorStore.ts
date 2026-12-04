@@ -21,6 +21,7 @@ import {
   trimOverlaySpan,
 } from '../engine/math/timelineOps';
 import {
+  MAX_PERSIST_MEDIA_BYTES,
   dbDeleteProjectAndOrphanMedia,
   dbLoadAllMediaAssets,
   dbLoadAllProjects,
@@ -262,6 +263,7 @@ async function importVideoFast(
   name: string,
   blob: Blob,
   onBackgroundThumbs: (mediaId: string, thumbnails: string[]) => void,
+  onHeavyFileNotice?: (sizeBytes: number) => void,
 ): Promise<MediaAsset> {
   const id = makeId('media');
   const objectUrl = URL.createObjectURL(blob);
@@ -280,11 +282,16 @@ async function importVideoFast(
     thumbnails: [],
   };
 
-  // Persist asset in background without blocking the UI
-  void dbSaveMediaAsset(asset).catch(() => {});
+  const isHeavy = blob.size > MAX_PERSIST_MEDIA_BYTES || meta.duration > 120;
+  if (blob.size > MAX_PERSIST_MEDIA_BYTES) {
+    onHeavyFileNotice?.(blob.size);
+  } else {
+    void dbSaveMediaAsset(asset).catch(() => {});
+  }
 
-  // Extract thumbnails progressively in background so long/heavy videos never stall import
-  const frameCount = meta.duration > 30 ? 8 : 6;
+  // For heavy 4K/long videos, delay background thumbnail extraction and extract only 3 lightweight frames so hardware decoder stays free for playback
+  const frameCount = isHeavy ? 3 : 6;
+  const delayMs = isHeavy ? 750 : 120;
   void extractThumbnailsProgressive(
     objectUrl,
     meta.duration,
@@ -294,10 +301,13 @@ async function importVideoFast(
       onBackgroundThumbs(id, thumbs);
     },
     frameCount,
+    delayMs,
   ).then((finalThumbs) => {
     if (finalThumbs.length > 0) {
       onBackgroundThumbs(id, finalThumbs);
-      void dbUpdateMediaThumbnails(id, finalThumbs);
+      if (blob.size <= MAX_PERSIST_MEDIA_BYTES) {
+        void dbUpdateMediaThumbnails(id, finalThumbs);
+      }
     }
   });
 
@@ -421,7 +431,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (files.length === 0) return;
       const assets = await Promise.all(
         files.map((file) =>
-          importVideoFast(file.name.replace(/\.[^.]+$/, ''), file, handleBackgroundThumbs),
+          importVideoFast(
+            file.name.replace(/\.[^.]+$/, ''),
+            file,
+            handleBackgroundThumbs,
+            (bytes) => {
+              const mb = Math.round(bytes / (1024 * 1024));
+              get().showToast(`Vídeo grande (${mb} MB) em modo streaming rápido`);
+            },
+          ),
         ),
       );
       const newMediaMap = { ...get().mediaMap };
@@ -496,7 +514,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
       const assets = await Promise.all(
         files.map((f) =>
-          importVideoFast(f.name.replace(/\.[^.]+$/, ''), f, handleBackgroundThumbs),
+          importVideoFast(
+            f.name.replace(/\.[^.]+$/, ''),
+            f,
+            handleBackgroundThumbs,
+            (bytes) => {
+              const mb = Math.round(bytes / (1024 * 1024));
+              get().showToast(`Vídeo grande (${mb} MB) em modo streaming rápido`);
+            },
+          ),
         ),
       );
       const newMediaMap = { ...get().mediaMap };
