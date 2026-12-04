@@ -15,39 +15,26 @@
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <style>
-      @keyframes ccBootHint {
-        0%, 85% { opacity: 0; }
-        100% { opacity: 1; }
-      }
-      .cc-boot-hint {
-        opacity: 0;
-        animation: ccBootHint 2.2s ease forwards;
-        min-height: 100dvh;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        padding: 24px;
-        text-align: center;
-        font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-        color: #e5e7eb;
-        background: #000000;
-      }
-    </style>
   </head>
   <body style="background:#000000;color:#ffffff;margin:0" class="bg-black text-white antialiased overflow-hidden select-none">
     <div id="root">
-      <div class="cc-boot-hint">
-        <div style="color:#00E5DF;font-weight:800;font-size:18px;margin-bottom:10px;">
-          CapCut Mobile
-        </div>
-        <div style="max-width:340px;font-size:13px;line-height:1.5;color:#9ca3af;">
-          Se esta tela permanecer aqui, o GitHub Pages está servindo os arquivos crus da branch
-          <b>main</b> em vez da versão compilada. No repositório do GitHub, abra
-          <b>Settings → Pages</b> e mude <b>Source</b> para <b>GitHub Actions</b> (ou selecione a
-          branch <b>gh-pages</b>).
-        </div>
+      <div
+        style="
+          min-height: 100dvh;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 10px;
+          background: #000000;
+          color: #00e5df;
+          font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+          font-weight: 700;
+          font-size: 15px;
+        "
+      >
+        <span>CapCut</span>
+        <span style="font-size: 12px; font-weight: 500; color: #9ca3af;">Carregando estúdio...</span>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>
