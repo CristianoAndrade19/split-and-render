@@ -502,9 +502,14 @@ vec3 hsl2rgb(vec3 hsl) {
 }
 
 // Converte deslocamento xy do disco de cor em offset RGB balanceado (luma neutro)
+// Guarda contra atan(0.0, 0.0) que retorna NaN na GPU Apple Metal (iPhone/iPad)
 vec3 wheelOffsetRgb(vec2 xy) {
+  float mag = length(xy);
+  if (mag < 1e-4) {
+    return vec3(0.0);
+  }
   float angle = atan(xy.y, xy.x);
-  float mag = min(1.0, length(xy));
+  mag = min(1.0, mag);
   // 0 rad = Vermelho (+R), 2pi/3 = Verde (+G), 4pi/3 = Azul (+B)
   vec3 dir = vec3(
     cos(angle),
@@ -527,11 +532,11 @@ void main() {
 
   // 1. Exposicao em espaco linearizado com shoulder suave
   if (abs(u_exposure) > 1e-4) {
-    vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2));
+    vec3 lin = pow(max(c, vec3(1e-5)), vec3(2.2));
     lin *= exp2(u_exposure * 1.85);
     // Compressao suave de altas-luzes (evita clipping duro)
     lin = lin / (1.0 + max(vec3(0.0), lin - 0.85) * 0.45);
-    c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    c = pow(clamp(lin, 1e-5, 1.0), vec3(1.0 / 2.2));
   }
 
   // 2. Luminosidade / Brilliance (recupera sombras e realca meios-tons)
@@ -560,8 +565,8 @@ void main() {
   // 5. Destaques & Sombras
   if (abs(u_highlights) > 1e-4 || abs(u_shadows) > 1e-4) {
     float l = dot(c, LUMA_W);
-    float shadowMask = pow(1.0 - smoothstep(0.0, 0.58, l), 1.35);
-    float highMask = pow(smoothstep(0.42, 1.0, l), 1.35);
+    float shadowMask = pow(max(1e-5, 1.0 - smoothstep(0.0, 0.58, l)), 1.35);
+    float highMask = pow(max(1e-5, smoothstep(0.42, 1.0, l)), 1.35);
     float delta = u_shadows * 0.42 * shadowMask + u_highlights * 0.42 * highMask;
     c = clamp(c + delta, 0.0, 1.0);
   }
@@ -624,7 +629,8 @@ void main() {
         float diff = abs(hsl.x - HSL_CENTERS[i]);
         diff = min(diff, 1.0 - diff);
         // Banda de influencia suave (~45 graus de meia-largura)
-        float w = pow(max(0.0, 1.0 - diff / 0.135), 1.6);
+        float rawW = max(0.0, 1.0 - diff / 0.135);
+        float w = rawW > 1e-4 ? pow(rawW, 1.6) : 0.0;
         hueShift += adj.x * w * 0.10;
         satShift += adj.y * w;
         lumShift += adj.z * w;
