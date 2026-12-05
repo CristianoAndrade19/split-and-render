@@ -30,11 +30,14 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const videoStageRef = useRef<HTMLDivElement | null>(null);
+  const flashOverlayRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<VideoRenderer | null>(null);
 
   const [comparing, setComparing] = useState(false);
+  const [renderMode, setRenderMode] = useState<'hardware' | 'webgl'>(playback.getRenderMode());
   const [canvasCssSize, setCanvasCssSize] = useState({ w: 200, h: 356 });
 
   const cropDragRef = useRef<{
@@ -68,12 +71,18 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   useEffect(() => {
     const canvas = canvasRef.current;
     const overlay = overlayRef.current;
+    const videoStage = videoStageRef.current;
+    const flashOverlay = flashOverlayRef.current;
     if (!canvas) return;
     const renderer = new VideoRenderer(canvas);
     rendererRef.current = renderer;
+    playback.attachVideoStage(videoStage, flashOverlay, canvas);
     playback.attachRenderer(renderer, overlay);
+    const unsubMode = playback.subscribeRenderMode(setRenderMode);
 
     return () => {
+      unsubMode();
+      playback.attachVideoStage(null, null, null);
       playback.attachRenderer(null, null);
       renderer.dispose();
       rendererRef.current = null;
@@ -164,6 +173,26 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     if (!project || activeDrawer !== 'overlay' || selectedLayer?.kind !== 'overlay') return null;
     return (project.overlayClips || []).find((ov) => ov.id === selectedLayer.id) ?? null;
   }, [project, activeDrawer, selectedLayer]);
+
+  // Direct hardware mode CSS background (matches Pass 2 solid/gradient/image background behind <video>)
+  const directBgStyle = useMemo<React.CSSProperties>(() => {
+    const bg = project?.canvasBackground;
+    if (!bg || bg.mode === 'black' || bg.mode === 'blur') return { background: '#000000' };
+    if (bg.mode === 'color') return { background: bg.color || '#000000' };
+    if (bg.mode === 'gradient') {
+      return {
+        background: `linear-gradient(${bg.gradientAngleDeg ?? 135}deg, ${bg.color || '#0f172a'}, ${bg.gradientColor2 || '#1e1b4b'})`,
+      };
+    }
+    if (bg.mode === 'image' && bg.imageMediaId && mediaMap[bg.imageMediaId]?.objectUrl) {
+      return {
+        backgroundImage: `url(${mediaMap[bg.imageMediaId].objectUrl})`,
+        backgroundSize: 'cover',
+        backgroundPosition: 'center',
+      };
+    }
+    return { background: '#000000' };
+  }, [project?.canvasBackground, mediaMap]);
 
   const selectedClip = project?.clips.find((c) => c.id === selectedClipId);
   const showCompareBtn =
@@ -328,24 +357,58 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
       }}
     >
       <div
+        onClick={() => playback.togglePlay()}
         style={{
           position: 'relative',
           width: canvasCssSize.w,
           height: canvasCssSize.h,
+          borderRadius: 4,
+          overflow: 'hidden',
+          boxShadow: '0 0 0 1px rgba(255,255,255,0.06)',
+          cursor: 'pointer',
+          ...directBgStyle,
         }}
       >
+        {/* Zero-copy Native Hardware <video> Stage (60fps AVPlayerLayer on iOS Metal / GPU overlay on Chrome) */}
+        <div
+          ref={videoStageRef}
+          data-testid="direct-video-stage"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            overflow: 'hidden',
+            pointerEvents: 'none',
+            zIndex: 1,
+          }}
+        />
+
+        {/* WebGL2 Full Shader Canvas (transparent when Hardware Direct Mode is active) */}
         <canvas
           ref={canvasRef}
           data-testid="preview-canvas"
-          onClick={() => playback.togglePlay()}
           style={{
+            position: 'relative',
+            zIndex: 3,
             display: 'block',
             borderRadius: 4,
             background: '#000000',
-            boxShadow: '0 0 0 1px rgba(255,255,255,0.06)',
-            cursor: 'pointer',
+            pointerEvents: 'none',
           }}
         />
+
+        {/* Flash animation overlay for Direct Hardware Mode */}
+        <div
+          ref={flashOverlayRef}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            opacity: 0,
+            pointerEvents: 'none',
+            zIndex: 4,
+          }}
+        />
+
+        {/* 2D Subtitles / Text Overlay Canvas */}
         <canvas
           ref={overlayRef}
           style={{
@@ -353,6 +416,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             pointerEvents: 'none',
             borderRadius: 4,
+            zIndex: 5,
           }}
         />
 
@@ -558,15 +622,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         )}
       </div>
 
-      {/* Subtle 480p live preview badge (export keeps chosen 1080p60 quality) */}
+      {/* Live Preview Engine Mode Badge (Hardware 60fps Direct vs GPU 480p Shaders) */}
       <div
         data-testid="preview-480p-badge"
-        title="Preview ao vivo em 480p para máxima fluidez (a exportação mantém a resolução configurada)"
+        title="Modo do preview ao vivo (exportação mantém 100% dos shaders na resolução escolhida)"
         style={{
           position: 'absolute',
           left: 10,
           top: 8,
-          background: 'rgba(18, 18, 22, 0.72)',
+          background: 'rgba(18, 18, 22, 0.76)',
           border: '1px solid rgba(255, 255, 255, 0.1)',
           borderRadius: 999,
           padding: '2px 7px',
@@ -578,7 +642,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           backdropFilter: 'blur(6px)',
         }}
       >
-        PREVIEW <span style={{ color: '#00E5DF' }}>480p</span>
+        {renderMode === 'hardware' ? (
+          <>
+            DIRETO <span style={{ color: '#34d399' }}>60fps</span>
+          </>
+        ) : (
+          <>
+            GPU <span style={{ color: '#00E5DF' }}>480p</span>
+          </>
+        )}
       </div>
 
       {comparing && (

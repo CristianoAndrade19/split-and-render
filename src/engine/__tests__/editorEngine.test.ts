@@ -13,6 +13,11 @@ import {
   getBitrateBps,
 } from '../export/VideoExporter';
 import {
+  buildDirectHardwareCssFilter,
+  canUseDirectHardwareVideo,
+  hasWebGlOnlyAdjustments,
+} from '../playback/PlaybackController';
+import {
   computePreview480pDimensions,
   hasPass1ColorWork,
   scaleSourceToBounds,
@@ -671,5 +676,99 @@ describe('Missing Media Catalog & Relink Matching', () => {
       },
     });
     expect(afterRelink).toHaveLength(0);
+  });
+});
+
+describe('Direct Hardware 60fps Video Routing', () => {
+  it('routes raw/basic-graded/keyframed playback to zero-copy Direct Hardware <video> and switches to WebGL2 for advanced shaders', () => {
+    const clip = makeClip('c1', 6);
+    const project: Project = {
+      id: 'p_hw',
+      name: 'HW',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [clip],
+      overlayClips: [],
+      adjustmentClips: [],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+    const neutralPose = computeClipAnimationPose(clip, 1.0);
+    const defAdj = createDefaultAdjustments();
+
+    // Ungraded clip with zoom keyframes -> Direct Hardware 60fps!
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: defAdj,
+        effectPreset: 'none',
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+      }),
+    ).toBe(true);
+
+    // Basic brightness/contrast while playing -> Direct Hardware 60fps via GPU CSS filter!
+    const basicAdj = createDefaultAdjustments();
+    basicAdj.brightness = 15;
+    basicAdj.contrast = 20;
+    expect(hasWebGlOnlyAdjustments(basicAdj, 'none')).toBe(false);
+    expect(buildDirectHardwareCssFilter(basicAdj, false)).toContain('brightness(');
+    expect(buildDirectHardwareCssFilter(basicAdj, false)).toContain('contrast(');
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: basicAdj,
+        effectPreset: 'none',
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+      }),
+    ).toBe(true);
+
+    // Lightroom Mask or Blur BG or HSL -> seamlessly switches to WebGL2!
+    const radialMask = { ...createDefaultMask('adjustment'), type: 'radial' as const };
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: defAdj,
+        effectPreset: 'none',
+        mask: radialMask,
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+      }),
+    ).toBe(false);
+
+    project.canvasBackground = { ...createDefaultCanvasBackground(), mode: 'blur' };
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: defAdj,
+        effectPreset: 'none',
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+      }),
+    ).toBe(false);
   });
 });

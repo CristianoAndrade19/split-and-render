@@ -300,11 +300,12 @@ export class VideoRenderer {
   private overlayTexAllocH = 0;
 
   private isExport: boolean;
-  private useStagingCanvas: boolean;
+  private videoUploadMode: 'direct' | 'probe' | 'staging';
   private maxShortDim: number;
   private maxLongDim: number;
   private stagingCanvas: HTMLCanvasElement | null = null;
   private stagingCtx: CanvasRenderingContext2D | null = null;
+  private probePixel = new Uint8Array(4);
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
   private p2Locs: Record<string, WebGLUniformLocation | null> = {};
@@ -314,7 +315,8 @@ export class VideoRenderer {
   constructor(canvas: HTMLCanvasElement, options?: { isExport?: boolean }) {
     this.canvas = canvas;
     this.isExport = Boolean(options?.isExport);
-    this.useStagingCanvas = detectWebKitOrIOS();
+    // On iOS/WebKit, auto-probe zero-copy GPU texImage2D(video) once before ever falling back to slow CPU stagingCanvas!
+    this.videoUploadMode = detectWebKitOrIOS() ? 'probe' : 'direct';
     // Live playback strictly runs at 480p (short<=480, long<=854) for effortless 60fps fluidity; export uses full 1080p!
     this.maxShortDim = this.isExport ? 1080 : LIVE_PREVIEW_MAX_SHORT;
     this.maxLongDim = this.isExport ? 1920 : LIVE_PREVIEW_MAX_LONG;
@@ -615,11 +617,15 @@ export class VideoRenderer {
       setAlloc(elW, elH);
     };
 
-    if (isVideoEl && this.useStagingCanvas) {
-      const stage = this.ensureStagingCanvas(w, h);
+    if (isVideoEl && this.videoUploadMode === 'staging') {
+      // Fallback staging path (only used if WebKit fails direct zero-copy GPU upload):
+      // Keep live staging ultra-light (<=360p) so even fallback stays smooth!
+      const sw = this.isExport ? w : Math.min(w, Math.round((w / Math.max(1, Math.min(w, h))) * 360) & ~1 || w);
+      const sh = this.isExport ? h : Math.min(h, Math.round((h / Math.max(1, Math.min(w, h))) * 360) & ~1 || h);
+      const stage = this.ensureStagingCanvas(Math.max(2, sw), Math.max(2, sh));
       if (stage && this.stagingCtx) {
-        this.stagingCtx.drawImage(source, 0, 0, w, h);
-        uploadElement(stage, w, h);
+        this.stagingCtx.drawImage(source, 0, 0, stage.width, stage.height);
+        uploadElement(stage, stage.width, stage.height);
         return;
       }
     }
@@ -638,6 +644,7 @@ export class VideoRenderer {
     try {
       uploadElement(source, nativeW, nativeH);
     } catch {
+      if (isVideoEl) this.videoUploadMode = 'staging';
       const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, w, h);
@@ -752,6 +759,34 @@ export class VideoRenderer {
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // One-time WebKit/iOS zero-copy verification: confirms direct GPU texImage2D(video) rendered real pixels.
+    // Runs at most once on the first non-black frame (0ms overhead on all subsequent frames!).
+    const isVideoEl =
+      typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
+    if (isVideoEl && this.videoUploadMode === 'probe' && source.readyState >= 2) {
+      gl.readPixels(fboW >> 1, fboH >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.probePixel);
+      if (this.probePixel[0] + this.probePixel[1] + this.probePixel[2] > 2) {
+        this.videoUploadMode = 'direct';
+      } else {
+        // Check a tiny 16x16 staging sample to distinguish a legitimately black video frame from a WebKit GPU upload bug
+        const stage = this.ensureStagingCanvas(16, 16);
+        if (stage && this.stagingCtx) {
+          try {
+            this.stagingCtx.drawImage(source, 0, 0, 16, 16);
+            const sample = this.stagingCtx.getImageData(8, 8, 1, 1).data;
+            if (sample[0] + sample[1] + sample[2] > 4) {
+              // Direct upload was black while 2D drawImage had real video pixels -> switch to fast 360p staging fallback
+              this.videoUploadMode = 'staging';
+              this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH, 'video');
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
 
     // ---- PASS 2: Canvas Background, Crop, Rotation, Keyframe Zoom/Pan, Effects ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
