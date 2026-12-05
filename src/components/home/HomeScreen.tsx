@@ -119,6 +119,19 @@ export const HomeScreen: React.FC = () => {
           >
             MOBILE
           </span>
+          <span
+            style={{
+              fontSize: 10,
+              fontWeight: 600,
+              padding: '2px 5px',
+              borderRadius: 4,
+              background: 'rgba(255, 255, 255, 0.08)',
+              color: '#9ca3af',
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            v{__APP_VERSION__}
+          </span>
         </div>
 
         <button
