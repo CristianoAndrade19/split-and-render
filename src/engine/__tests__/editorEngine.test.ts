@@ -17,6 +17,8 @@ import {
   buildDirectHardwareCssFilter,
   buildDirectVignetteCss,
   canUseDirectHardwareVideo,
+  computePrerollPlaybackRate,
+  computePrerollStageTime,
   findNextJumpClip,
   hasWebGlOnlyAdjustments,
   isContiguousVideoCut,
@@ -856,5 +858,39 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
 
     // Only contiguous splits remaining -> returns null (no standby swap needed!)
     expect(findNextJumpClip([c1, c2, c3], 0)).toBeNull();
+  });
+
+  it('pre-stages jump cuts 450ms early with a 550ms pre-roll runway and steers standby rate via PLL without seeking', () => {
+    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.45s early (44.55s) with 0.55s pre-roll window
+    const stage1x = computePrerollStageTime(45.0, 1.0, false, 55.0);
+    expect(stage1x.stageTime).toBeCloseTo(44.55, 2);
+    expect(stage1x.prerollWindowSec).toBeCloseTo(0.55, 2);
+    expect(stage1x.hasLongLead).toBe(true);
+
+    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.225s -> 44.775s)
+    const stageHalf = computePrerollStageTime(45.0, 0.5, false, 55.0);
+    expect(stageHalf.stageTime).toBeCloseTo(44.775, 3);
+    expect(stageHalf.hasLongLead).toBe(true);
+
+    // Jump to a clip starting at 0:00 -> stages at 0.001s with short 85ms wake-up window
+    const stageZero = computePrerollStageTime(0, 1.0, false, 10.0);
+    expect(stageZero.stageTime).toBeCloseTo(0.001, 3);
+    expect(stageZero.prerollWindowSec).toBeCloseTo(0.085, 3);
+    expect(stageZero.hasLongLead).toBe(false);
+
+    // PLL rate controller:
+    // Ideal at remaining=0.25s before trimStart=45.0s (1x) is 44.75s.
+    // If iOS decoder woke up slow (currently at 44.55s -> 0.20s behind), speeds up cleanly without seeking!
+    const catchUpRate = computePrerollPlaybackRate(44.55, 45.0, 0.25, 1.0);
+    expect(catchUpRate).toBeGreaterThan(1.3);
+    expect(catchUpRate).toBeLessThanOrEqual(1.65);
+
+    // If decoder woke up fast (currently at 44.85s -> 0.10s ahead), brakes smoothly!
+    const brakeRate = computePrerollPlaybackRate(44.85, 45.0, 0.25, 1.0);
+    expect(brakeRate).toBeLessThan(0.85);
+    expect(brakeRate).toBeGreaterThanOrEqual(0.55);
+
+    // Inside final 40ms before the cut -> locks cleanly onto exact targetRate!
+    expect(computePrerollPlaybackRate(44.95, 45.0, 0.03, 1.0)).toBe(1.0);
   });
 });

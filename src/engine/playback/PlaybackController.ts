@@ -36,6 +36,22 @@ type TimeListener = (timeSec: number, isPlaying: boolean) => void;
 
 const MAX_VARISPEED_DECODE_BYTES = 120 * 1024 * 1024;
 
+const IS_APPLE_MOBILE =
+  typeof navigator !== 'undefined' &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+
+function configurePlaybackAudioSession() {
+  try {
+    const nav = navigator as Navigator & { audioSession?: { type: string } };
+    if (nav.audioSession && nav.audioSession.type !== 'playback') {
+      nav.audioSession.type = 'playback';
+    }
+  } catch {
+    // ignore on browsers without Navigator.audioSession
+  }
+}
+
 function disablePitchPreservation(media: HTMLMediaElement) {
   const m = media as HTMLMediaElement & {
     preservesPitch?: boolean;
@@ -105,6 +121,65 @@ export function findNextJumpClip(
     prev = candidate;
   }
   return null;
+}
+
+/**
+ * Computes where to pre-stage standbyVideo before a non-contiguous jump cut and how early to begin
+ * silent hardware pre-roll. Uses a 450ms–550ms lead so iOS 4K60 HEVC AVPlayer has ample runway to
+ * decode the preceding IDR GOP and lock onto 60fps BEFORE the cut millisecond arrives!
+ */
+export function computePrerollStageTime(
+  trimStart: number,
+  nextSpeed: number,
+  reversed: boolean,
+  trimEnd: number,
+): { stageTime: number; prerollWindowSec: number; hasLongLead: boolean } {
+  const targetStart = reversed ? trimEnd : trimStart;
+  if (reversed) {
+    return { stageTime: Math.max(0.001, targetStart), prerollWindowSec: 0, hasLongLead: false };
+  }
+  const rate = Math.max(0.25, Math.min(4, nextSpeed || 1));
+  const desiredLead = 0.45 * rate;
+  if (targetStart >= desiredLead + 0.05) {
+    return {
+      stageTime: Math.max(0.001, targetStart - desiredLead),
+      prerollWindowSec: 0.55,
+      hasLongLead: true,
+    };
+  }
+  if (targetStart >= 0.14 * rate) {
+    const shortLead = Math.min(desiredLead, targetStart * 0.85);
+    return {
+      stageTime: Math.max(0.001, targetStart - shortLead),
+      prerollWindowSec: Math.min(0.5, shortLead / rate + 0.08),
+      hasLongLead: true,
+    };
+  }
+  return {
+    stageTime: Math.max(0.001, targetStart),
+    prerollWindowSec: 0.085,
+    hasLongLead: false,
+  };
+}
+
+/**
+ * Broadcast-style Phase-Locked Loop (PLL) rate controller for silent standby pre-roll.
+ * Gently nudges standbyVideo.playbackRate so it arrives on `trimStart` at the exact cut frame
+ * with ZERO seeks, compensating for variable iOS 4K60 HEVC AVPlayer spin-up latency (30ms–400ms).
+ */
+export function computePrerollPlaybackRate(
+  standbyCurrentTime: number,
+  trimStart: number,
+  remainingSec: number,
+  targetRate: number,
+): number {
+  const base = Math.max(0.25, Math.min(4, targetRate || 1));
+  if (remainingSec <= 0.04) return base;
+  const idealTime = trimStart - remainingSec * base;
+  const err = standbyCurrentTime - idealTime;
+  if (Math.abs(err) <= 0.025) return base;
+  const factor = err > 0 ? Math.max(0.55, 1 - err * 2.2) : Math.min(1.65, 1 - err * 2.5);
+  return Math.max(0.25, Math.min(4, base * factor));
 }
 
 export function hasWebGlOnlyAdjustments(
@@ -290,6 +365,7 @@ export class PlaybackController {
   private activeSlot: 'A' | 'B' = 'A';
   private loadedMediaA: string | null = null;
   private loadedMediaB: string | null = null;
+  private slotBBlobUrl: string | null = null;
   private playPendingA = false;
   private playPendingB = false;
 
@@ -495,7 +571,9 @@ export class PlaybackController {
     if (this.videoStageEl && v.parentElement === this.videoStageEl) {
       v.style.width = '100%';
       v.style.height = '100%';
-      v.style.opacity = '0.001';
+      // 0.004 -> alpha = 1/255 in 8-bit compositing: invisible to the eye, yet impossible for iOS WebKit
+      // to cull from the CALayer tree, keeping standbyVideo's hardware decoder warm during pre-roll!
+      v.style.opacity = '0.004';
     } else {
       v.style.width = '16px';
       v.style.height = '16px';
@@ -587,6 +665,8 @@ export class PlaybackController {
     this.visualDirty = true;
     this.lastTextSig = '';
     this.lastPreloadedForClipId = null;
+    this.preloadedTargetClipId = null;
+    this.prerollingClipId = null;
     if (!project) {
       this.pause();
       this.renderer?.clearBlack();
@@ -911,7 +991,28 @@ export class PlaybackController {
       } else {
         video.removeAttribute('crossorigin');
       }
-      video.src = asset.objectUrl;
+      let srcUrl = asset.objectUrl;
+      // Give Slot B its own independent zero-copy Blob URL handle so jumping within the SAME 4K file
+      // never causes iOS WebKit BlobResourceHandle byte-range lock contention between videoA & videoB!
+      if (slot === 'B') {
+        if (this.slotBBlobUrl) {
+          try {
+            URL.revokeObjectURL(this.slotBBlobUrl);
+          } catch {
+            // ignore
+          }
+          this.slotBBlobUrl = null;
+        }
+        if (asset.blob && asset.blob.size > 0 && typeof URL.createObjectURL === 'function') {
+          try {
+            this.slotBBlobUrl = URL.createObjectURL(asset.blob);
+            srcUrl = this.slotBBlobUrl;
+          } catch {
+            srcUrl = asset.objectUrl;
+          }
+        }
+      }
+      video.src = srcUrl;
       video.load();
       disablePitchPreservation(video);
       if (slot === 'A') this.loadedMediaA = mediaId;
@@ -947,15 +1048,19 @@ export class PlaybackController {
       return;
     }
 
-    const targetStart = nextClip.reversed ? nextClip.trimEnd : nextClip.trimStart;
     if (standbyVideo.readyState >= 1) {
       if (!standbyVideo.paused) standbyVideo.pause();
-      // Pre-stage ~100ms of playback ahead of targetStart (scaled by nextClip speed) so silent pre-roll lands on frame 0!
-      const nextRate = Math.max(0.25, Math.min(4, nextClip.speed || 1));
-      const desiredLead = 0.1 * nextRate;
-      const preRollLead = !nextClip.reversed && targetStart >= desiredLead + 0.02 ? desiredLead : 0;
-      const stageTime = Math.max(0.001, targetStart - preRollLead);
-      if (Math.abs(standbyVideo.currentTime - stageTime) > 0.06 && !standbyVideo.seeking) {
+      const { stageTime } = computePrerollStageTime(
+        nextClip.trimStart,
+        nextClip.speed,
+        nextClip.reversed,
+        nextClip.trimEnd,
+      );
+      if (Math.abs(standbyVideo.currentTime - stageTime) > 0.06) {
+        if (standbyVideo.seeking) {
+          // Retry staging on the next frame once the in-flight seek completes
+          return;
+        }
         try {
           standbyVideo.currentTime = stageTime;
         } catch {
@@ -968,42 +1073,64 @@ export class PlaybackController {
   }
 
   /**
-   * Silently pre-rolls the preloaded standby video right before a non-contiguous cut so iOS AVFoundation
-   * & Chrome already have hardware frames flowing at 60fps at the exact millisecond of the cut!
+   * Silently pre-rolls the preloaded standby video ~550ms before a non-contiguous cut with a broadcast-style
+   * Phase-Locked Loop (PLL) rate controller so iOS 4K60 HEVC AVPlayer finishes GOP spin-up and arrives at
+   * `nextClip.trimStart` already decoding at a locked 60fps with ZERO seek on the cut!
    */
-  private maybePrerollNextClip(currentClip: TimelineClip, currentIndex: number, localTime: number) {
+  private maybePrerollNextClip(currentIndex: number) {
     if (!this.project || !this.isPlaying) return;
-    const nextClip = this.project.clips[currentIndex + 1];
-    if (!nextClip || nextClip.isFreezeFrame || nextClip.reversed) return;
-    if (isContiguousVideoCut(currentClip, nextClip)) return;
+    const jump = findNextJumpClip(this.project.clips, currentIndex);
+    if (!jump) return;
+    const nextClip = jump.clip;
+    if (nextClip.isFreezeFrame || nextClip.reversed) return;
 
-    const nextRate = Math.max(0.25, Math.min(4, nextClip.speed || 1));
-    const desiredLead = 0.1 * nextRate;
-    const hasEarlyStage = nextClip.trimStart >= desiredLead + 0.02;
-    const prerollWindow = hasEarlyStage ? 0.115 : 0.045;
+    const { prerollWindowSec, hasLongLead } = computePrerollStageTime(
+      nextClip.trimStart,
+      nextClip.speed,
+      nextClip.reversed,
+      nextClip.trimEnd,
+    );
 
-    const remaining = getClipDuration(currentClip) - localTime;
-    if (remaining > prerollWindow || remaining <= 0.005) return;
+    const remaining = nextClip.timelineStart - this.currentTime;
+    if (remaining > prerollWindowSec || remaining <= 0.005) return;
 
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
     const standbyVideo = this.getStandbyVideo();
     const loaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
-    if (loaded !== nextClip.mediaId || standbyVideo.readyState < 2) return;
+    // Allow readyState >= 1 (HAVE_METADATA): on iOS Safari, a paused video after seeking often stays
+    // at readyState === 1 UNTIL .play() wakes AVPlayer up to decode frames!
+    if (loaded !== nextClip.mediaId || standbyVideo.readyState < 1) return;
+
+    const nextRate = Math.max(0.25, Math.min(4, nextClip.speed || 1));
+    const desiredRate =
+      hasLongLead && standbyVideo.readyState >= 2 && !standbyVideo.paused
+        ? computePrerollPlaybackRate(standbyVideo.currentTime, nextClip.trimStart, remaining, nextRate)
+        : nextRate;
+
+    disablePitchPreservation(standbyVideo);
+    if (Math.abs(standbyVideo.playbackRate - desiredRate) > 0.02) {
+      standbyVideo.playbackRate = desiredRate;
+    }
+
+    // Keep standby completely silent until the exact cut millisecond:
+    // - On Desktop/Android: volume = 0 with muted = false avoids ANY audio-session rebuild on cut!
+    // - On iOS (read-only volume): muted = true during pre-roll (already whitelisted unmuted on Play tap).
+    if (IS_APPLE_MOBILE) {
+      if (!standbyVideo.muted) standbyVideo.muted = true;
+    } else {
+      if (standbyVideo.muted) standbyVideo.muted = false;
+      if (standbyVideo.volume > 0.001) standbyVideo.volume = 0;
+    }
 
     if (this.prerollingClipId === nextClip.id && !standbyVideo.paused) return;
 
-    disablePitchPreservation(standbyVideo);
-    if (Math.abs(standbyVideo.playbackRate - nextRate) > 0.015) {
-      standbyVideo.playbackRate = nextRate;
-    }
-    standbyVideo.muted = true; // Stay silent until the exact millisecond of the cut
     this.prerollingClipId = nextClip.id;
     this.safePlayVideo(standbySlot, standbyVideo, true);
   }
 
   /**
-   * Unlocks the standby <video> element inside the user's Play tap gesture so iOS Safari grants
-   * instant zero-latency unmuted playback at future cuts without NotAllowedError delays.
+   * Unlocks the standby <video> element inside the user's Play tap gesture and restores `muted = false`
+   * before pausing so iOS Safari whitelists future unmuted playback on the second video element.
    */
   private unlockStandbySlotInUserGesture() {
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
@@ -1019,6 +1146,9 @@ export class PlaybackController {
         else this.unlockedSlotB = true;
         if (this.prerollingClipId === null && this.activeSlot !== standbySlot) {
           standbyVideo.pause();
+          // Whitelist unmuted audio permission on standbyVideo for future cuts on iOS Safari!
+          standbyVideo.muted = false;
+          if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
           // Re-align standbyVideo to exact stageTime after the brief gesture unlock
           this.lastPreloadedForClipId = null;
         }
@@ -1034,6 +1164,7 @@ export class PlaybackController {
       this.currentTime = 0;
     }
 
+    configurePlaybackAudioSession();
     this.isPlaying = true;
     this.visualDirty = true;
     this.prerollingClipId = null;
@@ -1085,6 +1216,11 @@ export class PlaybackController {
     const total = getTotalProjectDuration(this.project);
     const clamped = Math.max(0, Math.min(total, timeSec));
     this.currentTime = clamped;
+    this.prerollingClipId = null;
+    this.preloadedTargetClipId = null;
+    this.lastPreloadedForClipId = null;
+    const standby = this.getStandbyVideo();
+    if (!standby.paused) standby.pause();
     this.visualDirty = true;
     this.notifyListeners();
 
@@ -1332,10 +1468,10 @@ export class PlaybackController {
     // so `unlockStandbySlotInUserGesture()` can unlock standbyVideo inside the user's tap gesture!).
     const clipDur = getClipDuration(clip);
     const settleDelay = Math.min(0.22, clipDur * 0.25);
-    if (forceSeek || !switchedClip && localTime >= settleDelay) {
+    if (forceSeek || (!switchedClip && localTime >= settleDelay)) {
       this.preloadNextClip(index, clip.id);
     }
-    this.maybePrerollNextClip(clip, index, localTime);
+    this.maybePrerollNextClip(index);
     const video = this.getActiveVideo();
     const pose = computeClipAnimationPose(clip, localTime);
     const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
@@ -1392,8 +1528,13 @@ export class PlaybackController {
     }
 
     // Keep video synced without triggering expensive 4K GOP-flush seeks on already-aligned/prerolled cuts!
-    const maxSafeTol = Math.max(0.08, clipDur * 0.35 * targetRate);
-    const seekTolerance = wasPrerolledHit ? Math.min(0.22, maxSafeTol) : 0.12;
+    const maxSafeTol = Math.max(0.1, clipDur * 0.42 * targetRate);
+    const isRollingPreroll = wasPrerolledHit && !video.paused && video.readyState >= 2;
+    const seekTolerance = isRollingPreroll
+      ? Math.min(0.45, maxSafeTol)
+      : wasPrerolledHit
+        ? Math.min(0.28, maxSafeTol)
+        : 0.12;
     const driftLimit = clip.speedRamp?.enabled ? 0.22 : seekTolerance;
     if (
       !wasSeamlessContiguous &&
@@ -1550,7 +1691,7 @@ export class PlaybackController {
         // Master A/V Clock Lock: derive timeline time directly from hardware <video> audio clock (ZERO desync!)
         const videoDerivedTime =
           hit.clip.timelineStart + (video.currentTime - hit.clip.trimStart) / hit.clip.speed;
-        if (Number.isFinite(videoDerivedTime) && videoDerivedTime >= hit.clip.timelineStart - 0.18) {
+        if (Number.isFinite(videoDerivedTime) && videoDerivedTime >= hit.clip.timelineStart - 0.45) {
           this.currentTime = Math.max(hit.clip.timelineStart, Math.min(clipEnd + 0.05, videoDerivedTime));
         } else {
           this.currentTime += dt;
@@ -1861,10 +2002,8 @@ export class PlaybackController {
     const pose = computeClipAnimationPose(hit.clip, hit.localTime);
 
     // ---- ZERO-COPY HARDWARE DIRECT VIDEO PATH (LOCKED 60 FPS ON iPHONE METAL & CHROME!) ----
-    const useDirectHardware =
+    const canHardware =
       this.videoStageEl !== null &&
-      activeVideo.readyState >= 2 &&
-      activeVideo.videoWidth > 0 &&
       canUseDirectHardwareVideo({
         clip: hit.clip,
         project: this.project,
@@ -1878,9 +2017,16 @@ export class PlaybackController {
         isPlaying: this.isPlaying,
         turboMode: this.turboMode,
       });
+    const activeReady = activeVideo.readyState >= 2 && activeVideo.videoWidth > 0;
 
-    if (useDirectHardware) {
+    if (canHardware && (activeReady || this.renderMode === 'hardware')) {
       this.setRenderMode('hardware');
+      if (!activeReady) {
+        // Incoming cut frame is still warming up for 1-2 frames: NEVER drop back to WebGL or flash black!
+        // Keep the previous crisp hardware frame visible behind it until activeVideo has readyState >= 2.
+        this.renderTextOverlayAt(timeSec);
+        return;
+      }
       const kf = evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
       const crop = hit.clip.crop;
       const totalScale = Math.max(0.05, pose.scale * Math.max(0.1, kf.zoom));
@@ -2170,6 +2316,14 @@ export class PlaybackController {
     this.varispeedBufferCache.clear();
     this.videoA.src = '';
     this.videoB.src = '';
+    if (this.slotBBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.slotBBlobUrl);
+      } catch {
+        // ignore
+      }
+      this.slotBBlobUrl = null;
+    }
     for (const entry of this.audioElements.values()) {
       entry.el.src = '';
       entry.el.remove();
