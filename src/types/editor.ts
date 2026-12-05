@@ -326,6 +326,8 @@ export interface MediaAsset {
   id: string;
   kind?: 'video' | 'audio' | 'image';
   name: string;
+  fileName?: string;
+  lastModified?: number;
   blob: Blob;
   objectUrl: string;
   duration: number;
@@ -334,6 +336,20 @@ export interface MediaAsset {
   sizeBytes: number;
   thumbnails: string[];
   waveform?: number[];
+}
+
+export interface MediaReferenceMeta {
+  id: string;
+  kind: 'video' | 'audio' | 'image';
+  name: string;
+  fileName: string;
+  duration: number;
+  sizeBytes: number;
+  lastModified: number;
+  width: number;
+  height: number;
+  persistedInDb: boolean;
+  thumbnail?: string;
 }
 
 export interface TimelineClip {
@@ -392,6 +408,7 @@ export interface Project {
   hasGlobalAdjustmentLayer: boolean;
   globalMuted: boolean;
   exportSettings: ExportSettings;
+  mediaCatalog?: Record<string, MediaReferenceMeta>;
   thumbnailDataUrl?: string;
 }
 

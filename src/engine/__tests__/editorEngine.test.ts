@@ -35,7 +35,9 @@ import {
   findActiveTransitionAtTime,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
+  getMissingMediaRefs,
   getTotalTimelineDuration,
+  matchFilesToMissingMedia,
   mergeAdjustments,
   recomputeTimelineStarts,
   reorderVideoClips,
@@ -594,5 +596,80 @@ describe('Varispeed Audio Pitch Shifting & Speed Ramp Pitch Curve', () => {
     });
     expect(revRes.channels[0][10]).toBeGreaterThan(0.95);
     expect(revRes.channels[0][revRes.channels[0].length - 10]).toBeLessThan(0.05);
+  });
+});
+
+describe('Missing Media Catalog & Relink Matching', () => {
+  it('detects missing streaming media with preserved metadata and auto-matches files by name or size', () => {
+    const c1 = makeClip('c1', 480);
+    c1.mediaId = 'med_4k';
+    const c2 = makeClip('c2', 120);
+    c2.mediaId = 'med_4k'; // second cut referencing same 4K match video!
+
+    const project: Project = {
+      id: 'p_tt',
+      name: 'Partida Tenis de Mesa',
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [c1, c2],
+      overlayClips: [],
+      adjustmentClips: [],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+      mediaCatalog: {
+        med_4k: {
+          id: 'med_4k',
+          kind: 'video',
+          name: 'Partida Final',
+          fileName: 'IMG_4821.MOV',
+          duration: 492,
+          sizeBytes: 3_200_000_000,
+          lastModified: 1733350000000,
+          width: 3840,
+          height: 2160,
+          persistedInDb: false,
+          thumbnail: 'data:image/jpeg;base64,abc',
+        },
+      },
+    };
+
+    const missing = getMissingMediaRefs(project, {});
+    expect(missing).toHaveLength(1);
+    expect(missing[0].usageCount).toBe(2);
+    expect(missing[0].meta.fileName).toBe('IMG_4821.MOV');
+    expect(missing[0].meta.sizeBytes).toBe(3_200_000_000);
+    expect(missing[0].meta.duration).toBe(492);
+    expect(missing[0].meta.thumbnail).toBe('data:image/jpeg;base64,abc');
+
+    // Matches even if iOS renames the file, via exact byte size!
+    const matchedBySize = matchFilesToMissingMedia(
+      [{ name: 'renamed_video.mov', size: 3_200_000_000, lastModified: 1733350000000 }],
+      missing,
+    );
+    expect(matchedBySize).toEqual([{ mediaId: 'med_4k', fileIndex: 0 }]);
+
+    // Once relinked in mediaMap, zero missing items remain!
+    const afterRelink = getMissingMediaRefs(project, {
+      med_4k: {
+        id: 'med_4k',
+        kind: 'video',
+        name: 'Partida Final',
+        blob: new Blob(),
+        objectUrl: 'blob:ok',
+        duration: 492,
+        width: 3840,
+        height: 2160,
+        sizeBytes: 3_200_000_000,
+        thumbnails: [],
+      },
+    });
+    expect(afterRelink).toHaveLength(0);
   });
 });

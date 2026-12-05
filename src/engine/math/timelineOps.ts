@@ -13,6 +13,8 @@ import type {
   HslChannelKey,
   KeyframeEasing,
   MaskConfig,
+  MediaAsset,
+  MediaReferenceMeta,
   OverlayClip,
   Project,
   TextOverlayClip,
@@ -152,7 +154,149 @@ export function normalizeProject(project: Project): Project {
       ? project.audioClips.map(normalizeAudioClip)
       : [],
     textClips: Array.isArray(project.textClips) ? project.textClips : [],
+    mediaCatalog: project.mediaCatalog ? { ...project.mediaCatalog } : {},
   };
+}
+
+export interface MissingMediaItem {
+  meta: MediaReferenceMeta;
+  usageCount: number;
+  usageLabels: string[];
+}
+
+/**
+ * Finds all mediaIds referenced by a Project that are missing from the loaded mediaMap
+ * (e.g. >180MB 4K60 streaming videos after page refresh, or restored JSON backups).
+ * Always returns rich metadata (title, fileName, duration, sizeBytes, lastModified, thumbnail)
+ * so the user can effortlessly find and relink the exact file.
+ */
+export function getMissingMediaRefs(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+): MissingMediaItem[] {
+  const catalog = project.mediaCatalog || {};
+  const map = new Map<string, MissingMediaItem>();
+
+  const register = (
+    mediaId: string | undefined,
+    fallbackKind: 'video' | 'audio' | 'image',
+    fallbackName: string,
+    fallbackDuration: number,
+    usageLabel: string,
+  ) => {
+    if (!mediaId || mediaMap[mediaId]) return;
+    const existing = map.get(mediaId);
+    if (existing) {
+      existing.usageCount++;
+      if (!existing.usageLabels.includes(usageLabel)) {
+        existing.usageLabels.push(usageLabel);
+      }
+      return;
+    }
+    const cat = catalog[mediaId];
+    const meta: MediaReferenceMeta = cat
+      ? { ...cat }
+      : {
+          id: mediaId,
+          kind: fallbackKind,
+          name: fallbackName,
+          fileName: fallbackName,
+          duration: fallbackDuration,
+          sizeBytes: 0,
+          lastModified: project.updatedAt || project.createdAt || Date.now(),
+          width: 0,
+          height: 0,
+          persistedInDb: false,
+        };
+    map.set(mediaId, {
+      meta,
+      usageCount: 1,
+      usageLabels: [usageLabel],
+    });
+  };
+
+  for (const c of project.clips || []) {
+    register(
+      c.mediaId,
+      c.isFreezeFrame ? 'image' : 'video',
+      c.name,
+      c.sourceDuration,
+      c.isFreezeFrame ? 'Quadro congelado' : 'Vídeo',
+    );
+  }
+  for (const ov of project.overlayClips || []) {
+    register(ov.mediaId, ov.kind, ov.name, ov.sourceDuration, 'Sobreposição');
+  }
+  for (const a of project.audioClips || []) {
+    register(a.mediaId, 'audio', a.name, a.sourceDuration, 'Áudio');
+  }
+  if (project.canvasBackground?.mode === 'image' && project.canvasBackground.imageMediaId) {
+    register(project.canvasBackground.imageMediaId, 'image', 'Imagem de Fundo', 3, 'Fundo');
+  }
+
+  return Array.from(map.values());
+}
+
+/**
+ * Matches a batch of user-selected Files to missing media items by exact fileName, exact sizeBytes,
+ * or normalized base name (so relinking multiple files in 1 batch works effortlessly).
+ */
+export function matchFilesToMissingMedia(
+  files: Pick<File, 'name' | 'size' | 'lastModified'>[],
+  missing: MissingMediaItem[],
+): { mediaId: string; fileIndex: number }[] {
+  const matches: { mediaId: string; fileIndex: number }[] = [];
+  const usedFiles = new Set<number>();
+  const usedMedia = new Set<string>();
+
+  const norm = (s: string) => s.toLowerCase().replace(/\.[^.]+$/, '').trim();
+
+  // Pass 1: exact fileName + exact sizeBytes (when known)
+  for (const item of missing) {
+    const idx = files.findIndex(
+      (f, i) =>
+        !usedFiles.has(i) &&
+        f.name.toLowerCase() === item.meta.fileName.toLowerCase() &&
+        (item.meta.sizeBytes <= 0 || f.size === item.meta.sizeBytes),
+    );
+    if (idx !== -1) {
+      usedFiles.add(idx);
+      usedMedia.add(item.meta.id);
+      matches.push({ mediaId: item.meta.id, fileIndex: idx });
+    }
+  }
+
+  // Pass 2: exact sizeBytes (great on iOS where Photos sometimes renames IMG_1234.MOV)
+  for (const item of missing) {
+    if (usedMedia.has(item.meta.id) || item.meta.sizeBytes <= 0) continue;
+    const idx = files.findIndex((f, i) => !usedFiles.has(i) && f.size === item.meta.sizeBytes);
+    if (idx !== -1) {
+      usedFiles.add(idx);
+      usedMedia.add(item.meta.id);
+      matches.push({ mediaId: item.meta.id, fileIndex: idx });
+    }
+  }
+
+  // Pass 3: base name match
+  for (const item of missing) {
+    if (usedMedia.has(item.meta.id)) continue;
+    const targetBase = norm(item.meta.name || item.meta.fileName);
+    const idx = files.findIndex((f, i) => !usedFiles.has(i) && norm(f.name) === targetBase);
+    if (idx !== -1) {
+      usedFiles.add(idx);
+      usedMedia.add(item.meta.id);
+      matches.push({ mediaId: item.meta.id, fileIndex: idx });
+    }
+  }
+
+  // Pass 4: if only 1 unmatched file and 1 unmatched missing item remain, link them directly
+  const remMissing = missing.filter((m) => !usedMedia.has(m.meta.id));
+  const remFiles = files.map((_, i) => i).filter((i) => !usedFiles.has(i));
+  if (remMissing.length === 1 && remFiles.length === 1) {
+    matches.push({ mediaId: remMissing[0].meta.id, fileIndex: remFiles[0] });
+  }
+
+  return matches;
 }
 
 export function getClipDuration(

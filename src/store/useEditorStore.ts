@@ -18,7 +18,10 @@ import {
   findClipAtTime,
   getAudioClipDuration,
   getClipDuration,
+  getMissingMediaRefs,
   getTotalProjectDuration,
+  matchFilesToMissingMedia,
+  normalizeProject,
   recomputeTimelineStarts,
   reorderVideoClips,
   splitAudioClipAtTime,
@@ -54,6 +57,7 @@ import type {
   ExportSettings,
   MaskConfig,
   MediaAsset,
+  MediaReferenceMeta,
   OverlayClip,
   Project,
   SelectedLayer,
@@ -95,7 +99,40 @@ function createEmptyProject(name: string): Project {
       bitratePreset: 'high',
       customBitrateMbps: 32,
     },
+    mediaCatalog: {},
   };
+}
+
+function buildMediaCatalogEntry(asset: MediaAsset): MediaReferenceMeta {
+  return {
+    id: asset.id,
+    kind: asset.kind || 'video',
+    name: asset.name,
+    fileName: asset.fileName || asset.name,
+    duration: asset.duration,
+    sizeBytes: asset.sizeBytes,
+    lastModified: asset.lastModified || Date.now(),
+    width: asset.width,
+    height: asset.height,
+    persistedInDb: asset.sizeBytes <= MAX_PERSIST_MEDIA_BYTES,
+    thumbnail: asset.thumbnails?.[0],
+  };
+}
+
+function mergeMediaCatalog(
+  existing: Record<string, MediaReferenceMeta> | undefined,
+  assets: MediaAsset[],
+): Record<string, MediaReferenceMeta> {
+  const next: Record<string, MediaReferenceMeta> = { ...(existing || {}) };
+  for (const a of assets) {
+    const prev = next[a.id];
+    const entry = buildMediaCatalogEntry(a);
+    next[a.id] = {
+      ...entry,
+      thumbnail: entry.thumbnail || prev?.thumbnail,
+    };
+  }
+  return next;
 }
 
 export type SaveStatus = 'saved' | 'saving' | 'unsaved';
@@ -120,6 +157,7 @@ interface EditorState {
   redoStack: Project[];
   showMediaPicker: boolean;
   showExportModal: boolean;
+  showRelinkModal: boolean;
   isFullscreenPreview: boolean;
   toastMessage: string | null;
 
@@ -127,7 +165,12 @@ interface EditorState {
   showToast: (msg: string) => void;
   setShowMediaPicker: (open: boolean) => void;
   setShowExportModal: (open: boolean) => void;
+  setShowRelinkModal: (open: boolean) => void;
   setIsFullscreenPreview: (fs: boolean) => void;
+  relinkMediaFile: (mediaId: string, file: File) => Promise<boolean>;
+  relinkMultipleFiles: (files: File[]) => Promise<number>;
+  exportProjectBackupJson: (projectId?: string) => void;
+  importProjectBackupJson: (file: File) => Promise<void>;
 
   // Project lifecycle
   createProjectWithFiles: (files: File[], projectName?: string) => Promise<void>;
@@ -327,13 +370,20 @@ function replaceActiveProject(
  * 1) Reads only metadata immediately so editor opens right away.
  * 2) Extracts lightweight thumbnails & persists to IndexedDB asynchronously in background.
  */
+interface ImportMetaOpts {
+  fileName?: string;
+  lastModified?: number;
+  fixedId?: string;
+}
+
 async function importVideoFast(
   name: string,
   blob: Blob,
   onBackgroundThumbs: (mediaId: string, thumbnails: string[]) => void,
   onHeavyFileNotice?: (sizeBytes: number) => void,
+  metaOpts?: ImportMetaOpts,
 ): Promise<MediaAsset> {
-  const id = makeId('media');
+  const id = metaOpts?.fixedId || makeId('media');
   const objectUrl = URL.createObjectURL(blob);
   const meta = await extractVideoMetadataFast(objectUrl);
 
@@ -341,6 +391,8 @@ async function importVideoFast(
     id,
     kind: 'video',
     name,
+    fileName: metaOpts?.fileName || name,
+    lastModified: metaOpts?.lastModified || Date.now(),
     blob,
     objectUrl,
     duration: meta.duration,
@@ -382,14 +434,20 @@ async function importVideoFast(
   return asset;
 }
 
-async function importAudioFast(name: string, blob: Blob): Promise<MediaAsset> {
-  const id = makeId('audio');
+async function importAudioFast(
+  name: string,
+  blob: Blob,
+  metaOpts?: ImportMetaOpts,
+): Promise<MediaAsset> {
+  const id = metaOpts?.fixedId || makeId('audio');
   const objectUrl = URL.createObjectURL(blob);
   const info = await extractAudioMetadataAndWaveform(blob, objectUrl);
   const asset: MediaAsset = {
     id,
     kind: 'audio',
     name,
+    fileName: metaOpts?.fileName || name,
+    lastModified: metaOpts?.lastModified || Date.now(),
     blob,
     objectUrl,
     duration: info.duration,
@@ -407,8 +465,9 @@ async function importImageFast(
   name: string,
   blob: Blob,
   dims?: { width: number; height: number },
+  metaOpts?: ImportMetaOpts,
 ): Promise<MediaAsset> {
-  const id = makeId('img');
+  const id = metaOpts?.fixedId || makeId('img');
   const objectUrl = URL.createObjectURL(blob);
 
   let width = dims?.width || 0;
@@ -447,6 +506,8 @@ async function importImageFast(
     id,
     kind: 'image',
     name,
+    fileName: metaOpts?.fileName || name,
+    lastModified: metaOpts?.lastModified || Date.now(),
     blob,
     objectUrl,
     duration: 3.0,
@@ -493,22 +554,44 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
 
 export const useEditorStore = create<EditorState>((set, get) => {
   const handleBackgroundThumbs = (mediaId: string, thumbnails: string[]) => {
+    const projectsToPersist: Project[] = [];
     set((state) => {
       const existing = state.mediaMap[mediaId];
       if (!existing) return state;
       const updatedAsset: MediaAsset = { ...existing, thumbnails };
       const nextMediaMap = { ...state.mediaMap, [mediaId]: updatedAsset };
-      // Also backfill project thumbnail if missing
+      // Also backfill project thumbnail AND mediaCatalog thumbnail (critical so >180MB streaming videos stay visually identifiable after reload!)
       const firstThumb = thumbnails[0];
       const nextProjects = firstThumb
-        ? state.projects.map((p) =>
-            !p.thumbnailDataUrl && p.clips.some((c) => c.mediaId === mediaId)
-              ? { ...p, thumbnailDataUrl: firstThumb }
-              : p,
-          )
+        ? state.projects.map((p) => {
+            const usesMedia =
+              p.clips.some((c) => c.mediaId === mediaId) ||
+              (p.overlayClips || []).some((o) => o.mediaId === mediaId);
+            if (!usesMedia) return p;
+            const prevCat = p.mediaCatalog?.[mediaId];
+            const needsCatalogThumb = !prevCat?.thumbnail;
+            const needsProjThumb = !p.thumbnailDataUrl;
+            if (!needsCatalogThumb && !needsProjThumb) return p;
+            const updatedP: Project = {
+              ...p,
+              ...(needsProjThumb ? { thumbnailDataUrl: firstThumb } : {}),
+              mediaCatalog: {
+                ...(p.mediaCatalog || {}),
+                [mediaId]: {
+                  ...(prevCat || buildMediaCatalogEntry(updatedAsset)),
+                  thumbnail: firstThumb,
+                },
+              },
+            };
+            projectsToPersist.push(updatedP);
+            return updatedP;
+          })
         : state.projects;
       return { mediaMap: nextMediaMap, projects: nextProjects };
     });
+    for (const p of projectsToPersist) {
+      void dbSaveProject(p).catch(() => {});
+    }
   };
 
   return {
@@ -531,6 +614,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     redoStack: [],
     showMediaPicker: false,
     showExportModal: false,
+    showRelinkModal: false,
     isFullscreenPreview: false,
     toastMessage: null,
 
@@ -557,7 +641,190 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     setShowMediaPicker: (open) => set({ showMediaPicker: open }),
     setShowExportModal: (open) => set({ showExportModal: open }),
+    setShowRelinkModal: (open) => set({ showRelinkModal: open }),
     setIsFullscreenPreview: (fs) => set({ isFullscreenPreview: fs }),
+
+    relinkMediaFile: async (mediaId, file) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return false;
+
+      const missingList = getMissingMediaRefs(project, state.mediaMap);
+      const targetMeta =
+        missingList.find((m) => m.meta.id === mediaId)?.meta || project.mediaCatalog?.[mediaId];
+      const expectedKind =
+        targetMeta?.kind ||
+        (file.type.startsWith('audio/')
+          ? 'audio'
+          : file.type.startsWith('image/')
+            ? 'image'
+            : 'video');
+      const baseName = file.name.replace(/\.[^.]+$/, '');
+      const opts: ImportMetaOpts = {
+        fileName: file.name,
+        lastModified: file.lastModified,
+        fixedId: mediaId,
+      };
+
+      let asset: MediaAsset;
+      if (expectedKind === 'audio') {
+        asset = await importAudioFast(baseName, file, opts);
+      } else if (expectedKind === 'image') {
+        asset = await importImageFast(baseName, file, undefined, opts);
+      } else {
+        asset = await importVideoFast(baseName, file, handleBackgroundThumbs, undefined, opts);
+      }
+
+      const freshState = get();
+      const freshProject = getActiveProject(freshState);
+      if (!freshProject) return false;
+
+      const prevAsset = freshState.mediaMap[mediaId];
+      if (prevAsset?.objectUrl) {
+        try {
+          URL.revokeObjectURL(prevAsset.objectUrl);
+        } catch {
+          // ignore
+        }
+      }
+
+      const nextMediaMap = { ...freshState.mediaMap, [mediaId]: asset };
+      const updatedProject: Project = {
+        ...freshProject,
+        mediaCatalog: mergeMediaCatalog(freshProject.mediaCatalog, [asset]),
+      };
+
+      const remainingMissing = getMissingMediaRefs(updatedProject, nextMediaMap);
+      set({
+        ...replaceActiveProject(freshState, updatedProject),
+        mediaMap: nextMediaMap,
+        showRelinkModal: remainingMissing.length > 0 ? freshState.showRelinkModal : false,
+      });
+      scheduleAutoSave(updatedProject, set);
+
+      if (
+        targetMeta &&
+        targetMeta.duration > 0 &&
+        expectedKind !== 'image' &&
+        Math.abs(asset.duration - targetMeta.duration) > Math.max(2, targetMeta.duration * 0.08)
+      ) {
+        get().showToast(
+          `Reconectado! Aviso: duração (${asset.duration.toFixed(1)}s) difere da original (${targetMeta.duration.toFixed(1)}s)`,
+        );
+      } else {
+        get().showToast(`"${asset.name}" reconectado com todos os cortes!`);
+      }
+      return true;
+    },
+
+    relinkMultipleFiles: async (files) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || files.length === 0) return 0;
+      const missing = getMissingMediaRefs(project, state.mediaMap);
+      const matches = matchFilesToMissingMedia(files, missing);
+      let linked = 0;
+      for (const m of matches) {
+        const ok = await get().relinkMediaFile(m.mediaId, files[m.fileIndex]);
+        if (ok) linked++;
+      }
+      if (linked === 0) {
+        get().showToast('Nenhum arquivo correspondeu automaticamente — selecione direto no cartão');
+      }
+      return linked;
+    },
+
+    exportProjectBackupJson: (projectId) => {
+      const state = get();
+      const target = projectId
+        ? state.projects.find((p) => p.id === projectId) ?? null
+        : getActiveProject(state);
+      if (!target) return;
+
+      const referencedAssets: MediaAsset[] = [];
+      for (const c of target.clips || []) {
+        if (state.mediaMap[c.mediaId]) referencedAssets.push(state.mediaMap[c.mediaId]);
+      }
+      for (const ov of target.overlayClips || []) {
+        if (state.mediaMap[ov.mediaId]) referencedAssets.push(state.mediaMap[ov.mediaId]);
+      }
+      for (const a of target.audioClips || []) {
+        if (state.mediaMap[a.mediaId]) referencedAssets.push(state.mediaMap[a.mediaId]);
+      }
+      if (target.canvasBackground?.imageMediaId && state.mediaMap[target.canvasBackground.imageMediaId]) {
+        referencedAssets.push(state.mediaMap[target.canvasBackground.imageMediaId]);
+      }
+
+      const enriched: Project = {
+        ...target,
+        mediaCatalog: mergeMediaCatalog(target.mediaCatalog, referencedAssets),
+      };
+
+      const payload = {
+        format: 'capcut-mobile-project-backup',
+        version: 1,
+        exportedAt: Date.now(),
+        project: enriched,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = (target.name || 'projeto').replace(/[^a-z0-9\-_]+/gi, '_');
+      a.href = url;
+      a.download = `${safeName}.capcut-backup.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      state.showToast('Backup do projeto (.json) salvo!');
+    },
+
+    importProjectBackupJson: async (file) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as { project?: Project } & Partial<Project>;
+        const rawProject =
+          parsed?.project && Array.isArray(parsed.project.clips)
+            ? parsed.project
+            : (parsed as Project);
+        if (!rawProject || !Array.isArray(rawProject.clips)) {
+          get().showToast('Arquivo de backup inválido');
+          return;
+        }
+        const normalized = normalizeProject(rawProject);
+        const state = get();
+        const idExists = state.projects.some((p) => p.id === normalized.id);
+        const restored: Project = {
+          ...normalized,
+          id: idExists ? makeId('proj') : normalized.id,
+          name: idExists ? `${normalized.name} (restaurado)` : normalized.name,
+          updatedAt: Date.now(),
+        };
+        await dbSaveProject(restored);
+        const missing = getMissingMediaRefs(restored, state.mediaMap);
+        set((s) => ({
+          projects: [restored, ...s.projects],
+          activeProjectId: restored.id,
+          selectedClipId: null,
+          selectedLayer: null,
+          activeDrawer: null,
+          showMaskOverlay: false,
+          activeTransitionClipId: null,
+          showRelinkModal: missing.length > 0,
+          undoStack: [],
+          redoStack: [],
+          saveStatus: 'saved',
+          isFullscreenPreview: false,
+        }));
+        get().showToast(
+          missing.length > 0
+            ? `Backup restaurado! Reconecte ${missing.length} arquivo(s) de mídia.`
+            : `Projeto "${restored.name}" restaurado!`,
+        );
+      } catch {
+        get().showToast('Não foi possível ler este arquivo de backup');
+      }
+    },
 
     createProjectWithFiles: async (files, projectName) => {
       if (files.length === 0) return;
@@ -569,8 +836,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
             handleBackgroundThumbs,
             (bytes) => {
               const mb = Math.round(bytes / (1024 * 1024));
-              get().showToast(`Vídeo grande (${mb} MB) em modo streaming rápido`);
+              get().showToast(`Vídeo grande (${mb} MB) em modo streaming · metadados salvos`);
             },
+            { fileName: file.name, lastModified: file.lastModified },
           ),
         ),
       );
@@ -582,6 +850,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         projectName || `Projeto ${projNumber.toString().padStart(2, '0')}`,
       );
       proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
+      proj.mediaCatalog = mergeMediaCatalog(proj.mediaCatalog, assets);
 
       void dbSaveProject(proj).catch(() => {});
 
@@ -623,6 +892,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const projNumber = get().projects.length + 1;
       const proj = createEmptyProject(`Projeto Demo ${projNumber.toString().padStart(2, '0')}`);
       proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
+      proj.mediaCatalog = mergeMediaCatalog(proj.mediaCatalog, assets);
 
       void dbSaveProject(proj).catch(() => {});
 
@@ -656,8 +926,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
             handleBackgroundThumbs,
             (bytes) => {
               const mb = Math.round(bytes / (1024 * 1024));
-              get().showToast(`Vídeo grande (${mb} MB) em modo streaming rápido`);
+              get().showToast(`Vídeo grande (${mb} MB) em modo streaming · metadados salvos`);
             },
+            { fileName: f.name, lastModified: f.lastModified },
           ),
         ),
       );
@@ -668,6 +939,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const updated: Project = {
         ...project,
         clips: recomputeTimelineStarts([...project.clips, ...newClips]),
+        mediaCatalog: mergeMediaCatalog(project.mediaCatalog, assets),
       };
 
       const patch = replaceActiveProject(get(), updated, project);
@@ -703,6 +975,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const updated: Project = {
         ...project,
         clips: recomputeTimelineStarts([...project.clips, ...newClips]),
+        mediaCatalog: mergeMediaCatalog(project.mediaCatalog, assets),
       };
 
       const patch = replaceActiveProject(get(), updated, project);
@@ -723,7 +996,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (!project || files.length === 0) return;
 
       const assets = await Promise.all(
-        files.map((f) => importAudioFast(f.name.replace(/\.[^.]+$/, ''), f)),
+        files.map((f) =>
+          importAudioFast(f.name.replace(/\.[^.]+$/, ''), f, {
+            fileName: f.name,
+            lastModified: f.lastModified,
+          }),
+        ),
       );
       const newMediaMap = { ...get().mediaMap };
       for (const a of assets) newMediaMap[a.id] = a;
@@ -756,6 +1034,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const updated: Project = {
         ...project,
         audioClips: [...(project.audioClips || []), ...newAudioClips],
+        mediaCatalog: mergeMediaCatalog(project.mediaCatalog, assets),
       };
       const patch = replaceActiveProject(get(), updated, project);
       const firstAudio = newAudioClips[0];
@@ -773,6 +1052,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     openProject: (projectId) => {
       const proj = get().projects.find((p) => p.id === projectId);
       if (!proj) return;
+      const missing = getMissingMediaRefs(proj, get().mediaMap);
       set({
         activeProjectId: proj.id,
         selectedClipId: null,
@@ -780,6 +1060,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeDrawer: null,
         showMaskOverlay: false,
         activeTransitionClipId: null,
+        showRelinkModal: missing.length > 0,
         undoStack: [],
         redoStack: [],
         saveStatus: 'saved',
@@ -794,6 +1075,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: null,
         selectedLayer: null,
         activeDrawer: null,
+        showRelinkModal: false,
         isFullscreenPreview: false,
         undoStack: [],
         redoStack: [],
@@ -1328,7 +1610,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
         nextClips = recomputeTimelineStarts([...freshProject.clips, freezeClip]);
       }
 
-      const updated: Project = { ...freshProject, clips: nextClips };
+      const updated: Project = {
+        ...freshProject,
+        clips: nextClips,
+        mediaCatalog: mergeMediaCatalog(freshProject.mediaCatalog, [asset]),
+      };
       set({
         ...replaceActiveProject(freshState, updated, freshProject),
         mediaMap: { ...freshState.mediaMap, [asset.id]: asset },
@@ -1469,7 +1755,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     uploadCanvasBackgroundImage: async (file) => {
-      const asset = await importImageFast(file.name.replace(/\.[^.]+$/, ''), file);
+      const asset = await importImageFast(file.name.replace(/\.[^.]+$/, ''), file, undefined, {
+        fileName: file.name,
+        lastModified: file.lastModified,
+      });
       const state = get();
       const project = getActiveProject(state);
       if (!project) return;
@@ -1480,6 +1769,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           mode: 'image',
           imageMediaId: asset.id,
         },
+        mediaCatalog: mergeMediaCatalog(project.mediaCatalog, [asset]),
       };
       set({
         ...replaceActiveProject(state, updated, project),
@@ -1498,10 +1788,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const assets: MediaAsset[] = [];
       for (const f of files) {
         const baseName = f.name.replace(/\.[^.]+$/, '');
+        const opts: ImportMetaOpts = { fileName: f.name, lastModified: f.lastModified };
         if (f.type.startsWith('image/')) {
-          assets.push(await importImageFast(baseName, f));
+          assets.push(await importImageFast(baseName, f, undefined, opts));
         } else {
-          assets.push(await importVideoFast(baseName, f, handleBackgroundThumbs));
+          assets.push(await importVideoFast(baseName, f, handleBackgroundThumbs, undefined, opts));
         }
       }
 
@@ -1542,6 +1833,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const updated: Project = {
         ...freshProject,
         overlayClips: [...(freshProject.overlayClips || []), ...newOverlays],
+        mediaCatalog: mergeMediaCatalog(freshProject.mediaCatalog, assets),
       };
       const first = newOverlays[0];
       set({

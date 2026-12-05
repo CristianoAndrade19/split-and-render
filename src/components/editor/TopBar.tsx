@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowUp, Check, ChevronDown, Loader2, X } from 'lucide-react';
-import { getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { ArrowUp, Check, ChevronDown, Download, Loader2, X } from 'lucide-react';
+import { getMissingMediaRefs, getTotalTimelineDuration } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { ExportSettingsPopover } from './ExportSettingsPopover';
@@ -11,11 +11,14 @@ interface TopBarProps {
 
 export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
+  const mediaMap = useEditorStore((s) => s.mediaMap);
   const saveStatus = useEditorStore((s) => s.saveStatus);
   const saveProjectNow = useEditorStore((s) => s.saveProjectNow);
   const closeProject = useEditorStore((s) => s.closeProject);
+  const exportProjectBackupJson = useEditorStore((s) => s.exportProjectBackupJson);
   const setExportSettings = useEditorStore((s) => s.setExportSettings);
   const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
+  const setShowRelinkModal = useEditorStore((s) => s.setShowRelinkModal);
   const showToast = useEditorStore((s) => s.showToast);
 
   const [showPopover, setShowPopover] = useState(false);
@@ -38,6 +41,13 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
   const handleStartExport = () => {
     if (project.clips.length === 0) {
       showToast('Adicione um vídeo antes de exportar');
+      return;
+    }
+    if (getMissingMediaRefs(project, mediaMap).length > 0) {
+      playback.pause();
+      setShowPopover(false);
+      setShowRelinkModal(true);
+      showToast('Reconecte o arquivo de mídia antes de exportar');
       return;
     }
     playback.pause();
@@ -99,6 +109,28 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
               <span>Salvo</span>
             </>
           )}
+        </button>
+
+        <button
+          type="button"
+          data-testid="backup-project-btn"
+          className="cc-icon-btn"
+          onClick={() => exportProjectBackupJson(project.id)}
+          title="Salvar backup do projeto (.json)"
+          aria-label="Baixar backup do projeto"
+          style={{
+            background: '#151518',
+            border: '1px solid rgba(255,255,255,0.08)',
+            borderRadius: 999,
+            padding: '4px 8px',
+            color: '#9ca3af',
+            fontSize: 10,
+            fontWeight: 600,
+            gap: 4,
+          }}
+        >
+          <Download size={12} />
+          <span>Backup</span>
         </button>
       </div>
 

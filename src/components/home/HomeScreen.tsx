@@ -1,20 +1,23 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Copy,
+  Download,
   Film,
   FolderOpen,
+  Link2,
   MoreVertical,
   Pencil,
   Plus,
   Scissors,
   Sparkles,
   Trash2,
+  Upload,
   User,
   Bell,
 } from 'lucide-react';
-import { getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { getMissingMediaRefs, getTotalTimelineDuration } from '../../engine/math/timelineOps';
 import { useEditorStore } from '../../store/useEditorStore';
-import { formatProjectDate, formatTimeShort } from '../../utils/format';
+import { formatBytes, formatProjectDate, formatTimeShort } from '../../utils/format';
 
 export const HomeScreen: React.FC = () => {
   const projects = useEditorStore((s) => s.projects);
@@ -25,7 +28,10 @@ export const HomeScreen: React.FC = () => {
   const renameProject = useEditorStore((s) => s.renameProject);
   const duplicateProject = useEditorStore((s) => s.duplicateProject);
   const deleteProject = useEditorStore((s) => s.deleteProject);
+  const exportProjectBackupJson = useEditorStore((s) => s.exportProjectBackupJson);
+  const importProjectBackupJson = useEditorStore((s) => s.importProjectBackupJson);
 
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [menuProjectId, setMenuProjectId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
@@ -49,7 +55,7 @@ export const HomeScreen: React.FC = () => {
     for (const c of proj.clips) {
       if (!seen.has(c.mediaId)) {
         seen.add(c.mediaId);
-        total += mediaMap[c.mediaId]?.sizeBytes ?? 0;
+        total += mediaMap[c.mediaId]?.sizeBytes ?? proj.mediaCatalog?.[c.mediaId]?.sizeBytes ?? 0;
       }
     }
     return total;
@@ -65,6 +71,17 @@ export const HomeScreen: React.FC = () => {
         color: '#ffffff',
       }}
     >
+      <input
+        ref={backupInputRef}
+        type="file"
+        accept=".json,application/json"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void importProjectBackupJson(f);
+          e.target.value = '';
+        }}
+      />
       {/* Top Header */}
       <header
         style={{
@@ -226,10 +243,33 @@ export const HomeScreen: React.FC = () => {
             marginBottom: 10,
           }}
         >
-          <span style={{ fontSize: 15, fontWeight: 700 }}>Projetos</span>
-          <span style={{ fontSize: 12, color: '#6b7280' }}>
-            {projects.length} {projects.length === 1 ? 'rascunho' : 'rascunhos'}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 15, fontWeight: 700 }}>Projetos</span>
+            <span style={{ fontSize: 12, color: '#6b7280' }}>
+              {projects.length} {projects.length === 1 ? 'rascunho' : 'rascunhos'}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="restore-backup-btn"
+            onClick={() => backupInputRef.current?.click()}
+            style={{
+              background: '#16161b',
+              border: '1px solid rgba(255,255,255,0.1)',
+              borderRadius: 999,
+              padding: '4px 10px',
+              color: '#d1d5db',
+              fontSize: 11,
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              cursor: 'pointer',
+            }}
+          >
+            <Upload size={11} color="#00E5DF" />
+            <span>Restaurar .json</span>
+          </button>
         </div>
 
         {projects.length === 0 ? (
@@ -273,10 +313,14 @@ export const HomeScreen: React.FC = () => {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {projects.map((proj) => {
               const duration = getTotalTimelineDuration(proj.clips);
-              const sizeMB = (getProjectSizeBytes(proj.id) / (1024 * 1024)).toFixed(1);
+              const sizeStr = formatBytes(getProjectSizeBytes(proj.id));
+              const missingCount = getMissingMediaRefs(proj, mediaMap).length;
               const thumb =
                 proj.thumbnailDataUrl ||
-                (proj.clips[0] ? mediaMap[proj.clips[0].mediaId]?.thumbnails[0] : undefined);
+                (proj.clips[0]
+                  ? mediaMap[proj.clips[0].mediaId]?.thumbnails[0] ||
+                    proj.mediaCatalog?.[proj.clips[0].mediaId]?.thumbnail
+                  : undefined);
 
               return (
                 <div
@@ -368,10 +412,38 @@ export const HomeScreen: React.FC = () => {
                     </div>
                     <div
                       className="tabular-nums"
-                      style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}
+                      style={{
+                        fontSize: 11,
+                        color: '#9ca3af',
+                        marginTop: 2,
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 5,
+                      }}
                     >
-                      {formatTimeShort(duration)} · {sizeMB} MB · {proj.clips.length}{' '}
-                      {proj.clips.length === 1 ? 'clipe' : 'clipes'}
+                      <span>
+                        {formatTimeShort(duration)} · {sizeStr} · {proj.clips.length}{' '}
+                        {proj.clips.length === 1 ? 'clipe' : 'clipes'}
+                      </span>
+                      {missingCount > 0 && (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 3,
+                            background: 'rgba(245, 158, 11, 0.16)',
+                            border: '1px solid rgba(245, 158, 11, 0.45)',
+                            color: '#fbbf24',
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            padding: '1px 6px',
+                            borderRadius: 999,
+                          }}
+                        >
+                          <Link2 size={9} /> Reconectar mídia
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -423,6 +495,16 @@ export const HomeScreen: React.FC = () => {
                         style={menuItemStyle}
                       >
                         <Copy size={14} /> Duplicar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportProjectBackupJson(proj.id);
+                          setMenuProjectId(null);
+                        }}
+                        style={menuItemStyle}
+                      >
+                        <Download size={14} color="#00E5DF" /> Backup (.json)
                       </button>
                       <button
                         type="button"

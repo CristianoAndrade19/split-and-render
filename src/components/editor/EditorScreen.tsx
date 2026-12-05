@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
-import { getTotalProjectDuration } from '../../engine/math/timelineOps';
+import { Link2, Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
+import { getMissingMediaRefs, getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatTimePrecise } from '../../utils/format';
@@ -15,6 +15,7 @@ import { KeyframeZoomPanel } from './KeyframeZoomPanel';
 import { MaskPanel } from './MaskPanel';
 import { OverlayPanel } from './OverlayPanel';
 import { PreviewStage } from './PreviewStage';
+import { RelinkMediaModal } from './RelinkMediaModal';
 import { SpeedRampPanel } from './SpeedRampPanel';
 import { Timeline } from './Timeline';
 import { TopBar } from './TopBar';
@@ -22,10 +23,12 @@ import { TransitionPanel } from './TransitionPanel';
 
 export const EditorScreen: React.FC = () => {
   const project = useEditorStore(getActiveProjectFromStore);
+  const mediaMap = useEditorStore((s) => s.mediaMap);
   const undoStackLen = useEditorStore((s) => s.undoStack.length);
   const redoStackLen = useEditorStore((s) => s.redoStack.length);
   const isFullscreenPreview = useEditorStore((s) => s.isFullscreenPreview);
   const setIsFullscreenPreview = useEditorStore((s) => s.setIsFullscreenPreview);
+  const setShowRelinkModal = useEditorStore((s) => s.setShowRelinkModal);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
 
@@ -56,6 +59,11 @@ export const EditorScreen: React.FC = () => {
     };
   }, [playback]);
 
+  const missingMedia = useMemo(
+    () => (project ? getMissingMediaRefs(project, mediaMap) : []),
+    [project, mediaMap],
+  );
+
   if (!project) return null;
   const totalDuration = getTotalProjectDuration(project);
 
@@ -71,6 +79,58 @@ export const EditorScreen: React.FC = () => {
       }}
     >
       {!isFullscreenPreview && <TopBar playback={playback} />}
+
+      {!isFullscreenPreview && missingMedia.length > 0 && (
+        <div
+          data-testid="missing-media-banner"
+          style={{
+            background: 'rgba(245, 158, 11, 0.14)',
+            borderTop: '1px solid rgba(245, 158, 11, 0.35)',
+            borderBottom: '1px solid rgba(245, 158, 11, 0.35)',
+            padding: '6px 12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <Link2 size={14} color="#fbbf24" style={{ flexShrink: 0 }} />
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                color: '#fde68a',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {missingMedia.length === 1
+                ? `Falta reconectar "${missingMedia[0].meta.name}"`
+                : `${missingMedia.length} arquivos precisam ser reconectados`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowRelinkModal(true)}
+            style={{
+              background: '#fbbf24',
+              color: '#000000',
+              border: 'none',
+              borderRadius: 999,
+              padding: '4px 10px',
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            Reconectar
+          </button>
+        </div>
+      )}
 
       <PreviewStage playback={playback} />
 
@@ -163,6 +223,7 @@ export const EditorScreen: React.FC = () => {
       )}
 
       <ExportModal />
+      <RelinkMediaModal />
     </div>
   );
 };

@@ -15,6 +15,8 @@ interface StoredMediaRecord {
   id: string;
   kind?: 'video' | 'audio' | 'image';
   name: string;
+  fileName?: string;
+  lastModified?: number;
   data?: ArrayBuffer;
   mimeType?: string;
   blob?: Blob;
@@ -89,6 +91,8 @@ export async function dbSaveMediaAsset(asset: MediaAsset): Promise<boolean> {
       id: asset.id,
       kind: asset.kind || 'video',
       name: asset.name,
+      fileName: asset.fileName,
+      lastModified: asset.lastModified,
       ...(data ? { data } : { blob: blobField }),
       mimeType,
       duration: asset.duration,
@@ -145,6 +149,8 @@ export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>
       id: r.id,
       kind: r.kind || 'video',
       name: r.name,
+      fileName: r.fileName,
+      lastModified: r.lastModified,
       blob,
       duration: r.duration,
       width: r.width,
