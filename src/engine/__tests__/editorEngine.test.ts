@@ -42,6 +42,7 @@ import {
   createDefaultCanvasBackground,
   createDefaultCrop,
   createDefaultMask,
+  deleteClipWithJunction,
   evaluateClipKeyframes,
   findActiveTransitionAtTime,
   getClipDuration,
@@ -892,5 +893,35 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
 
     // Inside final 40ms before the cut -> locks cleanly onto exact targetRate!
     expect(computePrerollPlaybackRate(44.95, 45.0, 0.03, 1.0)).toBe(1.0);
+  });
+
+  it('moves playhead to exact junction point when deleting a middle, first, last, or sole clip', () => {
+    const clips = recomputeTimelineStarts([
+      { ...makeClip('a', 4), transitionOut: { type: 'dissolve', duration: 0.5 } },
+      makeClip('b', 5),
+      makeClip('c', 6),
+    ]);
+
+    // Delete middle clip B (4..9) -> A (0..4) and C (4..10) join at exact t = 4.0s!
+    const midRes = deleteClipWithJunction(clips, 'b');
+    expect(midRes).not.toBeNull();
+    expect(midRes!.clips.map((c) => c.id)).toEqual(['a', 'c']);
+    expect(midRes!.clips[1].timelineStart).toBeCloseTo(4.0, 4);
+    expect(midRes!.junctionTime).toBeCloseTo(4.0, 4);
+
+    // Delete first clip A -> next clip becomes index 0 at t = 0
+    const firstRes = deleteClipWithJunction(midRes!.clips, 'a');
+    expect(firstRes!.junctionTime).toBe(0);
+    expect(firstRes!.clips[0].id).toBe('c');
+
+    // Delete last clip C from [a, c] -> lands cleanly at end of A (t = 4.0s) and clears dangling transitionOut
+    const lastRes = deleteClipWithJunction(midRes!.clips, 'c');
+    expect(lastRes!.junctionTime).toBeCloseTo(4.0, 4);
+    expect(lastRes!.clips[0].transitionOut).toBeUndefined();
+
+    // Delete sole remaining clip -> t = 0
+    const soleRes = deleteClipWithJunction(firstRes!.clips, 'c');
+    expect(soleRes!.clips).toHaveLength(0);
+    expect(soleRes!.junctionTime).toBe(0);
   });
 });

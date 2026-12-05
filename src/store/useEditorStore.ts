@@ -15,6 +15,7 @@ import {
   createDefaultCanvasBackground,
   createDefaultCrop,
   createDefaultMask,
+  deleteClipWithJunction,
   findClipAtTime,
   getAudioClipDuration,
   getClipDuration,
@@ -206,7 +207,7 @@ interface EditorState {
     totalDeltaSec: number,
   ) => void;
   commitHistorySnapshot: (beforeProject?: Project) => void;
-  deleteSelectedClip: () => void;
+  deleteSelectedClip: () => { updatedProject: Project; junctionTime: number } | null;
   duplicateSelectedClip: () => void;
   toggleClipMirror: (clipId: string) => void;
   toggleClipMirrorV: (clipId: string) => void;
@@ -1309,11 +1310,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     deleteSelectedClip: () => {
       const state = get();
       const project = getActiveProject(state);
-      if (!project || !state.selectedClipId) return;
-      const nextClips = recomputeTimelineStarts(
-        project.clips.filter((c) => c.id !== state.selectedClipId),
-      );
-      const updated: Project = { ...project, clips: nextClips };
+      if (!project || !state.selectedClipId) return null;
+      const res = deleteClipWithJunction(project.clips, state.selectedClipId);
+      if (!res) return null;
+      const updated: Project = { ...project, clips: res.clips };
       const patch = replaceActiveProject(state, updated, project);
       set({
         ...patch,
@@ -1322,6 +1322,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeDrawer: null,
       });
       scheduleAutoSave(updated, set);
+      return { updatedProject: updated, junctionTime: res.junctionTime };
     },
 
     duplicateSelectedClip: () => {

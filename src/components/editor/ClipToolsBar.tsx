@@ -442,7 +442,14 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         label: 'Excluir',
         icon: Trash2,
         danger: true,
-        onClick: deleteSelectedClip,
+        onClick: () => {
+          playback.pause();
+          const res = deleteSelectedClip();
+          if (res) {
+            playback.updateScene(res.updatedProject, useEditorStore.getState().mediaMap);
+            playback.seek(res.junctionTime);
+          }
+        },
       },
     ];
 

@@ -620,6 +620,22 @@ export function computeCropForPreset(
   return { left: 0, right: 0, top: margin, bottom: margin, fineRotationDeg, preset };
 }
 
+export function deleteClipWithJunction(
+  clips: TimelineClip[],
+  clipId: string,
+): { clips: TimelineClip[]; junctionTime: number } | null {
+  const idx = clips.findIndex((c) => c.id === clipId);
+  if (idx === -1) return null;
+  const deletedStart = clips[idx].timelineStart;
+  const filtered = clips.filter((c) => c.id !== clipId);
+  const nextClips = recomputeTimelineStarts(filtered).map((c, i, arr) =>
+    i === arr.length - 1 && c.transitionOut ? { ...c, transitionOut: undefined } : c,
+  );
+  const newTotal = getTotalTimelineDuration(nextClips);
+  const junctionTime = Math.max(0, Math.min(newTotal, deletedStart));
+  return { clips: nextClips, junctionTime };
+}
+
 export function splitClipAtPlayhead(
   clips: TimelineClip[],
   clipId: string,
