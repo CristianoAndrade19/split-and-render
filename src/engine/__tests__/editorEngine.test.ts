@@ -11,6 +11,11 @@ import {
   estimateExportSizeMB,
   getBitrateBps,
 } from '../export/VideoExporter';
+import {
+  computePreview480pDimensions,
+  hasPass1ColorWork,
+  scaleSourceToBounds,
+} from '../webgl/VideoRenderer';
 import { buildCurvesRgbaLut, evaluateCurveLut256 } from '../math/curvesLut';
 import {
   SPEED_RAMP_PRESETS,
@@ -453,5 +458,39 @@ describe('Beat Detection & Auto-Ducking', () => {
     const gSpeech = evaluateAudioClipGainAtTime(audioClip, 1.75, duckEnv, fps);
     expect(gStart).toBeCloseTo(0.5, 2);
     expect(gSpeech).toBeLessThan(0.4);
+  });
+});
+
+describe('480p Live Preview Engine & Pass 1 Fast-Path', () => {
+  it('caps live preview canvas strictly to 480p (short<=480, long<=854) across all aspect ratios', () => {
+    expect(computePreview480pDimensions(9 / 16)).toEqual({ width: 480, height: 854 });
+    expect(computePreview480pDimensions(16 / 9)).toEqual({ width: 854, height: 480 });
+    expect(computePreview480pDimensions(1)).toEqual({ width: 480, height: 480 });
+    expect(computePreview480pDimensions(4 / 5)).toEqual({ width: 480, height: 600 });
+    // Even on a huge 4K desktop viewport, never exceeds 480p
+    const bigDesktop = computePreview480pDimensions(9 / 16, 1200, 2100);
+    expect(bigDesktop.width).toBeLessThanOrEqual(480);
+    expect(bigDesktop.height).toBeLessThanOrEqual(854);
+    // On a smaller CSS box, doesn't supersample past screen pixels
+    const smallPhone = computePreview480pDimensions(9 / 16, 360, 640);
+    expect(smallPhone).toEqual({ width: 360, height: 640 });
+  });
+
+  it('downscales 4K source frames to 480p FBO bounds during live preview while keeping 1080p for export', () => {
+    expect(scaleSourceToBounds(3840, 2160, 480, 854)).toEqual({ width: 854, height: 480 });
+    expect(scaleSourceToBounds(2160, 3840, 480, 854)).toEqual({ width: 480, height: 854 });
+    expect(scaleSourceToBounds(3840, 2160, 1080, 1920)).toEqual({ width: 1920, height: 1080 });
+  });
+
+  it('skips Pass 1 heavy color shader math when clip has default adjustments and no mask', () => {
+    const def = createDefaultAdjustments();
+    expect(hasPass1ColorWork(def, createDefaultMask('adjustment'))).toBe(false);
+
+    const graded = createDefaultAdjustments();
+    graded.exposure = 10;
+    expect(hasPass1ColorWork(graded)).toBe(true);
+
+    const masked = { ...createDefaultMask('adjustment'), type: 'radial' as const };
+    expect(hasPass1ColorWork(def, masked)).toBe(true);
   });
 });

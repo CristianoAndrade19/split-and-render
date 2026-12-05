@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Film,
   GripVertical,
@@ -144,14 +144,22 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const addTextClipAt = useEditorStore((s) => s.addTextClipAt);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [currentTime, setCurrentTime] = useState(playback.getTime());
   const [containerWidth, setContainerWidth] = useState(390);
+  const [rulerCenterSec, setRulerCenterSec] = useState(() => playback.getTime());
   const [reorderDrag, setReorderDrag] = useState<{
     clipId: string;
     fromIndex: number;
     toIndex: number;
     deltaX: number;
   } | null>(null);
+
+  // Direct GPU-composited refs for 60fps zero-re-render timeline scrolling during playback!
+  const stripRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const centerOffsetRef = useRef(195);
+  const pxPerSecRef = useRef(pxPerSec);
+  const rulerBucketRef = useRef(rulerCenterSec);
+  centerOffsetRef.current = containerWidth / 2;
+  pxPerSecRef.current = pxPerSec;
 
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const panStateRef = useRef<{
@@ -162,11 +170,31 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const pinchStartRef = useRef<{ dist: number; pxPerSec: number } | null>(null);
   const dragOpRef = useRef<ActiveDragOp | null>(null);
 
+  const applyTrackTransform = (timeSec: number) => {
+    const offsetPx = centerOffsetRef.current - timeSec * pxPerSecRef.current;
+    const tx = `translate3d(${offsetPx.toFixed(2)}px, 0, 0)`;
+    const strips = stripRefs.current;
+    for (let i = 0; i < strips.length; i++) {
+      const el = strips[i];
+      if (el) el.style.transform = tx;
+    }
+  };
+
   useEffect(() => {
     return playback.subscribe((t) => {
-      setCurrentTime(t);
+      applyTrackTransform(t);
+      // Only re-window ruler ticks if scrolled far away (~15s buffer) so React stays 100% idle during playback!
+      const halfWindowSec = Math.max(15, (centerOffsetRef.current / Math.max(20, pxPerSecRef.current)) * 1.4);
+      if (Math.abs(t - rulerBucketRef.current) > halfWindowSec) {
+        rulerBucketRef.current = t;
+        setRulerCenterSec(t);
+      }
     });
   }, [playback]);
+
+  useLayoutEffect(() => {
+    applyTrackTransform(playback.getTime());
+  }, [containerWidth, pxPerSec, project?.id, playback]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -191,18 +219,21 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const ticks = useMemo(() => {
     const arr: { t: number; major: boolean }[] = [];
     const maxT = Math.max(8, Math.ceil(totalDuration + 4));
-    for (let t = 0; t <= maxT + 0.001; t += tickStepSec) {
+    const visibleSpan = Math.max(24, (containerWidth / Math.max(20, pxPerSec)) * 3.2);
+    const startSec = Math.max(0, Math.floor((rulerCenterSec - visibleSpan) / tickStepSec) * tickStepSec);
+    const endSec = Math.min(maxT, Math.ceil((rulerCenterSec + visibleSpan) / tickStepSec) * tickStepSec);
+    for (let t = startSec; t <= endSec + 0.001; t += tickStepSec) {
       const rounded = Number(t.toFixed(2));
       const major = Math.abs(rounded % (tickStepSec * 2)) < 0.01 || rounded === 0;
       arr.push({ t: rounded, major });
     }
     return arr;
-  }, [totalDuration, tickStepSec]);
+  }, [totalDuration, tickStepSec, rulerCenterSec, containerWidth, pxPerSec]);
 
   if (!project) return null;
 
   const centerOffsetPx = containerWidth / 2;
-  const trackLeftPx = centerOffsetPx - currentTime * pxPerSec;
+  const initialTrackTransform = `translate3d(${(centerOffsetPx - playback.getTime() * pxPerSec).toFixed(2)}px, 0, 0)`;
 
   const handleContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('[data-trim-handle="true"]')) return;
@@ -466,17 +497,28 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           flexShrink: 0,
           borderBottom: '1px solid rgba(255,255,255,0.06)',
           pointerEvents: 'none',
+          overflow: 'hidden',
         }}
       >
-        {ticks.map(({ t, major }) => {
-          const x = trackLeftPx + t * pxPerSec;
-          if (x < -40 || x > containerWidth + 40) return null;
-          return (
+        <div
+          ref={(el) => {
+            stripRefs.current[0] = el;
+          }}
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            height: 22,
+            transform: initialTrackTransform,
+            willChange: 'transform',
+          }}
+        >
+          {ticks.map(({ t, major }) => (
             <div
               key={t}
               style={{
                 position: 'absolute',
-                left: x,
+                left: t * pxPerSec,
                 top: 4,
                 transform: 'translateX(-50%)',
                 display: 'flex',
@@ -503,8 +545,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 />
               )}
             </div>
-          );
-        })}
+          ))}
+        </div>
       </div>
 
       {/* Scrollable Multi-Layer Tracks (4 CapCut Layers: Vídeo, Efeito/Ajuste, Áudio, Legendas) */}
@@ -555,7 +597,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             </span>
           </button>
 
-          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 52 }}>
+          <div
+            ref={(el) => {
+              stripRefs.current[1] = el;
+            }}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              height: 52,
+              transform: initialTrackTransform,
+              willChange: 'transform',
+            }}
+          >
             {project.clips.map((clip, clipIdx) => {
               const dur = getClipDuration(clip);
               const left = clip.timelineStart * pxPerSec;
@@ -913,7 +967,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             <span>Sobrepor</span>
           </button>
 
-          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 28 }}>
+          <div
+            ref={(el) => {
+              stripRefs.current[2] = el;
+            }}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              height: 28,
+              transform: initialTrackTransform,
+              willChange: 'transform',
+            }}
+          >
             {overlayClips.map((ov) => {
               const dur = getOverlayClipDuration(ov);
               const left = ov.timelineStart * pxPerSec;
@@ -1035,7 +1101,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             <span>Efeito</span>
           </button>
 
-          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 28 }}>
+          <div
+            ref={(el) => {
+              stripRefs.current[3] = el;
+            }}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              height: 28,
+              transform: initialTrackTransform,
+              willChange: 'transform',
+            }}
+          >
             {adjClips.map((adj) => {
               const left = adj.timelineStart * pxPerSec;
               const width = Math.max(28, adj.duration * pxPerSec);
@@ -1136,7 +1214,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             <span>Áudio</span>
           </button>
 
-          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 28 }}>
+          <div
+            ref={(el) => {
+              stripRefs.current[4] = el;
+            }}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              height: 28,
+              transform: initialTrackTransform,
+              willChange: 'transform',
+            }}
+          >
             {audioClips.map((aud) => {
               const dur = getAudioClipDuration(aud);
               const left = aud.timelineStart * pxPerSec;
@@ -1341,7 +1431,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             <span>Texto</span>
           </button>
 
-          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 28 }}>
+          <div
+            ref={(el) => {
+              stripRefs.current[5] = el;
+            }}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              height: 28,
+              transform: initialTrackTransform,
+              willChange: 'transform',
+            }}
+          >
             {textClips.map((txt) => {
               const left = txt.timelineStart * pxPerSec;
               const width = Math.max(28, txt.duration * pxPerSec);

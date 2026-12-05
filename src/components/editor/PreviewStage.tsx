@@ -3,7 +3,10 @@ import { Move, RotateCw, SplitSquareHorizontal } from 'lucide-react';
 import { hasAnyAdjustment } from '../../constants/adjustments';
 import { resolveAspectNumber } from '../../engine/export/VideoExporter';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
-import { VideoRenderer } from '../../engine/webgl/VideoRenderer';
+import {
+  VideoRenderer,
+  computePreview480pDimensions,
+} from '../../engine/webgl/VideoRenderer';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { MaskConfig } from '../../types/editor';
 
@@ -99,8 +102,12 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
       }
 
       const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const targetW = Math.max(2, Math.round(cssW * dpr) & ~1);
-      const targetH = Math.max(2, Math.round(cssH * dpr) & ~1);
+      // Strict 480p cap for live playback fluidity (export remains full chosen 1080p60)
+      const { width: targetW, height: targetH } = computePreview480pDimensions(
+        aspect,
+        cssW * dpr,
+        cssH * dpr,
+      );
 
       const roundW = Math.round(cssW);
       const roundH = Math.round(cssH);
@@ -121,6 +128,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         overlay.width = targetW;
         overlay.height = targetH;
       }
+      playback.markVisualDirty();
       playback.renderCurrentFrame();
     };
 
@@ -548,6 +556,29 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             </div>
           </div>
         )}
+      </div>
+
+      {/* Subtle 480p live preview badge (export keeps chosen 1080p60 quality) */}
+      <div
+        data-testid="preview-480p-badge"
+        title="Preview ao vivo em 480p para máxima fluidez (a exportação mantém a resolução configurada)"
+        style={{
+          position: 'absolute',
+          left: 10,
+          top: 8,
+          background: 'rgba(18, 18, 22, 0.72)',
+          border: '1px solid rgba(255, 255, 255, 0.1)',
+          borderRadius: 999,
+          padding: '2px 7px',
+          fontSize: 9,
+          fontWeight: 700,
+          color: '#9ca3af',
+          letterSpacing: '0.03em',
+          pointerEvents: 'none',
+          backdropFilter: 'blur(6px)',
+        }}
+      >
+        PREVIEW <span style={{ color: '#00E5DF' }}>480p</span>
       </div>
 
       {comparing && (

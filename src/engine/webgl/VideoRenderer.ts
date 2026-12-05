@@ -30,6 +30,115 @@ function detectWebKitOrIOS(): boolean {
   return isIOS || isSafari;
 }
 
+export const LIVE_PREVIEW_MAX_SHORT = 480;
+export const LIVE_PREVIEW_MAX_LONG = 854;
+
+/**
+ * Computes crisp even pixel dimensions capped strictly to 480p (short side <= 480, long side <= 854)
+ * for smooth live playback on mobile & desktop without wasting GPU fillrate.
+ */
+export function computePreview480pDimensions(
+  aspect: number,
+  maxPixelW?: number,
+  maxPixelH?: number,
+): { width: number; height: number } {
+  const safeAspect = Math.max(0.25, Math.min(4.0, aspect || 9 / 16));
+  let w: number;
+  let h: number;
+
+  if (safeAspect >= 1) {
+    h = LIVE_PREVIEW_MAX_SHORT;
+    w = h * safeAspect;
+    if (w > LIVE_PREVIEW_MAX_LONG) {
+      w = LIVE_PREVIEW_MAX_LONG;
+      h = w / safeAspect;
+    }
+  } else {
+    w = LIVE_PREVIEW_MAX_SHORT;
+    h = w / safeAspect;
+    if (h > LIVE_PREVIEW_MAX_LONG) {
+      h = LIVE_PREVIEW_MAX_LONG;
+      w = h * safeAspect;
+    }
+  }
+
+  // Also avoid supersampling past the actual screen pixel size if smaller than 480p
+  if (maxPixelW && maxPixelH && maxPixelW > 0 && maxPixelH > 0) {
+    const downScale = Math.min(1, maxPixelW / w, maxPixelH / h);
+    w *= downScale;
+    h *= downScale;
+  }
+
+  return {
+    width: Math.max(2, Math.round(w / 2) * 2),
+    height: Math.max(2, Math.round(h / 2) * 2),
+  };
+}
+
+/**
+ * Scales source frame dimensions down to target short/long bounds (480p live preview, 1080p export).
+ */
+export function scaleSourceToBounds(
+  sourceWidth: number,
+  sourceHeight: number,
+  maxShort: number,
+  maxLong: number,
+): { width: number; height: number } {
+  const sw = Math.max(2, sourceWidth);
+  const sh = Math.max(2, sourceHeight);
+  const shortSide = Math.min(sw, sh);
+  const longSide = Math.max(sw, sh);
+  const scale = Math.min(1, maxShort / shortSide, maxLong / longSide);
+  return {
+    width: Math.max(2, Math.round((sw * scale) / 2) * 2),
+    height: Math.max(2, Math.round((sh * scale) / 2) * 2),
+  };
+}
+
+/**
+ * Ultra-fast zero-allocation check: does Pass 1 need to run color grading / curves / HSL / wheels / mask?
+ * When false, Pass 1 takes a single-texture-lookup fast-path (~5x faster on mobile GPUs).
+ */
+export function hasPass1ColorWork(adj: ClipAdjustments, mask?: MaskConfig): boolean {
+  if (mask && mask.type !== 'none') return true;
+  if (
+    adj.exposure !== 0 ||
+    adj.brilliance !== 0 ||
+    adj.brightness !== 0 ||
+    adj.contrast !== 0 ||
+    adj.highlights !== 0 ||
+    adj.shadows !== 0 ||
+    adj.temp !== 0 ||
+    adj.tint !== 0 ||
+    adj.saturation !== 0 ||
+    adj.fade !== 0
+  ) {
+    return true;
+  }
+  const cw = adj.colorWheels;
+  if (
+    cw.shadows.x !== 0 ||
+    cw.shadows.y !== 0 ||
+    cw.shadows.luma !== 0 ||
+    cw.midtones.x !== 0 ||
+    cw.midtones.y !== 0 ||
+    cw.midtones.luma !== 0 ||
+    cw.highlights.x !== 0 ||
+    cw.highlights.y !== 0 ||
+    cw.highlights.luma !== 0 ||
+    cw.global.x !== 0 ||
+    cw.global.y !== 0 ||
+    cw.global.luma !== 0
+  ) {
+    return true;
+  }
+  for (let i = 0; i < HSL_CHANNELS.length; i++) {
+    const ch = adj.hsl[HSL_CHANNELS[i].key];
+    if (ch.hue !== 0 || ch.saturation !== 0 || ch.luminance !== 0) return true;
+  }
+  return isCurvesModified(adj.curves);
+}
+
 function hexToRgbNorm(hex: string): [number, number, number] {
   const clean = hex.replace('#', '').trim();
   if (clean.length === 6) {
@@ -180,11 +289,20 @@ export class VideoRenderer {
 
   private fboWidth = 0;
   private fboHeight = 0;
+  private lastCurvesRef: ClipAdjustments['curves'] | null = null;
+  private lastCurvesModified = false;
   private lastCurvesSig = '';
   private lastBgImageRef: HTMLImageElement | null = null;
 
+  private videoTexAllocW = 0;
+  private videoTexAllocH = 0;
+  private overlayTexAllocW = 0;
+  private overlayTexAllocH = 0;
+
+  private isExport: boolean;
   private useStagingCanvas: boolean;
-  private maxFboDim: number;
+  private maxShortDim: number;
+  private maxLongDim: number;
   private stagingCanvas: HTMLCanvasElement | null = null;
   private stagingCtx: CanvasRenderingContext2D | null = null;
 
@@ -195,8 +313,11 @@ export class VideoRenderer {
 
   constructor(canvas: HTMLCanvasElement, options?: { isExport?: boolean }) {
     this.canvas = canvas;
+    this.isExport = Boolean(options?.isExport);
     this.useStagingCanvas = detectWebKitOrIOS();
-    this.maxFboDim = options?.isExport ? 1920 : this.useStagingCanvas ? 960 : 1280;
+    // Live playback strictly runs at 480p (short<=480, long<=854) for effortless 60fps fluidity; export uses full 1080p!
+    this.maxShortDim = this.isExport ? 1080 : LIVE_PREVIEW_MAX_SHORT;
+    this.maxLongDim = this.isExport ? 1920 : LIVE_PREVIEW_MAX_LONG;
 
     const gl = canvas.getContext('webgl2', {
       alpha: false,
@@ -204,7 +325,7 @@ export class VideoRenderer {
       depth: false,
       stencil: false,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: this.isExport,
     });
     if (!gl) {
       throw new Error('WebGL2 não suportado neste dispositivo/navegador.');
@@ -420,7 +541,12 @@ export class VideoRenderer {
   }
 
   private uploadCurvesIfNeeded(adjustments: ClipAdjustments): boolean {
+    if (adjustments.curves === this.lastCurvesRef) {
+      return this.lastCurvesModified;
+    }
+    this.lastCurvesRef = adjustments.curves;
     const modified = isCurvesModified(adjustments.curves);
+    this.lastCurvesModified = modified;
     if (!modified) return false;
 
     const sig = JSON.stringify(adjustments.curves);
@@ -454,6 +580,7 @@ export class VideoRenderer {
     source: TexImageSource,
     w: number,
     h: number,
+    slot: 'video' | 'overlay',
   ) {
     const gl = this.gl;
     gl.activeTexture(textureUnit);
@@ -463,22 +590,58 @@ export class VideoRenderer {
     const isVideoEl =
       typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
 
+    const allocW = slot === 'video' ? this.videoTexAllocW : this.overlayTexAllocW;
+    const allocH = slot === 'video' ? this.videoTexAllocH : this.overlayTexAllocH;
+    const setAlloc = (nw: number, nh: number) => {
+      if (slot === 'video') {
+        this.videoTexAllocW = nw;
+        this.videoTexAllocH = nh;
+      } else {
+        this.overlayTexAllocW = nw;
+        this.overlayTexAllocH = nh;
+      }
+    };
+
+    const uploadElement = (el: TexImageSource, elW: number, elH: number) => {
+      if (allocW === elW && allocH === elH && elW > 0 && elH > 0) {
+        try {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, el);
+          return;
+        } catch {
+          // Fall through to full texImage2D allocation
+        }
+      }
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, el);
+      setAlloc(elW, elH);
+    };
+
     if (isVideoEl && this.useStagingCanvas) {
       const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source, 0, 0, w, h);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
+        uploadElement(stage, w, h);
         return;
       }
     }
 
+    const nativeW = isVideoEl
+      ? source.videoWidth || w
+      : source instanceof HTMLImageElement
+        ? source.naturalWidth || w
+        : w;
+    const nativeH = isVideoEl
+      ? source.videoHeight || h
+      : source instanceof HTMLImageElement
+        ? source.naturalHeight || h
+        : h;
+
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      uploadElement(source, nativeW, nativeH);
     } catch {
       const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, w, h);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
+        uploadElement(stage, w, h);
       }
     }
   }
@@ -517,69 +680,75 @@ export class VideoRenderer {
       timeSec,
     } = params;
 
-    const maxDim = Math.max(sourceWidth, sourceHeight);
-    const fboScale = maxDim > this.maxFboDim ? this.maxFboDim / maxDim : 1;
-    const fboW = Math.max(2, Math.round(sourceWidth * fboScale) & ~1);
-    const fboH = Math.max(2, Math.round(sourceHeight * fboScale) & ~1);
+    const { width: fboW, height: fboH } = scaleSourceToBounds(
+      sourceWidth,
+      sourceHeight,
+      this.maxShortDim,
+      this.maxLongDim,
+    );
     this.ensurePass1FboSize(fboW, fboH);
 
-    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH);
-    const hasCurves = !bypassAdjustments && this.uploadCurvesIfNeeded(adjustments);
+    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH, 'video');
 
-    // ---- PASS 1: Color Grading + Lightroom Selective Mask ----
+    const skipPass1Grading = bypassAdjustments || !hasPass1ColorWork(adjustments, mask);
+
+    // ---- PASS 1: Color Grading + Lightroom Selective Mask (or fast passthrough when ungraded) ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
 
     gl.uniform1i(this.p1Locs.u_videoTex, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.curvesLutTex);
-    gl.uniform1i(this.p1Locs.u_curvesLut, 1);
+    gl.uniform1i(this.p1Locs.u_bypassAdjust, skipPass1Grading ? 1 : 0);
 
-    gl.uniform1i(this.p1Locs.u_bypassAdjust, bypassAdjustments ? 1 : 0);
-    gl.uniform1i(this.p1Locs.u_hasCurves, hasCurves ? 1 : 0);
+    if (!skipPass1Grading) {
+      const hasCurves = this.uploadCurvesIfNeeded(adjustments);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.curvesLutTex);
+      gl.uniform1i(this.p1Locs.u_curvesLut, 1);
+      gl.uniform1i(this.p1Locs.u_hasCurves, hasCurves ? 1 : 0);
 
-    gl.uniform1f(this.p1Locs.u_exposure, adjustments.exposure / 50);
-    gl.uniform1f(this.p1Locs.u_brilliance, adjustments.brilliance / 50);
-    gl.uniform1f(this.p1Locs.u_brightness, adjustments.brightness / 50);
-    gl.uniform1f(this.p1Locs.u_contrast, adjustments.contrast / 50);
-    gl.uniform1f(this.p1Locs.u_highlights, adjustments.highlights / 50);
-    gl.uniform1f(this.p1Locs.u_shadows, adjustments.shadows / 50);
-    gl.uniform1f(this.p1Locs.u_temp, adjustments.temp / 50);
-    gl.uniform1f(this.p1Locs.u_tint, adjustments.tint / 50);
-    gl.uniform1f(this.p1Locs.u_saturation, adjustments.saturation / 50);
-    gl.uniform1f(this.p1Locs.u_fade, adjustments.fade / 100);
+      gl.uniform1f(this.p1Locs.u_exposure, adjustments.exposure / 50);
+      gl.uniform1f(this.p1Locs.u_brilliance, adjustments.brilliance / 50);
+      gl.uniform1f(this.p1Locs.u_brightness, adjustments.brightness / 50);
+      gl.uniform1f(this.p1Locs.u_contrast, adjustments.contrast / 50);
+      gl.uniform1f(this.p1Locs.u_highlights, adjustments.highlights / 50);
+      gl.uniform1f(this.p1Locs.u_shadows, adjustments.shadows / 50);
+      gl.uniform1f(this.p1Locs.u_temp, adjustments.temp / 50);
+      gl.uniform1f(this.p1Locs.u_tint, adjustments.tint / 50);
+      gl.uniform1f(this.p1Locs.u_saturation, adjustments.saturation / 50);
+      gl.uniform1f(this.p1Locs.u_fade, adjustments.fade / 100);
 
-    for (let i = 0; i < HSL_CHANNELS.length; i++) {
-      const ch = adjustments.hsl[HSL_CHANNELS[i].key];
+      for (let i = 0; i < HSL_CHANNELS.length; i++) {
+        const ch = adjustments.hsl[HSL_CHANNELS[i].key];
+        gl.uniform3f(
+          this.p1Locs[`u_hsl_${i}`],
+          ch.hue / 100,
+          ch.saturation / 100,
+          ch.luminance / 100,
+        );
+      }
+
+      const cw = adjustments.colorWheels;
+      gl.uniform3f(this.p1Locs.u_wheelShadows, cw.shadows.x, cw.shadows.y, cw.shadows.luma / 50);
+      gl.uniform3f(this.p1Locs.u_wheelMidtones, cw.midtones.x, cw.midtones.y, cw.midtones.luma / 50);
       gl.uniform3f(
-        this.p1Locs[`u_hsl_${i}`],
-        ch.hue / 100,
-        ch.saturation / 100,
-        ch.luminance / 100,
+        this.p1Locs.u_wheelHighlights,
+        cw.highlights.x,
+        cw.highlights.y,
+        cw.highlights.luma / 50,
       );
+      gl.uniform3f(this.p1Locs.u_wheelGlobal, cw.global.x, cw.global.y, cw.global.luma / 50);
+
+      const maskTypeIdx = mask ? MASK_TYPE_INDEX[mask.type] ?? 0 : 0;
+      gl.uniform1i(this.p1Locs.u_maskType, maskTypeIdx);
+      gl.uniform2f(this.p1Locs.u_maskCenter, mask?.x ?? 0.5, mask?.y ?? 0.5);
+      gl.uniform2f(this.p1Locs.u_maskSize, mask?.width ?? 0.35, mask?.height ?? 0.35);
+      gl.uniform1f(this.p1Locs.u_maskAngle, ((mask?.angleDeg ?? 0) * Math.PI) / 180);
+      gl.uniform1f(this.p1Locs.u_maskFeather, (mask?.feather ?? 25) / 100);
+      gl.uniform1i(this.p1Locs.u_maskInvert, mask?.invert ? 1 : 0);
+      gl.uniform1i(this.p1Locs.u_maskMode, mask?.mode === 'cutout' ? 1 : 0);
+      gl.uniform1i(this.p1Locs.u_maskShowOverlay, showMaskOverlay ? 1 : 0);
     }
-
-    const cw = adjustments.colorWheels;
-    gl.uniform3f(this.p1Locs.u_wheelShadows, cw.shadows.x, cw.shadows.y, cw.shadows.luma / 50);
-    gl.uniform3f(this.p1Locs.u_wheelMidtones, cw.midtones.x, cw.midtones.y, cw.midtones.luma / 50);
-    gl.uniform3f(
-      this.p1Locs.u_wheelHighlights,
-      cw.highlights.x,
-      cw.highlights.y,
-      cw.highlights.luma / 50,
-    );
-    gl.uniform3f(this.p1Locs.u_wheelGlobal, cw.global.x, cw.global.y, cw.global.luma / 50);
-
-    const maskTypeIdx = mask ? MASK_TYPE_INDEX[mask.type] ?? 0 : 0;
-    gl.uniform1i(this.p1Locs.u_maskType, maskTypeIdx);
-    gl.uniform2f(this.p1Locs.u_maskCenter, mask?.x ?? 0.5, mask?.y ?? 0.5);
-    gl.uniform2f(this.p1Locs.u_maskSize, mask?.width ?? 0.35, mask?.height ?? 0.35);
-    gl.uniform1f(this.p1Locs.u_maskAngle, ((mask?.angleDeg ?? 0) * Math.PI) / 180);
-    gl.uniform1f(this.p1Locs.u_maskFeather, (mask?.feather ?? 25) / 100);
-    gl.uniform1i(this.p1Locs.u_maskInvert, mask?.invert ? 1 : 0);
-    gl.uniform1i(this.p1Locs.u_maskMode, mask?.mode === 'cutout' ? 1 : 0);
-    gl.uniform1i(this.p1Locs.u_maskShowOverlay, showMaskOverlay ? 1 : 0);
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -699,12 +868,14 @@ export class VideoRenderer {
       const targetFbo = isLast ? null : writeToB ? this.fboScreenB : this.fboScreenA;
       const nextBaseTex = writeToB ? this.texScreenB : this.texScreenA;
 
-      const maxDim = Math.max(ov.sourceWidth, ov.sourceHeight);
-      const ovScale = maxDim > this.maxFboDim ? this.maxFboDim / maxDim : 1;
-      const ow = Math.max(2, Math.round(ov.sourceWidth * ovScale) & ~1);
-      const oh = Math.max(2, Math.round(ov.sourceHeight * ovScale) & ~1);
+      const { width: ow, height: oh } = scaleSourceToBounds(
+        ov.sourceWidth,
+        ov.sourceHeight,
+        this.maxShortDim,
+        this.maxLongDim,
+      );
 
-      this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh);
+      this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh, 'overlay');
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -757,14 +928,14 @@ export class VideoRenderer {
     if (activeOverlays.length === 0) {
       this.renderClipToTarget(params, null);
       gl.bindVertexArray(null);
-      gl.flush();
+      if (this.isExport) gl.flush();
       return;
     }
 
     this.ensureScreenFbosSize(this.canvas.width, this.canvas.height);
     this.renderClipToTarget(params, this.fboScreenA);
     this.compositeOverlays(activeOverlays, this.texScreenA, true);
-    gl.flush();
+    if (this.isExport) gl.flush();
   }
 
   /**
@@ -807,7 +978,7 @@ export class VideoRenderer {
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.bindVertexArray(null);
-      gl.flush();
+      if (this.isExport) gl.flush();
       return;
     }
 
@@ -828,7 +999,7 @@ export class VideoRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     this.compositeOverlays(activeOverlays, this.texPass1, false);
-    gl.flush();
+    if (this.isExport) gl.flush();
   }
 
   public dispose() {

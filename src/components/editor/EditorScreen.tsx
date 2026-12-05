@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
 import { getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { PlaybackController } from '../../engine/playback/PlaybackController';
@@ -30,13 +30,25 @@ export const EditorScreen: React.FC = () => {
   const redo = useEditorStore((s) => s.redo);
 
   const playback = useMemo(() => new PlaybackController(), []);
-  const [timeSec, setTimeSec] = useState(0);
+  const timeTextRef = useRef<HTMLSpanElement | null>(null);
+  const lastTimeStrRef = useRef(formatTimePrecise(0));
+  const isPlayingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
 
   useEffect(() => {
     const unsub = playback.subscribe((t, playing) => {
-      setTimeSec(t);
-      setIsPlaying(playing);
+      // Update timecode directly on DOM node (0 React re-renders during playback!)
+      const formatted = formatTimePrecise(t);
+      if (formatted !== lastTimeStrRef.current) {
+        lastTimeStrRef.current = formatted;
+        if (timeTextRef.current) {
+          timeTextRef.current.textContent = formatted;
+        }
+      }
+      if (playing !== isPlayingRef.current) {
+        isPlayingRef.current = playing;
+        setIsPlaying(playing);
+      }
     });
     return () => {
       unsub();
@@ -79,7 +91,9 @@ export const EditorScreen: React.FC = () => {
           className="tabular-nums"
           style={{ fontSize: 11, fontWeight: 600, color: '#9ca3af', minWidth: 94 }}
         >
-          <span style={{ color: '#ffffff' }}>{formatTimePrecise(timeSec)}</span>
+          <span ref={timeTextRef} style={{ color: '#ffffff' }}>
+            {lastTimeStrRef.current}
+          </span>
           <span> / {formatTimePrecise(totalDuration)}</span>
         </div>
 

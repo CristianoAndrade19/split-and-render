@@ -28,8 +28,16 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
   const [playheadSec, setPlayheadSec] = useState(playback.getTime());
 
   useEffect(() => {
-    return playback.subscribe((t) => setPlayheadSec(t));
-  }, [playback]);
+    if (activeDrawer !== 'keyframes') return;
+    let lastUpdate = 0;
+    return playback.subscribe((t, playing) => {
+      const now = performance.now();
+      if (!playing || now - lastUpdate >= 66) {
+        lastUpdate = now;
+        setPlayheadSec(t);
+      }
+    });
+  }, [playback, activeDrawer]);
 
   if (!project || activeDrawer !== 'keyframes' || !selectedClipId) return null;
   const clip = project.clips.find((c) => c.id === selectedClipId);
