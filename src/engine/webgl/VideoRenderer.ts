@@ -300,12 +300,21 @@ export class VideoRenderer {
   private overlayTexAllocH = 0;
 
   private isExport: boolean;
+  private isLivePlaying = false;
   private videoUploadMode: 'direct' | 'probe' | 'staging';
   private maxShortDim: number;
   private maxLongDim: number;
   private stagingCanvas: HTMLCanvasElement | null = null;
   private stagingCtx: CanvasRenderingContext2D | null = null;
   private probePixel = new Uint8Array(4);
+
+  public setLivePlaying(playing: boolean) {
+    if (this.isExport || this.isLivePlaying === playing) return;
+    this.isLivePlaying = playing;
+    // Ultra-fast 360p FBO during active WebGL playback (230k px -> 36x fewer pixels than 4K!), crisp 480p when paused!
+    this.maxShortDim = playing ? 360 : LIVE_PREVIEW_MAX_SHORT;
+    this.maxLongDim = playing ? 640 : LIVE_PREVIEW_MAX_LONG;
+  }
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
   private p2Locs: Record<string, WebGLUniformLocation | null> = {};
@@ -604,7 +613,7 @@ export class VideoRenderer {
       }
     };
 
-    const uploadElement = (el: TexImageSource, elW: number, elH: number) => {
+    const uploadCanvasOrImage = (el: TexImageSource, elW: number, elH: number) => {
       if (allocW === elW && allocH === elH && elW > 0 && elH > 0) {
         try {
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, el);
@@ -619,36 +628,50 @@ export class VideoRenderer {
 
     if (isVideoEl && this.videoUploadMode === 'staging') {
       // Fallback staging path (only used if WebKit fails direct zero-copy GPU upload):
-      // Keep live staging ultra-light (<=360p) so even fallback stays smooth!
-      const sw = this.isExport ? w : Math.min(w, Math.round((w / Math.max(1, Math.min(w, h))) * 360) & ~1 || w);
-      const sh = this.isExport ? h : Math.min(h, Math.round((h / Math.max(1, Math.min(w, h))) * 360) & ~1 || h);
-      const stage = this.ensureStagingCanvas(Math.max(2, sw), Math.max(2, sh));
+      // Keep live staging ultra-light (<=320p) so even fallback stays smooth!
+      const { width: sw, height: sh } = this.isExport
+        ? { width: w, height: h }
+        : scaleSourceToBounds(w, h, 320, 568);
+      const stage = this.ensureStagingCanvas(sw, sh);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source, 0, 0, stage.width, stage.height);
-        uploadElement(stage, stage.width, stage.height);
+        uploadCanvasOrImage(stage, stage.width, stage.height);
         return;
       }
     }
 
-    const nativeW = isVideoEl
-      ? source.videoWidth || w
-      : source instanceof HTMLImageElement
-        ? source.naturalWidth || w
-        : w;
-    const nativeH = isVideoEl
-      ? source.videoHeight || h
-      : source instanceof HTMLImageElement
-        ? source.naturalHeight || h
-        : h;
+    if (isVideoEl) {
+      // CRITICAL iOS WebKit / ANGLE-Metal optimization:
+      // ALWAYS use texImage2D (NEVER texSubImage2D!) for HTMLVideoElement so WebKit hits its
+      // zero-copy CVMetalTextureCache / IOSurface GPU fast-path instead of 33MB 4K CPU readback!
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        setAlloc(0, 0);
+        return;
+      } catch {
+        this.videoUploadMode = 'staging';
+        const { width: sw, height: sh } = this.isExport
+          ? { width: w, height: h }
+          : scaleSourceToBounds(w, h, 320, 568);
+        const stage = this.ensureStagingCanvas(sw, sh);
+        if (stage && this.stagingCtx) {
+          this.stagingCtx.drawImage(source, 0, 0, stage.width, stage.height);
+          uploadCanvasOrImage(stage, stage.width, stage.height);
+        }
+        return;
+      }
+    }
+
+    const nativeW = source instanceof HTMLImageElement ? source.naturalWidth || w : w;
+    const nativeH = source instanceof HTMLImageElement ? source.naturalHeight || h : h;
 
     try {
-      uploadElement(source, nativeW, nativeH);
+      uploadCanvasOrImage(source, nativeW, nativeH);
     } catch {
-      if (isVideoEl) this.videoUploadMode = 'staging';
       const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, w, h);
-        uploadElement(stage, w, h);
+        uploadCanvasOrImage(stage, w, h);
       }
     }
   }

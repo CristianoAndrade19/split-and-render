@@ -13,7 +13,9 @@ import {
   getBitrateBps,
 } from '../export/VideoExporter';
 import {
+  buildDirectColorOverlayCss,
   buildDirectHardwareCssFilter,
+  buildDirectVignetteCss,
   canUseDirectHardwareVideo,
   hasWebGlOnlyAdjustments,
 } from '../playback/PlaybackController';
@@ -718,13 +720,17 @@ describe('Direct Hardware 60fps Video Routing', () => {
       }),
     ).toBe(true);
 
-    // Basic brightness/contrast while playing -> Direct Hardware 60fps via GPU CSS filter!
+    // Basic brightness/contrast/temp/vignette/fade/crop while playing -> Direct Hardware 60fps via GPU CSS!
     const basicAdj = createDefaultAdjustments();
     basicAdj.brightness = 15;
     basicAdj.contrast = 20;
+    basicAdj.temp = 18;
+    basicAdj.vignette = -25;
     expect(hasWebGlOnlyAdjustments(basicAdj, 'none')).toBe(false);
     expect(buildDirectHardwareCssFilter(basicAdj, false)).toContain('brightness(');
     expect(buildDirectHardwareCssFilter(basicAdj, false)).toContain('contrast(');
+    expect(buildDirectColorOverlayCss(basicAdj, false).opacity).toBeGreaterThan(0);
+    expect(buildDirectVignetteCss(basicAdj, false).opacity).toBe(1);
     expect(
       canUseDirectHardwareVideo({
         clip,
@@ -739,7 +745,7 @@ describe('Direct Hardware 60fps Video Routing', () => {
       }),
     ).toBe(true);
 
-    // Lightroom Mask or Blur BG or HSL -> seamlessly switches to WebGL2!
+    // Lightroom Mask or Blur BG -> WebGL2 in Auto mode, OR forced Direct Hardware 60fps in Turbo mode!
     const radialMask = { ...createDefaultMask('adjustment'), type: 'radial' as const };
     expect(
       canUseDirectHardwareVideo({
@@ -753,8 +759,25 @@ describe('Direct Hardware 60fps Video Routing', () => {
         hasActiveOverlays: false,
         bypassAdjustments: false,
         isPlaying: true,
+        turboMode: false,
       }),
     ).toBe(false);
+
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: defAdj,
+        effectPreset: 'none',
+        mask: radialMask,
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+        turboMode: true,
+      }),
+    ).toBe(true);
 
     project.canvasBackground = { ...createDefaultCanvasBackground(), mode: 'blur' };
     expect(

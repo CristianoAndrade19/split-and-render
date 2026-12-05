@@ -74,19 +74,7 @@ export function hasWebGlOnlyAdjustments(
 ): boolean {
   if (effectPreset !== 'none') return true;
   if (mask && mask.type !== 'none') return true;
-  if (
-    adj.sharpen > 0 ||
-    adj.clarity > 0 ||
-    adj.vignette !== 0 ||
-    adj.grain > 0 ||
-    adj.aberration > 0 ||
-    adj.brilliance !== 0 ||
-    adj.highlights !== 0 ||
-    adj.shadows !== 0 ||
-    adj.temp !== 0 ||
-    adj.tint !== 0 ||
-    adj.fade > 0
-  ) {
+  if (adj.sharpen > 0 || adj.clarity > 0 || adj.grain > 0 || adj.aberration > 0) {
     return true;
   }
   const cw = adj.colorWheels;
@@ -128,6 +116,7 @@ export function canUseDirectHardwareVideo(opts: {
   hasActiveOverlays: boolean;
   bypassAdjustments: boolean;
   isPlaying: boolean;
+  turboMode?: boolean;
 }): boolean {
   const {
     clip,
@@ -135,54 +124,123 @@ export function canUseDirectHardwareVideo(opts: {
     adjustments,
     effectPreset,
     mask,
-    pose,
     hasActiveTransition,
     hasActiveOverlays,
     bypassAdjustments,
     isPlaying,
+    turboMode = false,
   } = opts;
 
   if (clip.isFreezeFrame) return false;
+
+  // In Turbo 60fps mode during active playback, ALWAYS stay on native hardware <video> (guaranteed 60fps!)
+  if (turboMode && isPlaying) return true;
+
   if (hasActiveTransition || hasActiveOverlays) return false;
   if (project.canvasBackground?.mode === 'blur') return false;
-  if (clip.rotation === 90 || clip.rotation === 270) return false;
-  if (pose.blur > 0.005) return false;
-  if (
+  if (bypassAdjustments) return true;
+  if (hasWebGlOnlyAdjustments(adjustments, effectPreset, mask)) return false;
+
+  // While paused with color adjustments or edge crop active, show 100% pixel-exact WebGL2;
+  // while playing live, fly at locked 60fps on native hardware <video> with GPU CSS filter + vignette + clip-path!
+  const hasEdgeCrop =
     clip.crop &&
     (clip.crop.left > 0.001 ||
       clip.crop.right > 0.001 ||
       clip.crop.top > 0.001 ||
-      clip.crop.bottom > 0.001)
-  ) {
+      clip.crop.bottom > 0.001);
+  if (!isPlaying && (hasAnyAdjustment(adjustments) || hasEdgeCrop || clip.rotation === 90 || clip.rotation === 270)) {
     return false;
   }
-  if (bypassAdjustments) return true;
-  if (hasWebGlOnlyAdjustments(adjustments, effectPreset, mask)) return false;
-  // While paused with basic color sliders open, use WebGL2 for 100% exact pixel preview;
-  // while playing live, fly at locked 60fps on hardware <video> with GPU CSS filter!
-  if (!isPlaying && hasAnyAdjustment(adjustments)) return false;
   return true;
 }
 
 export function buildDirectHardwareCssFilter(
   adj: ClipAdjustments,
   bypass: boolean,
+  blurAmount = 0,
+  effectPreset: EffectPresetId = 'none',
 ): string {
-  if (bypass) return 'none';
   const parts: string[] = [];
-  if (adj.brightness !== 0 || adj.exposure !== 0) {
-    const b = Math.max(0.1, (1 + adj.brightness / 100) * Math.pow(2, adj.exposure / 70));
-    parts.push(`brightness(${b.toFixed(3)})`);
+  if (!bypass) {
+    // Combine exposure, brightness, brilliance, highlights & shadows into smooth GPU brightness/contrast
+    const lumShift =
+      adj.brightness / 100 +
+      adj.brilliance / 140 +
+      adj.shadows / 180 +
+      adj.highlights / 220;
+    if (Math.abs(lumShift) > 0.002 || adj.exposure !== 0) {
+      const b = Math.max(0.15, (1 + lumShift) * Math.pow(2, adj.exposure / 70));
+      parts.push(`brightness(${b.toFixed(3)})`);
+    }
+    const contrastNet = adj.contrast / 65 - adj.fade / 260;
+    if (Math.abs(contrastNet) > 0.002) {
+      const c = Math.max(0.2, 1 + contrastNet);
+      parts.push(`contrast(${c.toFixed(3)})`);
+    }
+    if (effectPreset === 'noir-grain') {
+      parts.push('grayscale(1)');
+      parts.push('contrast(1.22)');
+    } else if (adj.saturation !== 0) {
+      const s = Math.max(0, 1 + adj.saturation / 50);
+      parts.push(`saturate(${s.toFixed(3)})`);
+    }
+    if (adj.temp > 2) {
+      parts.push(`sepia(${Math.min(0.45, (adj.temp / 50) * 0.32).toFixed(3)})`);
+    }
+    if (Math.abs(adj.tint) > 2) {
+      parts.push(`hue-rotate(${(-adj.tint * 0.35).toFixed(1)}deg)`);
+    }
   }
-  if (adj.contrast !== 0) {
-    const c = Math.max(0.1, 1 + adj.contrast / 65);
-    parts.push(`contrast(${c.toFixed(3)})`);
-  }
-  if (adj.saturation !== 0) {
-    const s = Math.max(0, 1 + adj.saturation / 50);
-    parts.push(`saturate(${s.toFixed(3)})`);
+  const effBlur = Math.max(blurAmount, !bypass && effectPreset === 'blur-dream' ? 0.35 : 0);
+  if (effBlur > 0.005) {
+    parts.push(`blur(${(effBlur * 12).toFixed(1)}px)`);
   }
   return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
+export function buildDirectColorOverlayCss(
+  adj: ClipAdjustments,
+  bypass: boolean,
+): { background: string; mixBlendMode: string; opacity: number } {
+  if (bypass) return { background: 'transparent', mixBlendMode: 'normal', opacity: 0 };
+  if (adj.temp < -2) {
+    return {
+      background: 'rgb(50, 145, 255)',
+      mixBlendMode: 'soft-light',
+      opacity: Math.min(0.42, (-adj.temp / 50) * 0.36),
+    };
+  }
+  if (adj.temp > 2) {
+    return {
+      background: 'rgb(255, 165, 65)',
+      mixBlendMode: 'soft-light',
+      opacity: Math.min(0.35, (adj.temp / 50) * 0.28),
+    };
+  }
+  if (adj.fade > 2) {
+    return {
+      background: 'rgb(36, 38, 44)',
+      mixBlendMode: 'lighten',
+      opacity: Math.min(0.45, (adj.fade / 100) * 0.42),
+    };
+  }
+  return { background: 'transparent', mixBlendMode: 'normal', opacity: 0 };
+}
+
+export function buildDirectVignetteCss(
+  adj: ClipAdjustments,
+  bypass: boolean,
+): { background: string; opacity: number } {
+  if (bypass || Math.abs(adj.vignette) < 1) {
+    return { background: 'none', opacity: 0 };
+  }
+  const strength = Math.min(0.9, (Math.abs(adj.vignette) / 50) * 0.85);
+  const rgb = adj.vignette < 0 ? '0,0,0' : '255,255,255';
+  return {
+    background: `radial-gradient(circle, rgba(${rgb},0) 40%, rgba(${rgb},${strength.toFixed(3)}) 100%)`,
+    opacity: 1,
+  };
 }
 
 export class PlaybackController {
@@ -224,14 +282,19 @@ export class PlaybackController {
   private renderer: VideoRenderer | null = null;
   private webglCanvas: HTMLCanvasElement | null = null;
   private videoStageEl: HTMLDivElement | null = null;
+  private colorOverlayEl: HTMLDivElement | null = null;
+  private vignetteOverlayEl: HTMLDivElement | null = null;
   private flashOverlayEl: HTMLDivElement | null = null;
   private overlayCanvas: HTMLCanvasElement | null = null;
   private project: Project | null = null;
   private mediaMap: Record<string, MediaAsset> = {};
 
   private renderMode: 'hardware' | 'webgl' = 'webgl';
+  private turboMode = false;
+  private avgWebGlMs = 4;
+  private lastWebGlDrawPerf = 0;
   private lastDirectStyleSig = '';
-  private modeListeners = new Set<(mode: 'hardware' | 'webgl') => void>();
+  private modeListeners = new Set<(mode: 'hardware' | 'webgl', turbo: boolean) => void>();
 
   private currentTime = 0;
   private isPlaying = false;
@@ -340,9 +403,22 @@ export class PlaybackController {
     return this.renderMode;
   }
 
-  public subscribeRenderMode(cb: (mode: 'hardware' | 'webgl') => void): () => void {
+  public getTurboMode(): boolean {
+    return this.turboMode;
+  }
+
+  public setTurboMode(enabled: boolean) {
+    if (this.turboMode === enabled) return;
+    this.turboMode = enabled;
+    this.visualDirty = true;
+    this.lastDirectStyleSig = '';
+    for (const cb of this.modeListeners) cb(this.renderMode, this.turboMode);
+    this.renderCurrentFrame();
+  }
+
+  public subscribeRenderMode(cb: (mode: 'hardware' | 'webgl', turbo: boolean) => void): () => void {
     this.modeListeners.add(cb);
-    cb(this.renderMode);
+    cb(this.renderMode, this.turboMode);
     return () => {
       this.modeListeners.delete(cb);
     };
@@ -357,10 +433,12 @@ export class PlaybackController {
     if (mode === 'webgl') {
       this.parkVideoElement(this.videoA);
       this.parkVideoElement(this.videoB);
+      if (this.colorOverlayEl) this.colorOverlayEl.style.opacity = '0';
+      if (this.vignetteOverlayEl) this.vignetteOverlayEl.style.opacity = '0';
       if (this.flashOverlayEl) this.flashOverlayEl.style.opacity = '0';
       this.lastDirectStyleSig = '';
     }
-    for (const cb of this.modeListeners) cb(mode);
+    for (const cb of this.modeListeners) cb(mode, this.turboMode);
   }
 
   private parkVideoElement(v: HTMLVideoElement) {
@@ -371,6 +449,7 @@ export class PlaybackController {
     v.style.height = '16px';
     v.style.opacity = '0.01';
     v.style.transform = 'none';
+    v.style.clipPath = 'none';
     v.style.filter = 'none';
     v.style.zIndex = '0';
     v.style.pointerEvents = 'none';
@@ -380,9 +459,13 @@ export class PlaybackController {
     stageEl: HTMLDivElement | null,
     flashEl: HTMLDivElement | null,
     webglCanvas: HTMLCanvasElement | null,
+    colorOverlayEl?: HTMLDivElement | null,
+    vignetteOverlayEl?: HTMLDivElement | null,
   ) {
     this.videoStageEl = stageEl;
     this.flashOverlayEl = flashEl;
+    this.colorOverlayEl = colorOverlayEl ?? null;
+    this.vignetteOverlayEl = vignetteOverlayEl ?? null;
     this.webglCanvas = webglCanvas;
 
     const targetParent = stageEl || this.domHost;
@@ -820,6 +903,7 @@ export class PlaybackController {
 
     this.isPlaying = true;
     this.visualDirty = true;
+    this.renderer?.setLivePlaying(true);
     this.lastPerfNow = performance.now();
     // Unlock Web Audio inside user gesture (required on iOS Safari) & kick off varispeed audio decode if needed
     if (this.project.clips.some((c) => clipNeedsWebAudioVarispeed(c))) {
@@ -838,6 +922,7 @@ export class PlaybackController {
   public pause() {
     if (!this.isPlaying && this.rafId === null) return;
     this.isPlaying = false;
+    this.renderer?.setLivePlaying(false);
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -1443,6 +1528,99 @@ export class PlaybackController {
         this.ensureSlotMedia(slot, tr.incomingClip.mediaId);
       }
 
+      // Hardware Dual-<video> Fast Transitions (9 of 10 transitions at locked 60fps without WebGL!)
+      const trType = tr.transition.type;
+      const canHardwareTr =
+        this.videoStageEl !== null &&
+        trType !== 'glitch' &&
+        !tr.outgoingClip.isFreezeFrame &&
+        !tr.incomingClip.isFreezeFrame &&
+        vidA.readyState >= 2 &&
+        vidB.readyState >= 2 &&
+        (this.turboMode ||
+          (overlays.length === 0 && this.project.canvasBackground?.mode !== 'blur'));
+
+      if (canHardwareTr) {
+        this.setRenderMode('hardware');
+        const p = Math.max(0, Math.min(1, tr.progress));
+        const sp = p * p * (3 - 2 * p);
+        let opA = 1;
+        let opB = 0;
+        let txA = 'translate3d(0,0,0)';
+        let txB = 'translate3d(0,0,0)';
+        let flashCol = '';
+        let flashOp = 0;
+
+        if (trType === 'dissolve') {
+          opA = 1;
+          opB = sp;
+        } else if (trType === 'zoom-in') {
+          opA = 1 - sp;
+          opB = sp;
+          txA = `scale(${(1 + sp * 0.45).toFixed(3)})`;
+          txB = `scale(${(0.6 + sp * 0.4).toFixed(3)})`;
+        } else if (trType === 'zoom-out') {
+          opA = 1 - sp;
+          opB = sp;
+          txA = `scale(${Math.max(0.55, 1 - sp * 0.45).toFixed(3)})`;
+          txB = `scale(${(1.45 - sp * 0.45).toFixed(3)})`;
+        } else if (trType === 'slide-left') {
+          opA = 1;
+          opB = 1;
+          txA = `translate3d(${(-sp * 100).toFixed(2)}%, 0, 0)`;
+          txB = `translate3d(${((1 - sp) * 100).toFixed(2)}%, 0, 0)`;
+        } else if (trType === 'slide-right') {
+          opA = 1;
+          opB = 1;
+          txA = `translate3d(${(sp * 100).toFixed(2)}%, 0, 0)`;
+          txB = `translate3d(${(-(1 - sp) * 100).toFixed(2)}%, 0, 0)`;
+        } else if (trType === 'slide-up') {
+          opA = 1;
+          opB = 1;
+          txA = `translate3d(0, ${(-sp * 100).toFixed(2)}%, 0)`;
+          txB = `translate3d(0, ${((1 - sp) * 100).toFixed(2)}%, 0)`;
+        } else if (trType === 'flash-black' || trType === 'flash-white') {
+          opA = p < 0.5 ? 1 : 0;
+          opB = p >= 0.5 ? 1 : 0;
+          flashCol = trType === 'flash-black' ? 'rgb(0,0,0)' : 'rgb(255,255,255)';
+          flashOp = p < 0.5 ? p * 2 : (1 - p) * 2;
+        } else if (trType === 'spin') {
+          const deg = Math.sin(p * Math.PI) * 95;
+          opA = 1 - sp;
+          opB = sp;
+          txA = `rotate(${deg.toFixed(1)}deg) scale(1.15)`;
+          txB = `rotate(${(-deg).toFixed(1)}deg) scale(1.15)`;
+        }
+
+        const styleVid = (v: HTMLVideoElement, fit: string, op: number, tx: string, z: string) => {
+          v.style.position = 'absolute';
+          v.style.left = '0';
+          v.style.top = '0';
+          v.style.width = '100%';
+          v.style.height = '100%';
+          v.style.objectFit = fit;
+          v.style.opacity = op.toFixed(3);
+          v.style.transform = tx;
+          v.style.clipPath = 'none';
+          v.style.filter = 'none';
+          v.style.zIndex = z;
+          v.style.pointerEvents = 'none';
+        };
+        styleVid(vidA, tr.outgoingClip.scaleMode === 'fill' ? 'cover' : 'contain', opA, txA, '2');
+        styleVid(vidB, tr.incomingClip.scaleMode === 'fill' ? 'cover' : 'contain', opB, txB, '3');
+        if (this.flashOverlayEl) {
+          if (flashOp > 0.005) {
+            this.flashOverlayEl.style.backgroundColor = flashCol;
+            this.flashOverlayEl.style.opacity = flashOp.toFixed(3);
+          } else {
+            this.flashOverlayEl.style.opacity = '0';
+          }
+        }
+        this.lastDirectStyleSig = '';
+        this.renderTextOverlayAt(timeSec);
+        return;
+      }
+
       const paramsA = this.buildRenderParamsForClip(
         tr.outgoingClip,
         tr.outgoingLocalTime,
@@ -1504,23 +1682,38 @@ export class PlaybackController {
         hasActiveOverlays: overlays.length > 0,
         bypassAdjustments: this.bypassAdjustments,
         isPlaying: this.isPlaying,
+        turboMode: this.turboMode,
       });
 
     if (useDirectHardware) {
       this.setRenderMode('hardware');
       const kf = evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
+      const crop = hit.clip.crop;
       const totalScale = Math.max(0.05, pose.scale * Math.max(0.1, kf.zoom));
       const txPct = (pose.translateX + kf.panX * 0.5) * 100;
       const tyPct = -(pose.translateY + kf.panY * 0.5) * 100;
-      const totalRotDeg = (hit.clip.crop?.fineRotationDeg ?? 0) + (kf.rotationDeg ?? 0);
+      const rot90Deg = hit.clip.rotation === 90 ? 90 : hit.clip.rotation === 270 ? 270 : 0;
+      const totalRotDeg =
+        rot90Deg - ((crop?.fineRotationDeg ?? 0) + (kf.rotationDeg ?? 0));
       const scaleX =
         totalScale * (hit.clip.mirrorH ? -1 : 1) * (hit.clip.rotation === 180 ? -1 : 1);
       const scaleY =
         totalScale * (hit.clip.mirrorV ? -1 : 1) * (hit.clip.rotation === 180 ? -1 : 1);
       const fit = hit.clip.scaleMode === 'fill' ? 'cover' : 'contain';
-      const cssFilter = buildDirectHardwareCssFilter(adjustments, this.bypassAdjustments);
+      const cssFilter = buildDirectHardwareCssFilter(
+        adjustments,
+        this.bypassAdjustments,
+        pose.blur,
+        effectPreset,
+      );
+      const clipPathCss =
+        crop && (crop.left > 0.001 || crop.right > 0.001 || crop.top > 0.001 || crop.bottom > 0.001)
+          ? `inset(${(crop.top * 100).toFixed(1)}% ${(crop.right * 100).toFixed(1)}% ${(crop.bottom * 100).toFixed(1)}% ${(crop.left * 100).toFixed(1)}%)`
+          : 'none';
+      const colOv = buildDirectColorOverlayCss(adjustments, this.bypassAdjustments);
+      const vigOv = buildDirectVignetteCss(adjustments, this.bypassAdjustments);
 
-      const styleSig = `${this.activeSlot}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${cssFilter}|${pose.flashAlpha.toFixed(2)}`;
+      const styleSig = `${this.activeSlot}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${cssFilter}|${clipPathCss}|${colOv.background}:${colOv.opacity.toFixed(2)}|${vigOv.background}:${vigOv.opacity}|${pose.flashAlpha.toFixed(2)}`;
       if (styleSig !== this.lastDirectStyleSig) {
         this.lastDirectStyleSig = styleSig;
         this.parkVideoElement(standbyVideo);
@@ -1532,12 +1725,22 @@ export class PlaybackController {
         activeVideo.style.height = '100%';
         activeVideo.style.objectFit = fit;
         activeVideo.style.opacity = pose.opacity.toFixed(3);
-        activeVideo.style.transform = `translate3d(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%, 0) rotate(${(-totalRotDeg).toFixed(2)}deg) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
+        activeVideo.style.transform = `translate3d(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%, 0) rotate(${totalRotDeg.toFixed(2)}deg) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
+        activeVideo.style.clipPath = clipPathCss;
         activeVideo.style.filter = cssFilter;
         activeVideo.style.zIndex = '2';
         activeVideo.style.pointerEvents = 'none';
         activeVideo.style.willChange = 'transform';
 
+        if (this.colorOverlayEl) {
+          this.colorOverlayEl.style.backgroundColor = colOv.background;
+          this.colorOverlayEl.style.mixBlendMode = colOv.mixBlendMode;
+          this.colorOverlayEl.style.opacity = colOv.opacity.toFixed(3);
+        }
+        if (this.vignetteOverlayEl) {
+          this.vignetteOverlayEl.style.background = vigOv.background;
+          this.vignetteOverlayEl.style.opacity = vigOv.opacity.toFixed(2);
+        }
         if (this.flashOverlayEl) {
           if (pose.flashAlpha > 0.005) {
             const r = Math.round(pose.flashColor[0] * 255);
@@ -1558,6 +1761,15 @@ export class PlaybackController {
 
     // ---- WEBGL2 SHADER PATH (HSL, Curves, Color Wheels, Lightroom Masks, Effects, Blur BG, Overlays) ----
     this.setRenderMode('webgl');
+
+    // Adaptive WebGL frame budget pacing during live playback so heavy shaders NEVER choke audio/timeline!
+    if (this.isPlaying && !this.visualDirty) {
+      const minIntervalMs = this.avgWebGlMs > 36 ? 50 : this.avgWebGlMs > 18 ? 33 : 0;
+      if (minIntervalMs > 0 && performance.now() - this.lastWebGlDrawPerf < minIntervalMs) {
+        this.renderTextOverlayAt(timeSec);
+        return;
+      }
+    }
 
     // Smart frame deduplication during live playback:
     // If no time-varying animation/keyframe/effect/overlay is active and the video decoder has NOT produced
@@ -1601,7 +1813,11 @@ export class PlaybackController {
     );
     if (!params) return;
 
+    const tDraw0 = performance.now();
     this.renderer.renderFrame(params, overlays);
+    const drawMs = performance.now() - tDraw0;
+    this.avgWebGlMs = this.avgWebGlMs * 0.75 + drawMs * 0.25;
+    this.lastWebGlDrawPerf = performance.now();
     this.visualDirty = false;
     this.renderTextOverlayAt(timeSec);
   }

@@ -31,6 +31,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
+  const colorOverlayRef = useRef<HTMLDivElement | null>(null);
+  const vignetteOverlayRef = useRef<HTMLDivElement | null>(null);
   const flashOverlayRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
@@ -38,6 +40,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
 
   const [comparing, setComparing] = useState(false);
   const [renderMode, setRenderMode] = useState<'hardware' | 'webgl'>(playback.getRenderMode());
+  const [turboMode, setTurboMode] = useState(playback.getTurboMode());
   const [canvasCssSize, setCanvasCssSize] = useState({ w: 200, h: 356 });
 
   const cropDragRef = useRef<{
@@ -72,17 +75,22 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     const canvas = canvasRef.current;
     const overlay = overlayRef.current;
     const videoStage = videoStageRef.current;
+    const colorOverlay = colorOverlayRef.current;
+    const vignetteOverlay = vignetteOverlayRef.current;
     const flashOverlay = flashOverlayRef.current;
     if (!canvas) return;
     const renderer = new VideoRenderer(canvas);
     rendererRef.current = renderer;
-    playback.attachVideoStage(videoStage, flashOverlay, canvas);
+    playback.attachVideoStage(videoStage, flashOverlay, canvas, colorOverlay, vignetteOverlay);
     playback.attachRenderer(renderer, overlay);
-    const unsubMode = playback.subscribeRenderMode(setRenderMode);
+    const unsubMode = playback.subscribeRenderMode((mode, turbo) => {
+      setRenderMode(mode);
+      setTurboMode(turbo);
+    });
 
     return () => {
       unsubMode();
-      playback.attachVideoStage(null, null, null);
+      playback.attachVideoStage(null, null, null, null, null);
       playback.attachRenderer(null, null);
       renderer.dispose();
       rendererRef.current = null;
@@ -382,6 +390,28 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           }}
         />
 
+        {/* GPU CSS Color Grade & Vignette Overlays for Direct Hardware 60fps Mode */}
+        <div
+          ref={colorOverlayRef}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            opacity: 0,
+            pointerEvents: 'none',
+            zIndex: 2,
+          }}
+        />
+        <div
+          ref={vignetteOverlayRef}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            opacity: 0,
+            pointerEvents: 'none',
+            zIndex: 2,
+          }}
+        />
+
         {/* WebGL2 Full Shader Canvas (transparent when Hardware Direct Mode is active) */}
         <canvas
           ref={canvasRef}
@@ -429,6 +459,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
               border: '2px solid #00E5DF',
               borderRadius: 4,
               pointerEvents: 'none',
+              zIndex: 10,
             }}
           >
             {/* Rule of thirds grid */}
@@ -477,6 +508,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
               pointerEvents: 'none',
               overflow: 'hidden',
               borderRadius: 4,
+              zIndex: 10,
             }}
           >
             <div
@@ -598,6 +630,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
               pointerEvents: 'auto',
               touchAction: 'none',
               cursor: 'move',
+              zIndex: 10,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -622,36 +655,58 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         )}
       </div>
 
-      {/* Live Preview Engine Mode Badge (Hardware 60fps Direct vs GPU 480p Shaders) */}
-      <div
+      {/* Live Preview Engine Mode Pill — 1-tap toggle for ⚡ TURBO 60fps Hardware Playback */}
+      <button
+        type="button"
         data-testid="preview-480p-badge"
-        title="Modo do preview ao vivo (exportação mantém 100% dos shaders na resolução escolhida)"
+        onClick={(e) => {
+          e.stopPropagation();
+          playback.setTurboMode(!turboMode);
+        }}
+        title={
+          turboMode
+            ? 'Turbo 60fps ativo: playback sempre em hardware direto (shaders completos ao pausar e na exportação). Toque para voltar ao Auto.'
+            : 'Toque para ativar ⚡ Turbo 60fps (força playback em hardware direto mesmo com efeitos pesados)'
+        }
         style={{
           position: 'absolute',
           left: 10,
           top: 8,
-          background: 'rgba(18, 18, 22, 0.76)',
-          border: '1px solid rgba(255, 255, 255, 0.1)',
+          background: turboMode ? 'rgba(16, 185, 129, 0.22)' : 'rgba(18, 18, 22, 0.78)',
+          border: turboMode
+            ? '1px solid rgba(52, 211, 153, 0.65)'
+            : '1px solid rgba(255, 255, 255, 0.14)',
           borderRadius: 999,
-          padding: '2px 7px',
-          fontSize: 9,
-          fontWeight: 700,
-          color: '#9ca3af',
+          padding: '3px 8px',
+          fontSize: 9.5,
+          fontWeight: 800,
+          color: turboMode ? '#6ee7b7' : '#d1d5db',
           letterSpacing: '0.03em',
-          pointerEvents: 'none',
+          cursor: 'pointer',
           backdropFilter: 'blur(6px)',
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
         }}
       >
-        {renderMode === 'hardware' ? (
+        {turboMode ? (
           <>
-            DIRETO <span style={{ color: '#34d399' }}>60fps</span>
+            <span>⚡ TURBO</span>
+            <span style={{ color: '#34d399' }}>60fps</span>
+          </>
+        ) : renderMode === 'hardware' ? (
+          <>
+            <span>DIRETO</span>
+            <span style={{ color: '#34d399' }}>60fps</span>
           </>
         ) : (
           <>
-            GPU <span style={{ color: '#00E5DF' }}>480p</span>
+            <span>GPU</span>
+            <span style={{ color: '#00E5DF' }}>360p</span>
+            <span style={{ color: '#9ca3af', fontWeight: 600 }}>· ⚡Turbo</span>
           </>
         )}
-      </div>
+      </button>
 
       {comparing && (
         <div
