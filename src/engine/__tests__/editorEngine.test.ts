@@ -17,7 +17,9 @@ import {
   buildDirectHardwareCssFilter,
   buildDirectVignetteCss,
   canUseDirectHardwareVideo,
+  findNextJumpClip,
   hasWebGlOnlyAdjustments,
+  isContiguousVideoCut,
 } from '../playback/PlaybackController';
 import {
   computePreview480pDimensions,
@@ -793,5 +795,66 @@ describe('Direct Hardware 60fps Video Routing', () => {
         isPlaying: true,
       }),
     ).toBe(false);
+  });
+});
+
+describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
+  it('detects contiguous same-file splits for 0ms zero-swap cuts and rejects gaps, reversals, freeze frames, or different files', () => {
+    const partA = makeClip('a', 10);
+    partA.mediaId = 'match_4k';
+    partA.trimStart = 0;
+    partA.trimEnd = 4.0;
+
+    const partB = makeClip('b', 10);
+    partB.mediaId = 'match_4k';
+    partB.trimStart = 4.0;
+    partB.trimEnd = 8.0;
+    partB.speed = 0.5; // slow-mo on part 2 is still contiguous in source!
+    partB.adjustments.contrast = 25;
+
+    expect(isContiguousVideoCut(partA, partB)).toBe(true);
+
+    // Trimmed gap (cut out dead time between rallies) -> NOT contiguous, needs standby swap + pre-roll
+    const rally2 = makeClip('r2', 60);
+    rally2.mediaId = 'match_4k';
+    rally2.trimStart = 22.0;
+    rally2.trimEnd = 30.0;
+    expect(isContiguousVideoCut(partB, rally2)).toBe(false);
+
+    // Different file -> NOT contiguous
+    const otherFile = makeClip('other', 10);
+    otherFile.mediaId = 'camera_2';
+    otherFile.trimStart = 4.0;
+    otherFile.trimEnd = 8.0;
+    expect(isContiguousVideoCut(partA, otherFile)).toBe(false);
+
+    // Reversed or freeze frame -> NOT contiguous
+    expect(isContiguousVideoCut(partA, { ...partB, reversed: true })).toBe(false);
+    expect(isContiguousVideoCut({ ...partA, reversed: true }, partB)).toBe(false);
+    expect(isContiguousVideoCut(partA, { ...partB, isFreezeFrame: true })).toBe(false);
+  });
+
+  it('skips contiguous splits during lookahead so standbyVideo pre-stages the NEXT real non-contiguous cut', () => {
+    const c1 = { ...makeClip('c1', 60), mediaId: 'm1', trimStart: 0, trimEnd: 2 };
+    const c2 = { ...makeClip('c2', 60), mediaId: 'm1', trimStart: 2, trimEnd: 4 };
+    const c3 = { ...makeClip('c3', 60), mediaId: 'm1', trimStart: 4, trimEnd: 6 };
+    const c4 = { ...makeClip('c4', 60), mediaId: 'm1', trimStart: 18, trimEnd: 24 };
+    const c5 = { ...makeClip('c5', 20), mediaId: 'm2', trimStart: 0, trimEnd: 5 };
+
+    const clips = [c1, c2, c3, c4, c5];
+
+    // Playing c1: c2 & c3 are contiguous splits -> standby must look ahead directly to c4 (index 3)!
+    const jumpFromC1 = findNextJumpClip(clips, 0);
+    expect(jumpFromC1).not.toBeNull();
+    expect(jumpFromC1?.clip.id).toBe('c4');
+    expect(jumpFromC1?.index).toBe(3);
+
+    // Playing c4: next clip is different file c5 (index 4)
+    const jumpFromC4 = findNextJumpClip(clips, 3);
+    expect(jumpFromC4?.clip.id).toBe('c5');
+    expect(jumpFromC4?.index).toBe(4);
+
+    // Only contiguous splits remaining -> returns null (no standby swap needed!)
+    expect(findNextJumpClip([c1, c2, c3], 0)).toBeNull();
   });
 });
