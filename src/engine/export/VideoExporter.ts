@@ -13,6 +13,11 @@ import {
   computeDuckingGainEnvelope,
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
+import {
+  extractAudioRangeAsAdts,
+  parseMp4AudioTrackFromBlob,
+  type Mp4AudioTrackInfo,
+} from '../audio/mp4AudioExtractor';
 import { buildVarispeedAudioBuffer } from '../audio/varispeedResampler';
 import {
   computeClipAnimationPose,
@@ -292,10 +297,13 @@ async function selectSupportedAudioConfig(): Promise<{
   return null;
 }
 
+const MAX_DIRECT_AUDIO_ARRAYBUFFER_BYTES = 60 * 1024 * 1024;
+
 async function renderMixedAudioBuffer(
   project: Project,
   mediaMap: Record<string, MediaAsset>,
   totalDuration: number,
+  signal?: AbortSignal,
 ): Promise<AudioBuffer | null> {
   if (project.globalMuted) return null;
   const hasVideoAudio = project.clips.some((c) => !c.muted && !c.isFreezeFrame && c.volume > 0.001);
@@ -312,30 +320,77 @@ async function renderMixedAudioBuffer(
 
   const offlineCtx = new OfflineCtx(2, totalSamples, sampleRate);
   const decodedCache = new Map<string, AudioBuffer | null>();
+  const mp4TrackCache = new Map<string, Mp4AudioTrackInfo | null>();
 
-  const decodeAsset = async (asset: MediaAsset): Promise<AudioBuffer | null> => {
+  const decodeSmallAsset = async (asset: MediaAsset): Promise<AudioBuffer | null> => {
     let decoded = decodedCache.get(asset.id);
     if (decoded === undefined) {
-      try {
-        const arrBuf = await asset.blob.arrayBuffer();
-        decoded = await offlineCtx.decodeAudioData(arrBuf);
-      } catch {
+      if (asset.sizeBytes > MAX_DIRECT_AUDIO_ARRAYBUFFER_BYTES) {
         decoded = null;
+      } else {
+        try {
+          const arrBuf = await asset.blob.arrayBuffer();
+          decoded = await offlineCtx.decodeAudioData(arrBuf);
+        } catch {
+          decoded = null;
+        }
       }
       decodedCache.set(asset.id, decoded);
     }
     return decoded;
   };
 
+  /**
+   * Decodes ONLY the `[trimStart, trimEnd]` audio window for huge (>60 MB, multi-GB 4K60 iPhone .MOV/.MP4)
+   * videos via zero-RAM `blob.slice()` MP4/MOV demuxing so iOS Safari NEVER hits a Jetsam OOM crash!
+   */
+  const decodeClipAudioRangeSafe = async (
+    asset: MediaAsset,
+    trimStart: number,
+    trimEnd: number,
+  ): Promise<{ buffer: AudioBuffer; bufferOffsetSec: number } | null> => {
+    if (asset.sizeBytes <= MAX_DIRECT_AUDIO_ARRAYBUFFER_BYTES) {
+      const full = await decodeSmallAsset(asset);
+      return full ? { buffer: full, bufferOffsetSec: 0 } : null;
+    }
+
+    let track = mp4TrackCache.get(asset.id);
+    if (track === undefined) {
+      track = await parseMp4AudioTrackFromBlob(asset.blob);
+      mp4TrackCache.set(asset.id, track);
+    }
+    if (!track) return null;
+
+    try {
+      const extracted = await extractAudioRangeAsAdts(asset.blob, track, trimStart, trimEnd);
+      if (!extracted) return null;
+      const decoded = await offlineCtx.decodeAudioData(extracted.adtsBuffer);
+      return { buffer: decoded, bufferOffsetSec: extracted.actualStartSec };
+    } catch {
+      return null;
+    }
+  };
+
   let scheduledAny = false;
 
   // 1. Video clip audio tracks with true CapCut varispeed pitch shift (constant speed, speed ramp pitch curve, and reverse!)
   for (const clip of project.clips) {
+    if (signal?.aborted) {
+      throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+    }
     if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001) continue;
     const asset = mediaMap[clip.mediaId];
     if (!asset || asset.kind === 'image') continue;
-    const decoded = await decodeAsset(asset);
-    if (!decoded) continue;
+    const rangeDecoded = await decodeClipAudioRangeSafe(asset, clip.trimStart, clip.trimEnd);
+    if (!rangeDecoded) continue;
+
+    const decoded = rangeDecoded.buffer;
+    const relTrimStart = Math.max(0, clip.trimStart - rangeDecoded.bufferOffsetSec);
+    const relTrimEnd = Math.min(
+      decoded.duration,
+      Math.max(relTrimStart + 0.01, clip.trimEnd - rangeDecoded.bufferOffsetSec),
+    );
+    if (relTrimEnd <= relTrimStart + 0.005) continue;
 
     const src = offlineCtx.createBufferSource();
     const clipDur = getClipDuration(clip);
@@ -371,8 +426,8 @@ async function renderMixedAudioBuffer(
       const resampled = buildVarispeedAudioBuffer(
         offlineCtx,
         decoded,
-        clip.trimStart,
-        clip.trimEnd,
+        relTrimStart,
+        relTrimEnd,
         clip.speed || 1,
         clip.speedRamp,
         clip.reversed,
@@ -383,7 +438,7 @@ async function renderMixedAudioBuffer(
     } else {
       src.buffer = decoded;
       src.playbackRate.value = 1.0;
-      src.start(clip.timelineStart, clip.trimStart, Math.max(0.01, clip.trimEnd - clip.trimStart));
+      src.start(clip.timelineStart, relTrimStart, Math.max(0.01, relTrimEnd - relTrimStart));
     }
     scheduledAny = true;
   }
@@ -395,17 +450,22 @@ async function renderMixedAudioBuffer(
     : null;
 
   for (const aClip of project.audioClips || []) {
+    if (signal?.aborted) {
+      throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+    }
     if (aClip.muted || aClip.volume <= 0.001) continue;
     const asset = mediaMap[aClip.mediaId];
     if (!asset) continue;
-    const decoded = await decodeAsset(asset);
-    if (!decoded) continue;
+    const rangeDecoded = await decodeClipAudioRangeSafe(asset, aClip.trimStart, aClip.trimEnd);
+    if (!rangeDecoded) continue;
 
+    const decoded = rangeDecoded.buffer;
+    const relTrimStart = Math.max(0, aClip.trimStart - rangeDecoded.bufferOffsetSec);
     const src = offlineCtx.createBufferSource();
     src.buffer = decoded;
 
     const gainNode = offlineCtx.createGain();
-    const dur = getAudioClipDuration(aClip);
+    const dur = Math.min(getAudioClipDuration(aClip), Math.max(0.01, decoded.duration - relTrimStart));
     const duckEnv = aClip.ducking?.enabled
       ? computeDuckingGainEnvelope(
           speechEnv,
@@ -429,10 +489,12 @@ async function renderMixedAudioBuffer(
 
     src.connect(gainNode);
     gainNode.connect(offlineCtx.destination);
-    src.start(aClip.timelineStart, aClip.trimStart, dur);
+    src.start(aClip.timelineStart, relTrimStart, dur);
     scheduledAny = true;
   }
 
+  decodedCache.clear();
+  mp4TrackCache.clear();
   if (!scheduledAny) return null;
   return await offlineCtx.startRendering();
 }
@@ -499,9 +561,9 @@ export async function exportProjectVideo(
 interface ExportSceneResources {
   decoderA: HTMLVideoElement;
   loadedA: { current: string | null };
-  decoderB: HTMLVideoElement;
+  decoderB: HTMLVideoElement | null;
   loadedB: { current: string | null };
-  overlayDecoder: HTMLVideoElement;
+  overlayDecoder: HTMLVideoElement | null;
   loadedOverlay: { current: string | null };
   imageCache: Map<string, HTMLImageElement | null>;
 }
@@ -534,8 +596,16 @@ async function resolveClipParamsForExport(
     sourceWidth = img.naturalWidth;
     sourceHeight = img.naturalHeight;
   } else {
-    const vid = useSlotB ? res.decoderB : res.decoderA;
-    const loadedRef = useSlotB ? res.loadedB : res.loadedA;
+    let vid: HTMLVideoElement;
+    let loadedRef: { current: string | null };
+    if (useSlotB) {
+      if (!res.decoderB) res.decoderB = createExportDecoderVideo();
+      vid = res.decoderB;
+      loadedRef = res.loadedB;
+    } else {
+      vid = res.decoderA;
+      loadedRef = res.loadedA;
+    }
     await ensureDecoderVideoLoaded(vid, loadedRef, asset);
     await seekVideoExact(vid, sourceTime);
     source = vid;
@@ -613,6 +683,7 @@ async function resolveOverlaysForExport(
         mask: clip.mask,
       });
     } else {
+      if (!res.overlayDecoder) res.overlayDecoder = createExportDecoderVideo();
       await ensureDecoderVideoLoaded(res.overlayDecoder, res.loadedOverlay, asset);
       await seekVideoExact(res.overlayDecoder, sourceTime);
       list.push({
@@ -727,7 +798,14 @@ async function exportWithWebCodecs(opts: {
     signal,
   } = opts;
 
-  const audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration);
+  onProgress({
+    percent: 2,
+    currentFrame: 0,
+    totalFrames,
+    fpsSpeed: 0,
+    stage: 'audio',
+  });
+  let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal);
   const audioSupport = audioBuffer ? await selectSupportedAudioConfig() : null;
 
   const muxerTarget = new ArrayBufferTarget();
@@ -747,6 +825,56 @@ async function exportWithWebCodecs(opts: {
   });
 
   let encoderError: Error | null = null;
+
+  // Phase 1: Encode & flush audio BEFORE allocating 1080p WebGL2 FBOs & video decoders so RAM stays minimal on iOS!
+  if (audioSupport && audioBuffer) {
+    const audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      error: (err) => {
+        encoderError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+    audioEncoder.configure(audioSupport.encoderConfig);
+    try {
+      const ch0 = audioBuffer.getChannelData(0);
+      const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
+      const chunkFrames = 4096;
+      const totalSamples = audioBuffer.length;
+
+      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
+        if (signal?.aborted) {
+          throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+        }
+        if (encoderError) throw encoderError;
+        const count = Math.min(chunkFrames, totalSamples - offset);
+        const planar = new Float32Array(count * 2);
+        planar.set(ch0.subarray(offset, offset + count), 0);
+        planar.set(ch1.subarray(offset, offset + count), count);
+
+        const audioData = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 48000,
+          numberOfFrames: count,
+          numberOfChannels: 2,
+          timestamp: Math.round((offset / 48000) * 1_000_000),
+          data: planar,
+        });
+        audioEncoder.encode(audioData);
+        audioData.close();
+      }
+      await audioEncoder.flush();
+    } finally {
+      try {
+        if (audioEncoder.state !== 'closed') audioEncoder.close();
+      } catch {
+        // ignore
+      }
+      // Immediately release raw Float32 PCM audio buffer before allocating GPU video resources!
+      audioBuffer = null;
+    }
+    if (encoderError) throw encoderError;
+  }
+
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
     error: (err) => {
@@ -754,17 +882,6 @@ async function exportWithWebCodecs(opts: {
     },
   });
   videoEncoder.configure(videoConfig);
-
-  let audioEncoder: AudioEncoder | null = null;
-  if (audioSupport && audioBuffer) {
-    audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: (err) => {
-        encoderError = err instanceof Error ? err : new Error(String(err));
-      },
-    });
-    audioEncoder.configure(audioSupport.encoderConfig);
-  }
 
   const webglCanvas = document.createElement('canvas');
   webglCanvas.width = width;
@@ -782,12 +899,13 @@ async function exportWithWebCodecs(opts: {
   }
   const frameSourceCanvas = compositeCanvas ?? webglCanvas;
 
+  // Allocate ONLY decoderA upfront; decoderB & overlayDecoder are created lazily only if transitions/overlays exist!
   const res: ExportSceneResources = {
     decoderA: createExportDecoderVideo(),
     loadedA: { current: null },
-    decoderB: createExportDecoderVideo(),
+    decoderB: null,
     loadedB: { current: null },
-    overlayDecoder: createExportDecoderVideo(),
+    overlayDecoder: null,
     loadedOverlay: { current: null },
     imageCache: new Map(),
   };
@@ -815,7 +933,8 @@ async function exportWithWebCodecs(opts: {
         t,
       );
 
-      while (videoEncoder.encodeQueueSize > 8) {
+      // Keep hardware encoder queue tightly bounded (<= 2 frames) to avoid 1080p GPU frame backlog on iOS!
+      while (videoEncoder.encodeQueueSize > 2) {
         await new Promise((r) => setTimeout(r, 4));
         if (signal?.aborted) {
           throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
@@ -833,10 +952,7 @@ async function exportWithWebCodecs(opts: {
       if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
         const elapsedSec = Math.max(0.05, (performance.now() - startWall) / 1000);
         const videoProgress = (frameIdx + 1) / totalFrames;
-        const percent = Math.min(
-          audioEncoder ? 90 : 97,
-          Math.round(videoProgress * (audioEncoder ? 90 : 97)),
-        );
+        const percent = Math.min(97, Math.max(4, Math.round(4 + videoProgress * 93)));
         onProgress({
           percent,
           currentFrame: frameIdx + 1,
@@ -846,44 +962,6 @@ async function exportWithWebCodecs(opts: {
         });
         await new Promise((r) => setTimeout(r, 0));
       }
-    }
-
-    if (audioEncoder && audioBuffer) {
-      onProgress({
-        percent: 92,
-        currentFrame: totalFrames,
-        totalFrames,
-        fpsSpeed: 0,
-        stage: 'audio',
-      });
-
-      const ch0 = audioBuffer.getChannelData(0);
-      const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
-      const chunkFrames = 4096;
-      const totalSamples = audioBuffer.length;
-
-      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
-        if (signal?.aborted) {
-          throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
-        }
-        const count = Math.min(chunkFrames, totalSamples - offset);
-        const planar = new Float32Array(count * 2);
-        planar.set(ch0.subarray(offset, offset + count), 0);
-        planar.set(ch1.subarray(offset, offset + count), count);
-
-        const audioData = new AudioData({
-          format: 'f32-planar',
-          sampleRate: 48000,
-          numberOfFrames: count,
-          numberOfChannels: 2,
-          timestamp: Math.round((offset / 48000) * 1_000_000),
-          data: planar,
-        });
-        audioEncoder.encode(audioData);
-        audioData.close();
-      }
-      await audioEncoder.flush();
-      audioEncoder.close();
     }
 
     onProgress({
@@ -925,13 +1003,11 @@ async function exportWithWebCodecs(opts: {
     } catch {
       // ignore
     }
-    try {
-      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
-    } catch {
-      // ignore
-    }
     for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
+      if (!v) continue;
+      v.pause();
       v.src = '';
+      v.load();
       v.remove();
     }
     renderer.dispose();
@@ -978,9 +1054,9 @@ async function exportWithMediaRecorder(opts: {
   const res: ExportSceneResources = {
     decoderA: createExportDecoderVideo(),
     loadedA: { current: null },
-    decoderB: createExportDecoderVideo(),
+    decoderB: null,
     loadedB: { current: null },
-    overlayDecoder: createExportDecoderVideo(),
+    overlayDecoder: null,
     loadedOverlay: { current: null },
     imageCache: new Map(),
   };
@@ -1062,7 +1138,10 @@ async function exportWithMediaRecorder(opts: {
     };
   } finally {
     for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
+      if (!v) continue;
+      v.pause();
       v.src = '';
+      v.load();
       v.remove();
     }
     renderer.dispose();

@@ -130,36 +130,66 @@ export async function dbUpdateMediaThumbnails(mediaId: string, thumbnails: strin
   }
 }
 
+const MAX_BOOT_MEDIA_RAM_BYTES = 180 * 1024 * 1024;
+
 export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>> {
   const db = await openDb();
-  const tx = db.transaction(STORE_MEDIA, 'readonly');
-  const store = tx.objectStore(STORE_MEDIA);
-  const records = (await reqToPromise(store.getAll())) as StoredMediaRecord[];
-  db.close();
-
   const map: Record<string, MediaAsset> = {};
-  for (const r of records) {
-    const fallbackMime =
-      r.kind === 'audio' ? 'audio/mpeg' : r.kind === 'image' ? 'image/jpeg' : 'video/mp4';
-    const blob = r.data
-      ? new Blob([r.data], { type: r.mimeType || fallbackMime })
-      : (r.blob as Blob);
-    if (!blob) continue;
-    map[r.id] = {
-      id: r.id,
-      kind: r.kind || 'video',
-      name: r.name,
-      fileName: r.fileName,
-      lastModified: r.lastModified,
-      blob,
-      duration: r.duration,
-      width: r.width,
-      height: r.height,
-      sizeBytes: r.sizeBytes,
-      thumbnails: r.thumbnails || [],
-      waveform: r.waveform,
-      objectUrl: URL.createObjectURL(blob),
-    };
+  let loadedBytes = 0;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readonly');
+      const store = tx.objectStore(STORE_MEDIA);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        try {
+          const r = cursor.value as StoredMediaRecord;
+          const recordBytes = r.sizeBytes || r.data?.byteLength || r.blob?.size || 0;
+          // Avoid blowing iOS Safari boot RAM if multiple large media blobs exist in IndexedDB
+          if (loadedBytes + recordBytes <= MAX_BOOT_MEDIA_RAM_BYTES || recordBytes <= 8 * 1024 * 1024) {
+            const fallbackMime =
+              r.kind === 'audio'
+                ? 'audio/mpeg'
+                : r.kind === 'image'
+                  ? 'image/jpeg'
+                  : 'video/mp4';
+            const blob = r.data
+              ? new Blob([r.data], { type: r.mimeType || fallbackMime })
+              : (r.blob as Blob);
+            if (blob) {
+              loadedBytes += recordBytes;
+              map[r.id] = {
+                id: r.id,
+                kind: r.kind || 'video',
+                name: r.name,
+                fileName: r.fileName,
+                lastModified: r.lastModified,
+                blob,
+                duration: r.duration,
+                width: r.width,
+                height: r.height,
+                sizeBytes: r.sizeBytes || blob.size,
+                thumbnails: r.thumbnails || [],
+                waveform: r.waveform,
+                objectUrl: URL.createObjectURL(blob),
+              };
+            }
+          }
+        } catch {
+          // Skip any corrupted record instead of failing app boot
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
   }
   return map;
 }

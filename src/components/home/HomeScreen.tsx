@@ -339,6 +339,11 @@ export const HomeScreen: React.FC = () => {
                 <div
                   key={proj.id}
                   data-testid={`project-card-${proj.id}`}
+                  onClick={() => {
+                    if (renamingId === proj.id) return;
+                    setMenuProjectId(null);
+                    openProject(proj.id);
+                  }}
                   style={{
                     position: 'relative',
                     background: '#121214',
@@ -348,10 +353,10 @@ export const HomeScreen: React.FC = () => {
                     alignItems: 'center',
                     gap: 12,
                     border: '1px solid rgba(255,255,255,0.05)',
+                    cursor: 'pointer',
                   }}
                 >
                   <div
-                    onClick={() => openProject(proj.id)}
                     style={{
                       width: 58,
                       height: 58,
@@ -359,7 +364,6 @@ export const HomeScreen: React.FC = () => {
                       background: '#1c1c20',
                       overflow: 'hidden',
                       flexShrink: 0,
-                      cursor: 'pointer',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -376,10 +380,7 @@ export const HomeScreen: React.FC = () => {
                     )}
                   </div>
 
-                  <div
-                    onClick={() => openProject(proj.id)}
-                    style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}
-                  >
+                  <div style={{ flex: 1, minWidth: 0 }}>
                     {renamingId === proj.id ? (
                       <input
                         autoFocus

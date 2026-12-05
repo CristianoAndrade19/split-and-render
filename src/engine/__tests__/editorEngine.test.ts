@@ -6,6 +6,11 @@ import {
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
 import { detectBeatsFromPcm } from '../audio/beatDetector';
+import {
+  extractAudioRangeAsAdts,
+  parseMp4AudioTrackFromBlob,
+  parseMp4MoovAudioTrack,
+} from '../audio/mp4AudioExtractor';
 import { resamplePcmVarispeed } from '../audio/varispeedResampler';
 import {
   computeExportDimensions,
@@ -923,5 +928,152 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     const soleRes = deleteClipWithJunction(firstRes!.clips, 'c');
     expect(soleRes!.clips).toHaveLength(0);
     expect(soleRes!.junctionTime).toBe(0);
+  });
+});
+
+describe('Zero-RAM MP4 & Apple QuickTime .MOV Audio Extractor', () => {
+  function makeBox(type: string, payload: Uint8Array, useLargeSize = false): Uint8Array {
+    const hdrSize = useLargeSize ? 16 : 8;
+    const total = hdrSize + payload.byteLength;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    if (useLargeSize) {
+      dv.setUint32(0, 1, false);
+      dv.setUint32(8, Math.floor(total / 4294967296), false);
+      dv.setUint32(12, total >>> 0, false);
+    } else {
+      dv.setUint32(0, total, false);
+    }
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, hdrSize);
+    return out;
+  }
+
+  function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+    const len = parts.reduce((acc, p) => acc + p.byteLength, 0);
+    const out = new Uint8Array(new ArrayBuffer(len));
+    let pos = 0;
+    for (const p of parts) {
+      out.set(p, pos);
+      pos += p.byteLength;
+    }
+    return out;
+  }
+
+  it('parses Apple QuickTime .MOV stsd v1 (wave->esds) + 64-bit co64 + largesize mdat and extracts only requested clip ADTS range', async () => {
+    // 1. Build fake mdat with 4 AAC frames (each 10 bytes) separated by large video bytes
+    const mdatPayload = new Uint8Array(200);
+    const aacPayloads = [
+      new Uint8Array([0x21, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+      new Uint8Array([0x21, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]),
+      new Uint8Array([0x21, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]),
+      new Uint8Array([0x21, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38]),
+    ];
+    // FTYP = 16B, MDAT (largesize=16B header) -> mdatPayload starts at file offset 32
+    const ftyp = makeBox('ftyp', new Uint8Array([0x71, 0x74, 0x20, 0x20, 0, 0, 0, 0]));
+    const mdatHeaderStart = ftyp.byteLength; // 16
+    const mdatDataStart = mdatHeaderStart + 16; // 32
+    const chunkOffsets = [mdatDataStart + 10, mdatDataStart + 60, mdatDataStart + 110, mdatDataStart + 160];
+    for (let i = 0; i < 4; i++) {
+      mdatPayload.set(aacPayloads[i], chunkOffsets[i] - mdatDataStart);
+    }
+    const mdat = makeBox('mdat', mdatPayload, true); // 64-bit largesize box!
+
+    // 2. Build esds with AudioSpecificConfig = 0x11 0x90 (AAC-LC=2, 48000Hz idx=3, stereo ch=2)
+    const esdsPayload = new Uint8Array([
+      0, 0, 0, 0, // FullBox version/flags
+      0x03, 23, 0, 1, 0, // ES_Descriptor
+      0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // DecoderConfigDescriptor
+      0x05, 2, 0x11, 0x90, // DecoderSpecificInfo: AAC-LC 48kHz stereo
+    ]);
+    const wave = makeBox('wave', makeBox('esds', esdsPayload));
+
+    // QuickTime stsd v1 (52-byte header before child boxes: 8 + 8 + 20 + 16 = 52)
+    const mp4aHdr = new Uint8Array(44); // payload inside mp4a box (after 8B box header -> total 52B!)
+    const mp4aDv = new DataView(mp4aHdr.buffer);
+    mp4aDv.setUint16(6, 1, false); // data_ref_idx
+    mp4aDv.setUint16(8, 1, false); // QuickTime sound version = 1
+    mp4aDv.setUint16(16, 2, false); // channelCount = 2
+    mp4aDv.setUint16(18, 16, false); // sampleSize
+    mp4aDv.setUint32(24, 48000 << 16, false); // 16.16 fixed-point sampleRate
+    const mp4aBox = makeBox('mp4a', concatBytes(mp4aHdr, wave));
+    const stsdHdr = new Uint8Array(8);
+    new DataView(stsdHdr.buffer).setUint32(4, 1, false);
+    const stsd = makeBox('stsd', concatBytes(stsdHdr, mp4aBox));
+
+    // stts: 4 samples, each 48000 ticks (1.0s each for simple timing test)
+    const sttsBuf = new Uint8Array(16);
+    const sttsDv = new DataView(sttsBuf.buffer);
+    sttsDv.setUint32(4, 1, false);
+    sttsDv.setUint32(8, 4, false);
+    sttsDv.setUint32(12, 48000, false);
+    const stts = makeBox('stts', sttsBuf);
+
+    // stsc: 1 sample per chunk
+    const stscBuf = new Uint8Array(20);
+    const stscDv = new DataView(stscBuf.buffer);
+    stscDv.setUint32(4, 1, false);
+    stscDv.setUint32(8, 1, false);
+    stscDv.setUint32(12, 1, false);
+    stscDv.setUint32(16, 1, false);
+    const stsc = makeBox('stsc', stscBuf);
+
+    // stsz: uniform size 10 bytes, 4 samples
+    const stszBuf = new Uint8Array(12);
+    const stszDv = new DataView(stszBuf.buffer);
+    stszDv.setUint32(4, 10, false);
+    stszDv.setUint32(8, 4, false);
+    const stsz = makeBox('stsz', stszBuf);
+
+    // co64: 64-bit chunk offsets!
+    const co64Buf = new Uint8Array(8 + 4 * 8);
+    const co64Dv = new DataView(co64Buf.buffer);
+    co64Dv.setUint32(4, 4, false);
+    for (let i = 0; i < 4; i++) {
+      co64Dv.setUint32(8 + i * 8, 0, false);
+      co64Dv.setUint32(12 + i * 8, chunkOffsets[i], false);
+    }
+    const co64 = makeBox('co64', co64Buf);
+
+    const hdlrBuf = new Uint8Array(12);
+    hdlrBuf[8] = 's'.charCodeAt(0);
+    hdlrBuf[9] = 'o'.charCodeAt(0);
+    hdlrBuf[10] = 'u'.charCodeAt(0);
+    hdlrBuf[11] = 'n'.charCodeAt(0);
+    const mdhdBuf = new Uint8Array(20);
+    new DataView(mdhdBuf.buffer).setUint32(12, 48000, false);
+
+    const stbl = makeBox('stbl', concatBytes(stsd, stts, stsc, stsz, co64));
+    const minf = makeBox('minf', stbl);
+    const mdia = makeBox('mdia', concatBytes(makeBox('mdhd', mdhdBuf), makeBox('hdlr', hdlrBuf), minf));
+    const trak = makeBox('trak', mdia);
+    const moovPayload = trak;
+    const moov = makeBox('moov', moovPayload);
+
+    const fullFile = concatBytes(ftyp, mdat, moov);
+    const blob = new Blob([fullFile], { type: 'video/quicktime' });
+
+    const moovSlice = new Uint8Array(new ArrayBuffer(moovPayload.byteLength));
+    moovSlice.set(moovPayload);
+    const directTrack = parseMp4MoovAudioTrack(moovSlice.buffer);
+    expect(directTrack).not.toBeNull();
+    expect(directTrack!.sampleRate).toBe(48000);
+    expect(directTrack!.channelConfig).toBe(2);
+    expect(directTrack!.samples).toHaveLength(4);
+
+    const track = await parseMp4AudioTrackFromBlob(blob);
+    expect(track).not.toBeNull();
+    expect(track!.samples[2].offset).toBe(chunkOffsets[2]);
+
+    // Extract ONLY [2.2s, 2.8s] -> overlaps ONLY sample index 2 (2.0..3.0s)!
+    const extracted = await extractAudioRangeAsAdts(blob, track!, 2.2, 2.8);
+    expect(extracted).not.toBeNull();
+    expect(extracted!.actualStartSec).toBeCloseTo(2.0, 3);
+
+    const adts = new Uint8Array(extracted!.adtsBuffer);
+    expect(adts.byteLength).toBe(7 + 10); // 1 ADTS header + 10-byte AAC frame
+    expect(adts[0]).toBe(0xff);
+    expect(adts[1]).toBe(0xf1);
+    expect(Array.from(adts.subarray(7))).toEqual(Array.from(aacPayloads[2]));
   });
 });

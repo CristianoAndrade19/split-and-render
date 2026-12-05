@@ -348,12 +348,40 @@ function getActiveProject(state: EditorState): Project | null {
   return state.projects.find((p) => p.id === state.activeProjectId) ?? null;
 }
 
+function backfillProjectMediaCatalog(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+): Project {
+  const neededIds = new Set<string>();
+  for (const c of project.clips || []) neededIds.add(c.mediaId);
+  for (const ov of project.overlayClips || []) neededIds.add(ov.mediaId);
+  for (const a of project.audioClips || []) neededIds.add(a.mediaId);
+  if (project.canvasBackground?.mode === 'image' && project.canvasBackground.imageMediaId) {
+    neededIds.add(project.canvasBackground.imageMediaId);
+  }
+
+  const missingAssets: MediaAsset[] = [];
+  for (const id of neededIds) {
+    const existing = project.mediaCatalog?.[id];
+    const live = mediaMap[id];
+    if (live && (!existing || !existing.sizeBytes || (!existing.thumbnail && live.thumbnails[0]))) {
+      missingAssets.push(live);
+    }
+  }
+  if (missingAssets.length === 0) return project;
+  return {
+    ...project,
+    mediaCatalog: mergeMediaCatalog(project.mediaCatalog, missingAssets),
+  };
+}
+
 function replaceActiveProject(
   state: EditorState,
   updated: Project,
   pushUndoSnapshot?: Project,
 ): Partial<EditorState> {
-  const stamped: Project = { ...updated, updatedAt: Date.now() };
+  const enriched = backfillProjectMediaCatalog(updated, state.mediaMap);
+  const stamped: Project = { ...enriched, updatedAt: Date.now() };
   const nextProjects = state.projects.map((p) => (p.id === stamped.id ? stamped : p));
   return {
     projects: nextProjects,
@@ -621,10 +649,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     initStore: async () => {
       if (get().initialized) return;
+      const withTimeout = <T,>(promise: Promise<T>, fallback: T, ms = 6000): Promise<T> =>
+        Promise.race([
+          promise.catch(() => fallback),
+          new Promise<T>((resolve) => window.setTimeout(() => resolve(fallback), ms)),
+        ]);
       try {
         const [projects, mediaMap] = await Promise.all([
-          dbLoadAllProjects(),
-          dbLoadAllMediaAssets(),
+          withTimeout(dbLoadAllProjects(), [] as Project[]),
+          withTimeout(dbLoadAllMediaAssets(), {} as Record<string, MediaAsset>),
         ]);
         set({ projects, mediaMap, initialized: true });
       } catch {
@@ -1061,6 +1094,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeDrawer: null,
         showMaskOverlay: false,
         activeTransitionClipId: null,
+        showExportModal: false,
+        showMediaPicker: false,
         showRelinkModal: missing.length > 0,
         undoStack: [],
         redoStack: [],
@@ -1076,6 +1111,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: null,
         selectedLayer: null,
         activeDrawer: null,
+        showExportModal: false,
         showRelinkModal: false,
         isFullscreenPreview: false,
         undoStack: [],
@@ -1138,8 +1174,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
         saveTimer = null;
       }
       set({ saveStatus: 'saving' });
+      const enriched = backfillProjectMediaCatalog(project, state.mediaMap);
       const stamped: Project = {
-        ...project,
+        ...enriched,
         updatedAt: Date.now(),
         ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
       };

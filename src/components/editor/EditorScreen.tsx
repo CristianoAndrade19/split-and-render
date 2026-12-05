@@ -222,7 +222,7 @@ export const EditorScreen: React.FC = () => {
         </>
       )}
 
-      <ExportModal />
+      <ExportModal playback={playback} />
       <RelinkMediaModal />
     </div>
   );

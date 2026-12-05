@@ -6,10 +6,15 @@ import {
   type ExportProgress,
   type ExportResult,
 } from '../../engine/export/VideoExporter';
+import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatBytes } from '../../utils/format';
 
-export const ExportModal: React.FC = () => {
+interface ExportModalProps {
+  playback: PlaybackController;
+}
+
+export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const showExportModal = useEditorStore((s) => s.showExportModal);
   const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
   const project = useEditorStore(getActiveProjectFromStore);
@@ -43,6 +48,8 @@ export const ExportModal: React.FC = () => {
     });
 
     let createdUrl: string | null = null;
+    // Free live 4K preview hardware decoders & audio caches BEFORE starting 1080p60 export on iPhone!
+    playback.suspendForExport();
 
     exportProjectVideo(
       project,
@@ -63,8 +70,9 @@ export const ExportModal: React.FC = () => {
     return () => {
       controller.abort();
       if (createdUrl) URL.revokeObjectURL(createdUrl);
+      playback.resumeFromExport();
     };
-  }, [showExportModal]);
+  }, [showExportModal, playback]);
 
   const canShareFiles = useMemo(() => {
     if (!result || typeof navigator === 'undefined') return false;

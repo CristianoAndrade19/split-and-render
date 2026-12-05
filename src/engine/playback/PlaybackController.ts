@@ -2304,6 +2304,61 @@ export class PlaybackController {
     }
   }
 
+  /**
+   * Releases live 4K hardware <video> decoders & cached audio buffers while ExportModal runs
+   * so iOS Safari stays well below its Jetsam RAM ceiling during 1080p60 rendering.
+   */
+  public suspendForExport() {
+    this.pause();
+    this.stopLiveVarispeedAudio();
+    this.decodedVideoAudio.clear();
+    this.varispeedBufferCache.clear();
+    this.videoA.removeAttribute('src');
+    this.videoA.load();
+    this.videoB.removeAttribute('src');
+    this.videoB.load();
+    if (this.slotBBlobUrl) {
+      try {
+        URL.revokeObjectURL(this.slotBBlobUrl);
+      } catch {
+        // ignore
+      }
+      this.slotBBlobUrl = null;
+    }
+    this.loadedMediaA = null;
+    this.loadedMediaB = null;
+    this.currentClipId = null;
+    this.currentClipRef = null;
+    this.lastPreloadedForClipId = null;
+    this.preloadedTargetClipId = null;
+    this.prerollingClipId = null;
+    for (const entry of this.overlayVideos.values()) {
+      entry.el.pause();
+      entry.el.removeAttribute('src');
+      entry.el.load();
+    }
+  }
+
+  /**
+   * Restores live preview decoders after ExportModal closes.
+   */
+  public resumeFromExport() {
+    this.visualDirty = true;
+    this.lastDirectStyleSig = '';
+    if (this.project) {
+      for (const ov of this.project.overlayClips || []) {
+        if (ov.kind !== 'video') continue;
+        const entry = this.overlayVideos.get(ov.id);
+        const asset = this.mediaMap[ov.mediaId];
+        if (entry && asset && !entry.el.src) {
+          entry.el.src = asset.objectUrl;
+          entry.el.load();
+        }
+      }
+      this.renderAtTime(this.currentTime, true);
+    }
+  }
+
   public dispose() {
     this.pause();
     this.stopLiveVarispeedAudio();

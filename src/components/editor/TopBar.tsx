@@ -38,7 +38,7 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
     showToast('Projeto salvo no dispositivo');
   };
 
-  const handleStartExport = () => {
+  const handleStartExport = async () => {
     if (project.clips.length === 0) {
       showToast('Adicione um vídeo antes de exportar');
       return;
@@ -52,6 +52,9 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
     }
     playback.pause();
     setShowPopover(false);
+    // Persist project + full mediaCatalog + thumbnail to IndexedDB BEFORE export starts
+    const thumb = playback.captureThumbnailDataUrl();
+    await saveProjectNow(thumb);
     setShowExportModal(true);
   };
 
