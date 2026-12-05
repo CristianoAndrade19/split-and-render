@@ -6,18 +6,30 @@ import type {
   ExportSettings,
   MediaAsset,
   Project,
+  TimelineClip,
 } from '../../types/editor';
+import {
+  analyzeProjectVideoSpeechEnvelope,
+  computeDuckingGainEnvelope,
+  evaluateAudioClipGainAtTime,
+} from '../audio/audioDucking';
 import {
   computeClipAnimationPose,
   evaluateClipKeyframes,
+  findActiveTransitionAtTime,
   findClipAtTime,
+  getActiveOverlaysAtTime,
   getAudioClipDuration,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
   getTotalProjectDuration,
 } from '../math/timelineOps';
 import { drawTextOverlays } from '../render/textOverlayRenderer';
-import { VideoRenderer } from '../webgl/VideoRenderer';
+import {
+  VideoRenderer,
+  type RenderFrameParams,
+  type RenderOverlayParams,
+} from '../webgl/VideoRenderer';
 
 export interface ExportProgress {
   percent: number;
@@ -164,6 +176,64 @@ function createExportDecoderVideo(): HTMLVideoElement {
   return v;
 }
 
+async function ensureDecoderVideoLoaded(
+  video: HTMLVideoElement,
+  loadedRef: { current: string | null },
+  asset: MediaAsset,
+) {
+  if (loadedRef.current === asset.id) return;
+  if (asset.objectUrl.startsWith('http')) {
+    video.crossOrigin = 'anonymous';
+  } else {
+    video.removeAttribute('crossorigin');
+  }
+  video.src = asset.objectUrl;
+  await new Promise<void>((resolve) => {
+    const ok = () => {
+      video.removeEventListener('loadedmetadata', ok);
+      resolve();
+    };
+    if (video.readyState >= 1) {
+      resolve();
+      return;
+    }
+    video.addEventListener('loadedmetadata', ok, { once: true });
+    video.load();
+  });
+  loadedRef.current = asset.id;
+}
+
+async function loadImageAsset(asset: MediaAsset | undefined): Promise<HTMLImageElement | null> {
+  if (!asset) return null;
+  return await new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = asset.objectUrl;
+  });
+}
+
+function reverseAudioBufferSegment(
+  ctx: OfflineAudioContext,
+  srcBuffer: AudioBuffer,
+  trimStart: number,
+  trimEnd: number,
+): AudioBuffer {
+  const sr = srcBuffer.sampleRate;
+  const s0 = Math.max(0, Math.floor(trimStart * sr));
+  const s1 = Math.min(srcBuffer.length, Math.ceil(trimEnd * sr));
+  const len = Math.max(1, s1 - s0);
+  const out = ctx.createBuffer(srcBuffer.numberOfChannels, len, sr);
+  for (let ch = 0; ch < srcBuffer.numberOfChannels; ch++) {
+    const srcData = srcBuffer.getChannelData(ch);
+    const dstData = out.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      dstData[i] = srcData[s1 - 1 - i];
+    }
+  }
+  return out;
+}
+
 async function selectSupportedVideoConfig(
   width: number,
   height: number,
@@ -171,7 +241,6 @@ async function selectSupportedVideoConfig(
   bitrate: number,
 ): Promise<VideoEncoderConfig | null> {
   if (typeof VideoEncoder === 'undefined') return null;
-
   const codecs = [
     'avc1.640032',
     'avc1.64002a',
@@ -179,7 +248,6 @@ async function selectSupportedVideoConfig(
     'avc1.42002a',
     'avc1.640028',
   ];
-
   const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
 
   for (const hardwareAcceleration of hwModes) {
@@ -195,15 +263,12 @@ async function selectSupportedVideoConfig(
       };
       try {
         const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res.supported) {
-          return res.config || cfg;
-        }
+        if (res.supported) return res.config || cfg;
       } catch {
-        // try next codec
+        // try next
       }
     }
   }
-
   return null;
 }
 
@@ -211,9 +276,7 @@ async function selectSupportedAudioConfig(): Promise<{
   muxerCodec: 'aac' | 'opus';
   encoderConfig: AudioEncoderConfig;
 } | null> {
-  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
-    return null;
-  }
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return null;
 
   const candidates: { muxerCodec: 'aac' | 'opus'; encoderConfig: AudioEncoderConfig }[] = [
     {
@@ -240,10 +303,7 @@ async function selectSupportedAudioConfig(): Promise<{
     try {
       const res = await AudioEncoder.isConfigSupported(c.encoderConfig);
       if (res.supported) {
-        return {
-          muxerCodec: c.muxerCodec,
-          encoderConfig: res.config || c.encoderConfig,
-        };
+        return { muxerCodec: c.muxerCodec, encoderConfig: res.config || c.encoderConfig };
       }
     } catch {
       // try next
@@ -258,7 +318,7 @@ async function renderMixedAudioBuffer(
   totalDuration: number,
 ): Promise<AudioBuffer | null> {
   if (project.globalMuted) return null;
-  const hasVideoAudio = project.clips.some((c) => !c.muted && c.volume > 0.001);
+  const hasVideoAudio = project.clips.some((c) => !c.muted && !c.isFreezeFrame && c.volume > 0.001);
   const hasExternalAudio = (project.audioClips || []).some((c) => !c.muted && c.volume > 0.001);
   if (!hasVideoAudio && !hasExternalAudio) return null;
 
@@ -289,23 +349,25 @@ async function renderMixedAudioBuffer(
 
   let scheduledAny = false;
 
-  // 1. Video clip audio tracks
+  // 1. Video clip audio tracks (supporting Reversed audio!)
   for (const clip of project.clips) {
-    if (clip.muted || clip.volume <= 0.001) continue;
+    if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001) continue;
     const asset = mediaMap[clip.mediaId];
-    if (!asset) continue;
+    if (!asset || asset.kind === 'image') continue;
     const decoded = await decodeAsset(asset);
     if (!decoded) continue;
 
     const src = offlineCtx.createBufferSource();
-    src.buffer = decoded;
-    src.playbackRate.value = Math.max(0.25, Math.min(4, clip.speed));
+    const clipDur = getClipDuration(clip);
+    const effectiveRate = clip.speedRamp?.enabled
+      ? Math.max(0.25, Math.min(4, (clip.trimEnd - clip.trimStart) / Math.max(0.1, clipDur)))
+      : Math.max(0.25, Math.min(4, clip.speed));
+    src.playbackRate.value = effectiveRate;
 
     const gainNode = offlineCtx.createGain();
     const baseGain = Math.max(0, Math.min(2, clip.volume));
-    const clipDur = getClipDuration(clip);
-
     gainNode.gain.setValueAtTime(baseGain, clip.timelineStart);
+
     if (clip.animation.inType === 'fade' && clip.animation.inDuration > 0.02) {
       const fadeInEnd = clip.timelineStart + Math.min(clipDur, clip.animation.inDuration);
       gainNode.gain.setValueAtTime(0.0001, clip.timelineStart);
@@ -322,11 +384,23 @@ async function renderMixedAudioBuffer(
 
     src.connect(gainNode);
     gainNode.connect(offlineCtx.destination);
-    src.start(clip.timelineStart, clip.trimStart, Math.max(0.01, clip.trimEnd - clip.trimStart));
+
+    if (clip.reversed) {
+      src.buffer = reverseAudioBufferSegment(offlineCtx, decoded, clip.trimStart, clip.trimEnd);
+      src.start(clip.timelineStart, 0, Math.max(0.01, clip.trimEnd - clip.trimStart));
+    } else {
+      src.buffer = decoded;
+      src.start(clip.timelineStart, clip.trimStart, Math.max(0.01, clip.trimEnd - clip.trimStart));
+    }
     scheduledAny = true;
   }
 
-  // 2. Uploaded external audio layer clips
+  // 2. External Audio Tracks with Auto-Ducking & Volume Keyframes!
+  const anyDucking = (project.audioClips || []).some((a) => a.ducking?.enabled);
+  const speechEnv = anyDucking
+    ? await analyzeProjectVideoSpeechEnvelope(project, mediaMap)
+    : null;
+
   for (const aClip of project.audioClips || []) {
     if (aClip.muted || aClip.volume <= 0.001) continue;
     const asset = mediaMap[aClip.mediaId];
@@ -338,19 +412,26 @@ async function renderMixedAudioBuffer(
     src.buffer = decoded;
 
     const gainNode = offlineCtx.createGain();
-    const baseGain = Math.max(0, Math.min(2, aClip.volume));
     const dur = getAudioClipDuration(aClip);
+    const duckEnv = aClip.ducking?.enabled
+      ? computeDuckingGainEnvelope(
+          speechEnv,
+          aClip.ducking.reductionPct,
+          aClip.ducking.threshold,
+          aClip.ducking.attackSec,
+          aClip.ducking.releaseSec,
+        )
+      : null;
 
-    gainNode.gain.setValueAtTime(baseGain, aClip.timelineStart);
-    if (aClip.fadeIn > 0.02) {
-      const endIn = aClip.timelineStart + Math.min(dur, aClip.fadeIn);
-      gainNode.gain.setValueAtTime(0.0001, aClip.timelineStart);
-      gainNode.gain.linearRampToValueAtTime(baseGain, endIn);
-    }
-    if (aClip.fadeOut > 0.02) {
-      const startOut = Math.max(aClip.timelineStart, aClip.timelineStart + dur - Math.min(dur, aClip.fadeOut));
-      gainNode.gain.setValueAtTime(baseGain, startOut);
-      gainNode.gain.linearRampToValueAtTime(0.0001, aClip.timelineStart + dur);
+    // Schedule gain curve at 20Hz resolution (handles fades + volume keyframes + auto-ducking smoothly!)
+    const stepSec = 0.05;
+    const steps = Math.max(2, Math.ceil(dur / stepSec));
+    for (let s = 0; s <= steps; s++) {
+      const local = Math.min(dur, s * stepSec);
+      const tGlobal = aClip.timelineStart + local;
+      const g = Math.max(0.0001, evaluateAudioClipGainAtTime(aClip, tGlobal, duckEnv, 20));
+      if (s === 0) gainNode.gain.setValueAtTime(g, tGlobal);
+      else gainNode.gain.linearRampToValueAtTime(g, tGlobal);
     }
 
     src.connect(gainNode);
@@ -422,11 +503,146 @@ export async function exportProjectVideo(
   });
 }
 
+interface ExportSceneResources {
+  decoderA: HTMLVideoElement;
+  loadedA: { current: string | null };
+  decoderB: HTMLVideoElement;
+  loadedB: { current: string | null };
+  overlayDecoder: HTMLVideoElement;
+  loadedOverlay: { current: string | null };
+  imageCache: Map<string, HTMLImageElement | null>;
+}
+
+async function resolveClipParamsForExport(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+  res: ExportSceneResources,
+  clip: TimelineClip,
+  localTime: number,
+  sourceTime: number,
+  t: number,
+  useSlotB: boolean,
+): Promise<RenderFrameParams | null> {
+  const asset = mediaMap[clip.mediaId];
+  if (!asset) return null;
+
+  let source: TexImageSource;
+  let sourceWidth: number;
+  let sourceHeight: number;
+
+  if (clip.isFreezeFrame || asset.kind === 'image') {
+    let img = res.imageCache.get(asset.id);
+    if (img === undefined) {
+      img = await loadImageAsset(asset);
+      res.imageCache.set(asset.id, img);
+    }
+    if (!img) return null;
+    source = img;
+    sourceWidth = img.naturalWidth;
+    sourceHeight = img.naturalHeight;
+  } else {
+    const vid = useSlotB ? res.decoderB : res.decoderA;
+    const loadedRef = useSlotB ? res.loadedB : res.loadedA;
+    await ensureDecoderVideoLoaded(vid, loadedRef, asset);
+    await seekVideoExact(vid, sourceTime);
+    source = vid;
+    sourceWidth = vid.videoWidth || asset.width;
+    sourceHeight = vid.videoHeight || asset.height;
+  }
+
+  const { adjustments, effectPreset, mask } = getEffectiveAdjustmentsAtTime(clip, project, t);
+  const pose = computeClipAnimationPose(clip, localTime);
+  const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
+
+  let bgImg: HTMLImageElement | null = null;
+  if (project.canvasBackground?.mode === 'image' && project.canvasBackground.imageMediaId) {
+    const bgId = project.canvasBackground.imageMediaId;
+    const cached = res.imageCache.get(bgId);
+    if (cached === undefined) {
+      bgImg = await loadImageAsset(mediaMap[bgId]);
+      res.imageCache.set(bgId, bgImg);
+    } else {
+      bgImg = cached;
+    }
+  }
+
+  return {
+    source,
+    sourceWidth,
+    sourceHeight,
+    adjustments,
+    effectPreset,
+    mask,
+    canvasBackground: project.canvasBackground,
+    bgImageSource: bgImg,
+    bypassAdjustments: false,
+    rotation: clip.rotation,
+    mirrorH: clip.mirrorH,
+    mirrorV: clip.mirrorV,
+    scaleMode: clip.scaleMode,
+    crop: clip.crop,
+    keyframe,
+    pose,
+    timeSec: t,
+  };
+}
+
+async function resolveOverlaysForExport(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+  res: ExportSceneResources,
+  t: number,
+): Promise<RenderOverlayParams[]> {
+  const active = getActiveOverlaysAtTime(project.overlayClips, t);
+  const list: RenderOverlayParams[] = [];
+
+  for (const { clip, sourceTime } of active) {
+    const asset = mediaMap[clip.mediaId];
+    if (!asset) continue;
+
+    if (clip.kind === 'image') {
+      let img = res.imageCache.get(asset.id);
+      if (img === undefined) {
+        img = await loadImageAsset(asset);
+        res.imageCache.set(asset.id, img);
+      }
+      if (!img) continue;
+      list.push({
+        source: img,
+        sourceWidth: img.naturalWidth,
+        sourceHeight: img.naturalHeight,
+        x: clip.x,
+        y: clip.y,
+        scale: clip.scale,
+        rotationDeg: clip.rotationDeg,
+        opacity: clip.opacity,
+        blendMode: clip.blendMode,
+        mask: clip.mask,
+      });
+    } else {
+      await ensureDecoderVideoLoaded(res.overlayDecoder, res.loadedOverlay, asset);
+      await seekVideoExact(res.overlayDecoder, sourceTime);
+      list.push({
+        source: res.overlayDecoder,
+        sourceWidth: res.overlayDecoder.videoWidth || asset.width,
+        sourceHeight: res.overlayDecoder.videoHeight || asset.height,
+        x: clip.x,
+        y: clip.y,
+        scale: clip.scale,
+        rotationDeg: clip.rotationDeg,
+        opacity: clip.opacity,
+        blendMode: clip.blendMode,
+        mask: clip.mask,
+      });
+    }
+  }
+  return list;
+}
+
 async function renderExportFrameToComposite(
   project: Project,
   mediaMap: Record<string, MediaAsset>,
-  decoderVideo: HTMLVideoElement,
-  loadedMediaRef: { current: string | null },
+  res: ExportSceneResources,
   renderer: VideoRenderer,
   webglCanvas: HTMLCanvasElement,
   compositeCtx: CanvasRenderingContext2D | null,
@@ -434,59 +650,55 @@ async function renderExportFrameToComposite(
   height: number,
   t: number,
 ) {
-  const hit = findClipAtTime(project.clips, t);
-  if (hit) {
-    const asset = mediaMap[hit.clip.mediaId];
-    if (asset) {
-      if (loadedMediaRef.current !== asset.id) {
-        if (asset.objectUrl.startsWith('http')) {
-          decoderVideo.crossOrigin = 'anonymous';
-        } else {
-          decoderVideo.removeAttribute('crossorigin');
-        }
-        decoderVideo.src = asset.objectUrl;
-        await new Promise<void>((resolve) => {
-          const ok = () => {
-            decoderVideo.removeEventListener('loadedmetadata', ok);
-            resolve();
-          };
-          if (decoderVideo.readyState >= 1) {
-            resolve();
-            return;
-          }
-          decoderVideo.addEventListener('loadedmetadata', ok, { once: true });
-          decoderVideo.load();
-        });
-        loadedMediaRef.current = asset.id;
-      }
+  const overlays = await resolveOverlaysForExport(project, mediaMap, res, t);
+  const tr = findActiveTransitionAtTime(project.clips, t);
 
-      await seekVideoExact(decoderVideo, hit.sourceTime);
-
-      const { adjustments, effectPreset } = getEffectiveAdjustmentsAtTime(hit.clip, project, t);
-      const pose = computeClipAnimationPose(hit.clip, hit.localTime);
-      const keyframe = evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
-
-      renderer.renderFrame({
-        source: decoderVideo,
-        sourceWidth: decoderVideo.videoWidth || asset.width,
-        sourceHeight: decoderVideo.videoHeight || asset.height,
-        adjustments,
-        effectPreset,
-        bypassAdjustments: false,
-        rotation: hit.clip.rotation,
-        mirrorH: hit.clip.mirrorH,
-        mirrorV: hit.clip.mirrorV,
-        scaleMode: hit.clip.scaleMode,
-        crop: hit.clip.crop,
-        keyframe,
-        pose,
-        timeSec: t,
-      });
+  if (tr) {
+    const paramsA = await resolveClipParamsForExport(
+      project,
+      mediaMap,
+      res,
+      tr.outgoingClip,
+      tr.outgoingLocalTime,
+      tr.outgoingSourceTime,
+      t,
+      false,
+    );
+    const paramsB = await resolveClipParamsForExport(
+      project,
+      mediaMap,
+      res,
+      tr.incomingClip,
+      tr.incomingLocalTime,
+      tr.incomingSourceTime,
+      t,
+      true,
+    );
+    if (paramsA && paramsB) {
+      renderer.renderTransitionFrame(paramsA, paramsB, tr.transition.type, tr.progress, overlays);
+    } else if (paramsA) {
+      renderer.renderFrame(paramsA, overlays);
     } else {
       renderer.clearBlack();
     }
   } else {
-    renderer.clearBlack();
+    const hit = findClipAtTime(project.clips, t);
+    if (hit) {
+      const params = await resolveClipParamsForExport(
+        project,
+        mediaMap,
+        res,
+        hit.clip,
+        hit.localTime,
+        hit.sourceTime,
+        t,
+        false,
+      );
+      if (params) renderer.renderFrame(params, overlays);
+      else renderer.clearBlack();
+    } else {
+      renderer.clearBlack();
+    }
   }
 
   if (compositeCtx) {
@@ -528,11 +740,7 @@ async function exportWithWebCodecs(opts: {
   const muxerTarget = new ArrayBufferTarget();
   const muxer = new Muxer({
     target: muxerTarget,
-    video: {
-      codec: 'avc',
-      width,
-      height,
-    },
+    video: { codec: 'avc', width, height },
     ...(audioSupport
       ? {
           audio: {
@@ -581,8 +789,15 @@ async function exportWithWebCodecs(opts: {
   }
   const frameSourceCanvas = compositeCanvas ?? webglCanvas;
 
-  const decoderVideo = createExportDecoderVideo();
-  const loadedMediaRef = { current: null as string | null };
+  const res: ExportSceneResources = {
+    decoderA: createExportDecoderVideo(),
+    loadedA: { current: null },
+    decoderB: createExportDecoderVideo(),
+    loadedB: { current: null },
+    overlayDecoder: createExportDecoderVideo(),
+    loadedOverlay: { current: null },
+    imageCache: new Map(),
+  };
 
   const startWall = performance.now();
   const frameDurationUs = Math.round(1_000_000 / fps);
@@ -598,8 +813,7 @@ async function exportWithWebCodecs(opts: {
       await renderExportFrameToComposite(
         project,
         mediaMap,
-        decoderVideo,
-        loadedMediaRef,
+        res,
         renderer,
         webglCanvas,
         compositeCtx,
@@ -723,8 +937,10 @@ async function exportWithWebCodecs(opts: {
     } catch {
       // ignore
     }
-    decoderVideo.src = '';
-    decoderVideo.remove();
+    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
+      v.src = '';
+      v.remove();
+    }
     renderer.dispose();
   }
 }
@@ -766,8 +982,15 @@ async function exportWithMediaRecorder(opts: {
   compositeCanvas.height = height;
   const compositeCtx = compositeCanvas.getContext('2d');
 
-  const decoderVideo = createExportDecoderVideo();
-  const loadedMediaRef = { current: null as string | null };
+  const res: ExportSceneResources = {
+    decoderA: createExportDecoderVideo(),
+    loadedA: { current: null },
+    decoderB: createExportDecoderVideo(),
+    loadedB: { current: null },
+    overlayDecoder: createExportDecoderVideo(),
+    loadedOverlay: { current: null },
+    imageCache: new Map(),
+  };
 
   const mimeType = MediaRecorder.isTypeSupported('video/mp4')
     ? 'video/mp4'
@@ -778,10 +1001,7 @@ async function exportWithMediaRecorder(opts: {
   const stream = compositeCanvas.captureStream(fps);
   let recorder: MediaRecorder;
   try {
-    recorder = new MediaRecorder(stream, {
-      mimeType,
-      videoBitsPerSecond: bitrate,
-    });
+    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate });
   } catch {
     recorder = new MediaRecorder(stream);
   }
@@ -793,9 +1013,7 @@ async function exportWithMediaRecorder(opts: {
   };
 
   const stopPromise = new Promise<Blob>((resolve) => {
-    recorder.onstop = () => {
-      resolve(new Blob(chunks, { type: actualMime }));
-    };
+    recorder.onstop = () => resolve(new Blob(chunks, { type: actualMime }));
   });
 
   recorder.start(250);
@@ -811,8 +1029,7 @@ async function exportWithMediaRecorder(opts: {
       await renderExportFrameToComposite(
         project,
         mediaMap,
-        decoderVideo,
-        loadedMediaRef,
+        res,
         renderer,
         webglCanvas,
         compositeCtx,
@@ -851,8 +1068,10 @@ async function exportWithMediaRecorder(opts: {
       usedFallback: true,
     };
   } finally {
-    decoderVideo.src = '';
-    decoderVideo.remove();
+    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
+      v.src = '';
+      v.remove();
+    }
     renderer.dispose();
   }
 }

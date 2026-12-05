@@ -7,13 +7,18 @@ import { formatTimePrecise } from '../../utils/format';
 import { AdjustPanel } from './AdjustPanel';
 import { AnimationPanel } from './AnimationPanel';
 import { AudioTextEffectPanels } from './AudioTextEffectPanels';
+import { CanvasBackgroundPanel } from './CanvasBackgroundPanel';
 import { ClipToolsBar } from './ClipToolsBar';
 import { CropTransformPanel } from './CropTransformPanel';
 import { ExportModal } from './ExportModal';
 import { KeyframeZoomPanel } from './KeyframeZoomPanel';
+import { MaskPanel } from './MaskPanel';
+import { OverlayPanel } from './OverlayPanel';
 import { PreviewStage } from './PreviewStage';
+import { SpeedRampPanel } from './SpeedRampPanel';
 import { Timeline } from './Timeline';
 import { TopBar } from './TopBar';
+import { TransitionPanel } from './TransitionPanel';
 
 export const EditorScreen: React.FC = () => {
   const project = useEditorStore(getActiveProjectFromStore);
@@ -133,6 +138,11 @@ export const EditorScreen: React.FC = () => {
           <AnimationPanel playback={playback} />
           <KeyframeZoomPanel playback={playback} />
           <CropTransformPanel />
+          <SpeedRampPanel />
+          <MaskPanel />
+          <TransitionPanel playback={playback} />
+          <OverlayPanel playback={playback} />
+          <CanvasBackgroundPanel />
           <AudioTextEffectPanels playback={playback} />
           <ClipToolsBar playback={playback} />
         </>

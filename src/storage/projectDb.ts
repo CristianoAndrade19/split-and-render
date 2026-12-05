@@ -13,7 +13,7 @@ export const MAX_PERSIST_MEDIA_BYTES = 180 * 1024 * 1024;
 
 interface StoredMediaRecord {
   id: string;
-  kind?: 'video' | 'audio';
+  kind?: 'video' | 'audio' | 'image';
   name: string;
   data?: ArrayBuffer;
   mimeType?: string;
@@ -64,7 +64,13 @@ export async function dbSaveMediaAsset(asset: MediaAsset): Promise<boolean> {
     return false;
   }
 
-  const mimeType = asset.blob.type || (asset.kind === 'audio' ? 'audio/mpeg' : 'video/mp4');
+  const fallbackMime =
+    asset.kind === 'audio'
+      ? 'audio/mpeg'
+      : asset.kind === 'image'
+        ? 'image/jpeg'
+        : 'video/mp4';
+  const mimeType = asset.blob.type || fallbackMime;
   let data: ArrayBuffer | undefined;
   let blobField: Blob | undefined;
 
@@ -129,8 +135,10 @@ export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>
 
   const map: Record<string, MediaAsset> = {};
   for (const r of records) {
+    const fallbackMime =
+      r.kind === 'audio' ? 'audio/mpeg' : r.kind === 'image' ? 'image/jpeg' : 'video/mp4';
     const blob = r.data
-      ? new Blob([r.data], { type: r.mimeType || 'video/mp4' })
+      ? new Blob([r.data], { type: r.mimeType || fallbackMime })
       : (r.blob as Blob);
     if (!blob) continue;
     map[r.id] = {
@@ -179,8 +187,14 @@ export async function dbDeleteProjectAndOrphanMedia(projectId: string): Promise<
     for (const c of p.clips || []) {
       usedMediaIds.add(c.mediaId);
     }
+    for (const ov of p.overlayClips || []) {
+      usedMediaIds.add(ov.mediaId);
+    }
     for (const a of p.audioClips || []) {
       usedMediaIds.add(a.mediaId);
+    }
+    if (p.canvasBackground?.imageMediaId) {
+      usedMediaIds.add(p.canvasBackground.imageMediaId);
     }
   }
 

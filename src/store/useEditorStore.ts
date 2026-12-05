@@ -3,21 +3,30 @@ import {
   cloneAdjustments,
   createDefaultAdjustments,
 } from '../constants/adjustments';
+import { detectBeatsFromBlob, type BeatSensitivity } from '../engine/audio/beatDetector';
 import {
   extractAudioMetadataAndWaveform,
   extractThumbnailsProgressive,
   extractVideoMetadataFast,
 } from '../engine/media/thumbnailExtractor';
+import { createDefaultSpeedRamp } from '../engine/math/speedRamp';
 import {
+  createDefaultAudioDucking,
+  createDefaultCanvasBackground,
   createDefaultCrop,
+  createDefaultMask,
+  findClipAtTime,
+  getAudioClipDuration,
   getClipDuration,
   getTotalProjectDuration,
   recomputeTimelineStarts,
+  reorderVideoClips,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
   trimAudioClipFromSnapshot,
   trimClipEdge,
   trimClipFromSnapshot,
+  trimOverlayClipFromSnapshot,
   trimOverlaySpan,
 } from '../engine/math/timelineOps';
 import {
@@ -34,18 +43,25 @@ import type {
   AdjustToolKey,
   AdjustmentLayerClip,
   AspectRatioOption,
+  AudioDuckingConfig,
   AudioTrackClip,
+  CanvasBackground,
   ClipAdjustments,
   ClipAnimation,
   ClipCrop,
+  ClipTransition,
   EffectPresetId,
   ExportSettings,
+  MaskConfig,
   MediaAsset,
+  OverlayClip,
   Project,
   SelectedLayer,
+  SpeedRampConfig,
   TextOverlayClip,
   TimelineClip,
   TransformKeyframe,
+  VolumeKeyframe,
 } from '../types/editor';
 
 function makeId(prefix = 'id'): string {
@@ -63,11 +79,14 @@ function createEmptyProject(name: string): Project {
     createdAt: now,
     updatedAt: now,
     aspectRatio: 'original',
+    canvasBackground: createDefaultCanvasBackground(),
     clips: [],
+    overlayClips: [],
     adjustmentClips: [],
     audioClips: [],
     textClips: [],
     globalAdjustments: createDefaultAdjustments(),
+    globalMask: createDefaultMask('adjustment'),
     hasGlobalAdjustmentLayer: false,
     globalMuted: false,
     exportSettings: {
@@ -91,6 +110,10 @@ interface EditorState {
   activeDrawer: ActiveDrawer;
   activeAdjustTool: AdjustToolKey;
   adjustTarget: 'clip' | 'global' | 'layer';
+  maskTarget: 'clip' | 'layer' | 'global' | 'overlay';
+  showMaskOverlay: boolean;
+  activeTransitionClipId: string | null;
+  isDetectingBeats: boolean;
   pxPerSec: number;
   saveStatus: SaveStatus;
   undoStack: Project[];
@@ -125,6 +148,8 @@ interface EditorState {
   setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global' | 'layer') => void;
   setActiveAdjustTool: (tool: AdjustToolKey) => void;
   setAdjustTarget: (target: 'clip' | 'global' | 'layer') => void;
+  setMaskTarget: (target: 'clip' | 'layer' | 'global' | 'overlay') => void;
+  setShowMaskOverlay: (show: boolean) => void;
   setPxPerSec: (pxPerSec: number) => void;
 
   // Video Timeline editing
@@ -148,10 +173,42 @@ interface EditorState {
   upsertClipKeyframe: (clipId: string, kf: Omit<TransformKeyframe, 'id'> & { id?: string }) => void;
   deleteClipKeyframe: (clipId: string, kfId: string) => void;
   setClipSpeed: (clipId: string, speed: number, commit?: boolean) => void;
+  updateClipSpeedRamp: (clipId: string, patch: Partial<SpeedRampConfig>, commit?: boolean) => void;
+  toggleClipReversed: (clipId: string) => void;
+  insertFreezeFrameAt: (
+    playheadSec: number,
+    captured: { blob: Blob; width: number; height: number },
+  ) => Promise<{ freezeClipId: string } | null>;
+  reorderClips: (fromIndex: number, toIndex: number) => void;
+  openTransitionForClip: (clipId: string) => void;
+  setClipTransition: (
+    clipId: string,
+    transition: ClipTransition | undefined,
+    commit?: boolean,
+  ) => void;
+  applyTransitionToAllCuts: (transition: ClipTransition | undefined) => void;
+  updateActiveMask: (patch: Partial<MaskConfig>, commit?: boolean) => void;
+  resetActiveMask: () => void;
+  updateCanvasBackground: (patch: Partial<CanvasBackground>, commit?: boolean) => void;
+  uploadCanvasBackgroundImage: (file: File) => Promise<void>;
   setClipVolume: (clipId: string, volume: number, commit?: boolean) => void;
   toggleGlobalMuted: () => void;
   setAspectRatio: (ratio: AspectRatioOption) => void;
   setExportSettings: (patch: Partial<ExportSettings>) => void;
+
+  // Overlay / Picture-in-Picture Layer clips
+  addOverlayFilesToActiveProject: (files: File[], startTimeSec: number) => Promise<void>;
+  updateOverlayClip: (id: string, patch: Partial<Omit<OverlayClip, 'id'>>, commit?: boolean) => void;
+  trimOverlayClipAbsolute: (
+    id: string,
+    edge: 'start' | 'end',
+    initialStart: number,
+    initialTrimStart: number,
+    initialTrimEnd: number,
+    totalDeltaSec: number,
+  ) => void;
+  moveOverlayClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  deleteOverlayClip: (id: string) => void;
 
   // Adjustment / Effect Layer clips
   addAdjustmentLayerAt: (timeSec: number, effectPreset?: EffectPresetId, openAdjust?: boolean) => void;
@@ -183,6 +240,17 @@ interface EditorState {
   moveAudioClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
   splitSelectedAudioAtTime: (playheadSec: number) => void;
   deleteAudioClip: (id: string) => void;
+  detectBeatsForAudioClip: (audioClipId: string, sensitivity: BeatSensitivity) => Promise<void>;
+  toggleManualBeatAt: (audioClipId: string, playheadSec: number) => void;
+  clearAudioBeats: (audioClipId: string) => void;
+  splitVideoOnAudioBeats: (audioClipId: string) => number;
+  updateAudioDucking: (
+    audioClipId: string,
+    patch: Partial<AudioDuckingConfig>,
+    commit?: boolean,
+  ) => void;
+  upsertAudioVolumeKeyframe: (audioClipId: string, timeLocal: number, volume: number) => void;
+  deleteAudioVolumeKeyframe: (audioClipId: string, kfId: string) => void;
 
   // Text / Subtitles Layer clips
   addTextClipAt: (timeSec: number, initialText?: string) => void;
@@ -335,6 +403,62 @@ async function importAudioFast(name: string, blob: Blob): Promise<MediaAsset> {
   return asset;
 }
 
+async function importImageFast(
+  name: string,
+  blob: Blob,
+  dims?: { width: number; height: number },
+): Promise<MediaAsset> {
+  const id = makeId('img');
+  const objectUrl = URL.createObjectURL(blob);
+
+  let width = dims?.width || 0;
+  let height = dims?.height || 0;
+  let thumbUrl = '';
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Falha ao ler imagem'));
+      el.src = objectUrl;
+    });
+    if (!width || !height) {
+      width = img.naturalWidth || 1080;
+      height = img.naturalHeight || 1920;
+    }
+    const maxW = 160;
+    const scale = Math.min(1, maxW / Math.max(1, width));
+    const tw = Math.max(16, Math.round(width * scale));
+    const th = Math.max(16, Math.round(height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, tw, th);
+      thumbUrl = canvas.toDataURL('image/jpeg', 0.72);
+    }
+  } catch {
+    width = width || 1080;
+    height = height || 1920;
+  }
+
+  const asset: MediaAsset = {
+    id,
+    kind: 'image',
+    name,
+    blob,
+    objectUrl,
+    duration: 3.0,
+    width,
+    height,
+    sizeBytes: blob.size,
+    thumbnails: thumbUrl ? [thumbUrl] : [],
+  };
+  void dbSaveMediaAsset(asset).catch(() => {});
+  return asset;
+}
+
 function buildClipFromAsset(asset: MediaAsset): TimelineClip {
   return {
     id: makeId('clip'),
@@ -345,13 +469,17 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
     trimEnd: asset.duration,
     timelineStart: 0,
     speed: 1,
+    speedRamp: createDefaultSpeedRamp(),
+    reversed: false,
+    isFreezeFrame: asset.kind === 'image',
     volume: 1,
-    muted: false,
+    muted: asset.kind === 'image',
     mirrorH: false,
     mirrorV: false,
     rotation: 0,
     scaleMode: 'fit',
     crop: createDefaultCrop(),
+    mask: createDefaultMask('adjustment'),
     keyframes: [],
     adjustments: createDefaultAdjustments(),
     animation: {
@@ -393,6 +521,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     activeDrawer: null,
     activeAdjustTool: 'brightness',
     adjustTarget: 'clip',
+    maskTarget: 'clip',
+    showMaskOverlay: false,
+    activeTransitionClipId: null,
+    isDetectingBeats: false,
     pxPerSec: 64,
     saveStatus: 'saved',
     undoStack: [],
@@ -461,6 +593,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: firstClipId,
         selectedLayer: firstClipId ? { kind: 'video', id: firstClipId } : null,
         activeDrawer: null,
+        showMaskOverlay: false,
+        activeTransitionClipId: null,
         undoStack: [],
         redoStack: [],
         saveStatus: 'saved',
@@ -500,6 +634,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: firstClipId,
         selectedLayer: firstClipId ? { kind: 'video', id: firstClipId } : null,
         activeDrawer: null,
+        showMaskOverlay: false,
+        activeTransitionClipId: null,
         undoStack: [],
         redoStack: [],
         saveStatus: 'saved',
@@ -609,6 +745,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
           muted: false,
           fadeIn: 0,
           fadeOut: 0,
+          beats: [],
+          ducking: createDefaultAudioDucking(),
+          volumeKeyframes: [],
         };
         cursor += trimEnd;
         return clip;
@@ -639,6 +778,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: null,
         selectedLayer: null,
         activeDrawer: null,
+        showMaskOverlay: false,
+        activeTransitionClipId: null,
         undoStack: [],
         redoStack: [],
         saveStatus: 'saved',
@@ -735,6 +876,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedClipId: clipId,
         selectedLayer: clipId ? { kind: 'video', id: clipId } : null,
         adjustTarget: clipId ? 'clip' : 'global',
+        maskTarget: clipId ? 'clip' : 'global',
         activeDrawer:
           clipId === null &&
           (state.activeDrawer === 'animation' ||
@@ -756,6 +898,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
             : layer?.kind === 'video'
               ? 'clip'
               : 'global',
+        maskTarget:
+          layer?.kind === 'overlay'
+            ? 'overlay'
+            : layer?.kind === 'adjustment'
+              ? 'layer'
+              : layer?.kind === 'video'
+                ? 'clip'
+                : 'global',
         activeDrawer:
           layer === null
             ? null
@@ -763,7 +913,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
               ? null
               : layer.kind === 'text' && state.activeDrawer !== 'text'
                 ? null
-                : state.activeDrawer,
+                : layer.kind === 'overlay' &&
+                    state.activeDrawer !== 'overlay' &&
+                    state.activeDrawer !== 'mask'
+                  ? 'overlay'
+                  : state.activeDrawer,
       })),
 
     setActiveDrawer: (drawer, target) =>
@@ -775,14 +929,27 @@ export const useEditorStore = create<EditorState>((set, get) => {
             : state.selectedClipId
               ? 'clip'
               : 'global');
+        const inferredMaskTarget: 'clip' | 'layer' | 'global' | 'overlay' =
+          target ??
+          (state.selectedLayer?.kind === 'overlay'
+            ? 'overlay'
+            : state.selectedLayer?.kind === 'adjustment'
+              ? 'layer'
+              : state.selectedClipId
+                ? 'clip'
+                : 'global');
         return {
           activeDrawer: drawer,
           adjustTarget: inferredTarget,
+          maskTarget: drawer === 'mask' ? inferredMaskTarget : state.maskTarget,
+          showMaskOverlay: drawer === 'mask' ? state.showMaskOverlay : false,
         };
       }),
 
     setActiveAdjustTool: (tool) => set({ activeAdjustTool: tool }),
     setAdjustTarget: (target) => set({ adjustTarget: target }),
+    setMaskTarget: (target) => set({ maskTarget: target }),
+    setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
     setPxPerSec: (pxPerSec) => set({ pxPerSec: Math.max(20, Math.min(240, pxPerSec)) }),
 
     splitAtTime: (playheadSec) => {
@@ -1045,10 +1212,422 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (!project) return;
       const clamped = Math.max(0.25, Math.min(4, Number(speed.toFixed(2))));
       const nextClips = recomputeTimelineStarts(
-        project.clips.map((c) => (c.id === clipId ? { ...c, speed: clamped } : c)),
+        project.clips.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                speed: clamped,
+                speedRamp: { ...(c.speedRamp || createDefaultSpeedRamp()), enabled: false },
+              }
+            : c,
+        ),
       );
       const updated: Project = { ...project, clips: nextClips };
       set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    updateClipSpeedRamp: (clipId, rampPatch, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextClips = recomputeTimelineStarts(
+        project.clips.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                speedRamp: { ...(c.speedRamp || createDefaultSpeedRamp()), ...rampPatch },
+              }
+            : c,
+        ),
+      );
+      const updated: Project = { ...project, clips: nextClips };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    toggleClipReversed: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      let nextState = false;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          nextState = !c.reversed;
+          return { ...c, reversed: nextState };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(nextState ? 'Vídeo revertido (trás para frente)' : 'Direção normal restaurada');
+    },
+
+    insertFreezeFrameAt: async (playheadSec, captured) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return null;
+
+      const asset = await importImageFast('Quadro Congelado', captured.blob, {
+        width: captured.width,
+        height: captured.height,
+      });
+
+      const freshState = get();
+      const freshProject = getActiveProject(freshState);
+      if (!freshProject) return null;
+
+      const freezeClip: TimelineClip = {
+        ...buildClipFromAsset(asset),
+        name: 'Congelar',
+        sourceDuration: 30,
+        trimStart: 0,
+        trimEnd: 3.0,
+        isFreezeFrame: true,
+        muted: true,
+      };
+
+      const found = findClipAtTime(freshProject.clips, playheadSec);
+      let nextClips: TimelineClip[];
+      if (found) {
+        const dur = getClipDuration(found.clip);
+        // Copy color/crop/mask look of the clip under playhead
+        freezeClip.scaleMode = found.clip.scaleMode;
+        freezeClip.crop = { ...(found.clip.crop || createDefaultCrop()) };
+        freezeClip.adjustments = cloneAdjustments(found.clip.adjustments);
+        freezeClip.mask = { ...(found.clip.mask || createDefaultMask('adjustment')) };
+
+        if (found.localTime >= 0.15 && dur - found.localTime >= 0.15) {
+          const splitRes = splitClipAtPlayhead(
+            freshProject.clips,
+            found.clip.id,
+            playheadSec,
+            () => makeId('clip'),
+          );
+          if (splitRes) {
+            const leftIdx = splitRes.clips.findIndex((c) => c.id === found.clip.id);
+            const arr = [...splitRes.clips];
+            arr.splice(leftIdx + 1, 0, freezeClip);
+            nextClips = recomputeTimelineStarts(arr);
+          } else {
+            const arr = [...freshProject.clips];
+            arr.splice(found.index + 1, 0, freezeClip);
+            nextClips = recomputeTimelineStarts(arr);
+          }
+        } else if (found.localTime < 0.15) {
+          const arr = [...freshProject.clips];
+          arr.splice(found.index, 0, freezeClip);
+          nextClips = recomputeTimelineStarts(arr);
+        } else {
+          const arr = [...freshProject.clips];
+          arr.splice(found.index + 1, 0, freezeClip);
+          nextClips = recomputeTimelineStarts(arr);
+        }
+      } else {
+        nextClips = recomputeTimelineStarts([...freshProject.clips, freezeClip]);
+      }
+
+      const updated: Project = { ...freshProject, clips: nextClips };
+      set({
+        ...replaceActiveProject(freshState, updated, freshProject),
+        mediaMap: { ...freshState.mediaMap, [asset.id]: asset },
+        selectedClipId: freezeClip.id,
+        selectedLayer: { kind: 'video', id: freezeClip.id },
+      });
+      scheduleAutoSave(updated, set);
+      get().showToast('Quadro congelado inserido (3,0s)');
+      return { freezeClipId: freezeClip.id };
+    },
+
+    reorderClips: (fromIndex, toIndex) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || fromIndex === toIndex) return;
+      const nextClips = reorderVideoClips(project.clips, fromIndex, toIndex);
+      if (nextClips === project.clips) return;
+      const updated: Project = { ...project, clips: nextClips };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Ordem dos clipes atualizada');
+    },
+
+    openTransitionForClip: (clipId) =>
+      set({
+        activeTransitionClipId: clipId,
+        activeDrawer: 'transition',
+        showMaskOverlay: false,
+      }),
+
+    setClipTransition: (clipId, transition, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clean = !transition || transition.type === 'none' ? undefined : transition;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => (c.id === clipId ? { ...c, transitionOut: clean } : c)),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    applyTransitionToAllCuts: (transition) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || project.clips.length < 2) return;
+      const clean = !transition || transition.type === 'none' ? undefined : transition;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c, idx) =>
+          idx < project.clips.length - 1 ? { ...c, transitionOut: clean ? { ...clean } : undefined } : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(clean ? 'Transição aplicada a todos os cortes' : 'Transições removidas');
+    },
+
+    updateActiveMask: (maskPatch, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+
+      const clampMask = (prev: MaskConfig): MaskConfig => {
+        const next: MaskConfig = { ...prev, ...maskPatch };
+        next.x = Math.max(0, Math.min(1, next.x));
+        next.y = Math.max(0, Math.min(1, next.y));
+        next.width = Math.max(0.05, Math.min(1, next.width));
+        next.height = Math.max(0.05, Math.min(1, next.height));
+        next.angleDeg = Math.max(-180, Math.min(180, next.angleDeg));
+        next.feather = Math.max(0, Math.min(100, next.feather));
+        return next;
+      };
+
+      let updated: Project;
+      if (state.maskTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
+        const ovId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          overlayClips: (project.overlayClips || []).map((ov) =>
+            ov.id === ovId
+              ? { ...ov, mask: clampMask(ov.mask || createDefaultMask('cutout')) }
+              : ov,
+          ),
+        };
+      } else if (state.maskTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+        const lId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          adjustmentClips: (project.adjustmentClips || []).map((l) =>
+            l.id === lId
+              ? { ...l, mask: clampMask(l.mask || createDefaultMask('adjustment')) }
+              : l,
+          ),
+        };
+      } else if (state.maskTarget === 'clip' && state.selectedClipId) {
+        const cId = state.selectedClipId;
+        updated = {
+          ...project,
+          clips: project.clips.map((c) =>
+            c.id === cId
+              ? { ...c, mask: clampMask(c.mask || createDefaultMask('adjustment')) }
+              : c,
+          ),
+        };
+      } else {
+        updated = {
+          ...project,
+          globalMask: clampMask(project.globalMask || createDefaultMask('adjustment')),
+        };
+      }
+
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    resetActiveMask: () => {
+      const state = get();
+      const defMode = state.maskTarget === 'overlay' ? 'cutout' : 'adjustment';
+      get().updateActiveMask(createDefaultMask(defMode), true);
+      state.showToast('Máscara redefinida');
+    },
+
+    updateCanvasBackground: (bgPatch, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        canvasBackground: {
+          ...(project.canvasBackground || createDefaultCanvasBackground()),
+          ...bgPatch,
+        },
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    uploadCanvasBackgroundImage: async (file) => {
+      const asset = await importImageFast(file.name.replace(/\.[^.]+$/, ''), file);
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        canvasBackground: {
+          ...(project.canvasBackground || createDefaultCanvasBackground()),
+          mode: 'image',
+          imageMediaId: asset.id,
+        },
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        mediaMap: { ...state.mediaMap, [asset.id]: asset },
+      });
+      scheduleAutoSave(updated, set);
+      get().showToast('Imagem de fundo aplicada');
+    },
+
+    // ---- Overlay / Picture-in-Picture Layer Clips ----
+    addOverlayFilesToActiveProject: async (files, startTimeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || files.length === 0) return;
+
+      const assets: MediaAsset[] = [];
+      for (const f of files) {
+        const baseName = f.name.replace(/\.[^.]+$/, '');
+        if (f.type.startsWith('image/')) {
+          assets.push(await importImageFast(baseName, f));
+        } else {
+          assets.push(await importVideoFast(baseName, f, handleBackgroundThumbs));
+        }
+      }
+
+      const freshState = get();
+      const freshProject = getActiveProject(freshState);
+      if (!freshProject) return;
+
+      const newMediaMap = { ...freshState.mediaMap };
+      for (const a of assets) newMediaMap[a.id] = a;
+
+      let cursor = Math.max(0, startTimeSec);
+      const newOverlays: OverlayClip[] = assets.map((asset) => {
+        const isImg = asset.kind === 'image';
+        const dur = isImg ? 3.5 : Math.max(0.5, asset.duration);
+        const ov: OverlayClip = {
+          id: makeId('ov'),
+          mediaId: asset.id,
+          kind: isImg ? 'image' : 'video',
+          name: asset.name,
+          sourceDuration: isImg ? 30 : asset.duration,
+          trimStart: 0,
+          trimEnd: dur,
+          timelineStart: Number(cursor.toFixed(3)),
+          x: 0.5,
+          y: 0.5,
+          scale: 0.48,
+          rotationDeg: 0,
+          opacity: 1,
+          blendMode: 'normal',
+          mask: createDefaultMask('cutout'),
+          volume: 0.8,
+          muted: isImg,
+        };
+        cursor += Math.min(dur, 1.5);
+        return ov;
+      });
+
+      const updated: Project = {
+        ...freshProject,
+        overlayClips: [...(freshProject.overlayClips || []), ...newOverlays],
+      };
+      const first = newOverlays[0];
+      set({
+        ...replaceActiveProject(freshState, updated, freshProject),
+        mediaMap: newMediaMap,
+        selectedClipId: null,
+        selectedLayer: first ? { kind: 'overlay', id: first.id } : null,
+        maskTarget: 'overlay',
+        activeDrawer: 'overlay',
+      });
+      scheduleAutoSave(updated, set);
+      get().showToast(`Sobreposição "${first.name}" adicionada`);
+    },
+
+    updateOverlayClip: (id, patchItem, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        overlayClips: (project.overlayClips || []).map((ov) =>
+          ov.id === id ? { ...ov, ...patchItem } : ov,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    trimOverlayClipAbsolute: (
+      id,
+      edge,
+      initialStart,
+      initialTrimStart,
+      initialTrimEnd,
+      totalDeltaSec,
+    ) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        overlayClips: (project.overlayClips || []).map((ov) =>
+          ov.id === id
+            ? trimOverlayClipFromSnapshot(
+                ov,
+                edge,
+                initialStart,
+                initialTrimStart,
+                initialTrimEnd,
+                totalDeltaSec,
+              )
+            : ov,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    moveOverlayClipAbsolute: (id, initialStart, totalDeltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const nextStart = Math.max(0, Number((initialStart + totalDeltaSec).toFixed(3)));
+      const updated: Project = {
+        ...project,
+        overlayClips: (project.overlayClips || []).map((ov) =>
+          ov.id === id ? { ...ov, timelineStart: nextStart } : ov,
+        ),
+      };
+      set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteOverlayClip: (id) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        overlayClips: (project.overlayClips || []).filter((ov) => ov.id !== id),
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: state.selectedLayer?.id === id ? null : state.selectedLayer,
+        activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
+      });
       scheduleAutoSave(updated, set);
     },
 
@@ -1112,6 +1691,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         duration,
         adjustments: createDefaultAdjustments(),
         effectPreset,
+        mask: createDefaultMask('adjustment'),
       };
       const updated: Project = {
         ...project,
@@ -1287,6 +1867,194 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectedLayer: state.selectedLayer?.id === id ? null : state.selectedLayer,
         activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
       });
+      scheduleAutoSave(updated, set);
+    },
+
+    detectBeatsForAudioClip: async (audioClipId, sensitivity) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clip = (project.audioClips || []).find((a) => a.id === audioClipId);
+      if (!clip) return;
+      const asset = state.mediaMap[clip.mediaId];
+      if (!asset?.blob) {
+        state.showToast('Arquivo de áudio indisponível');
+        return;
+      }
+
+      set({ isDetectingBeats: true });
+      try {
+        const res = await detectBeatsFromBlob(asset.blob, sensitivity);
+        const freshState = get();
+        const freshProject = getActiveProject(freshState);
+        if (!freshProject) return;
+        const updated: Project = {
+          ...freshProject,
+          audioClips: (freshProject.audioClips || []).map((a) =>
+            a.id === audioClipId ? { ...a, beats: res.beats, bpm: res.bpm } : a,
+          ),
+        };
+        set({
+          ...replaceActiveProject(freshState, updated, freshProject),
+          isDetectingBeats: false,
+        });
+        scheduleAutoSave(updated, set);
+        get().showToast(
+          res.beats.length > 0
+            ? `${res.beats.length} batidas detectadas (${res.bpm || '?'} BPM)`
+            : 'Nenhuma batida forte detectada',
+        );
+      } catch {
+        set({ isDetectingBeats: false });
+        get().showToast('Não foi possível analisar as batidas deste áudio');
+      }
+    },
+
+    toggleManualBeatAt: (audioClipId, playheadSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clip = (project.audioClips || []).find((a) => a.id === audioClipId);
+      if (!clip) return;
+      const dur = getAudioClipDuration(clip);
+      const local = playheadSec - clip.timelineStart;
+      if (local < 0 || local > dur) {
+        state.showToast('Posicione a agulha sobre a faixa de áudio');
+        return;
+      }
+      const sourceTime = Number((clip.trimStart + local).toFixed(3));
+      const existing = [...(clip.beats || [])];
+      const nearIdx = existing.findIndex((b) => Math.abs(b - sourceTime) < 0.12);
+      let added = false;
+      if (nearIdx !== -1) {
+        existing.splice(nearIdx, 1);
+      } else {
+        existing.push(sourceTime);
+        existing.sort((a, b) => a - b);
+        added = true;
+      }
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === audioClipId ? { ...a, beats: existing } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(added ? 'Batida marcada na agulha' : 'Batida removida');
+    },
+
+    clearAudioBeats: (audioClipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === audioClipId ? { ...a, beats: [], bpm: undefined } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Batidas limpas');
+    },
+
+    splitVideoOnAudioBeats: (audioClipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return 0;
+      const audio = (project.audioClips || []).find((a) => a.id === audioClipId);
+      if (!audio || !audio.beats || audio.beats.length === 0) {
+        state.showToast('Detecte ou marque batidas primeiro');
+        return 0;
+      }
+
+      const timelineTimes = audio.beats
+        .filter((b) => b >= audio.trimStart + 0.05 && b <= audio.trimEnd - 0.05)
+        .map((b) => audio.timelineStart + (b - audio.trimStart))
+        .sort((a, b) => a - b);
+
+      let workingClips = project.clips;
+      let cuts = 0;
+      for (const t of timelineTimes) {
+        const hit = findClipAtTime(workingClips, t);
+        if (!hit) continue;
+        const res = splitClipAtPlayhead(workingClips, hit.clip.id, t, () => makeId('clip'));
+        if (res) {
+          workingClips = res.clips;
+          cuts++;
+        }
+      }
+
+      if (cuts === 0) {
+        state.showToast('Nenhum corte novo pôde ser feito nas batidas');
+        return 0;
+      }
+
+      const updated: Project = { ...project, clips: workingClips };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(`${cuts} corte${cuts > 1 ? 's' : ''} criados nas batidas!`);
+      return cuts;
+    },
+
+    updateAudioDucking: (audioClipId, duckPatch, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === audioClipId
+            ? { ...a, ducking: { ...(a.ducking || createDefaultAudioDucking()), ...duckPatch } }
+            : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    upsertAudioVolumeKeyframe: (audioClipId, timeLocal, volume) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) => {
+          if (a.id !== audioClipId) return a;
+          const dur = getAudioClipDuration(a);
+          const clampedT = Math.max(0, Math.min(dur, Number(timeLocal.toFixed(2))));
+          const clampedV = Math.max(0, Math.min(2, Number(volume.toFixed(2))));
+          const list = [...(a.volumeKeyframes || [])];
+          const idx = list.findIndex((k) => Math.abs(k.time - clampedT) < 0.08);
+          const item: VolumeKeyframe = {
+            id: idx !== -1 ? list[idx].id : makeId('vkf'),
+            time: clampedT,
+            volume: clampedV,
+          };
+          if (idx !== -1) list[idx] = item;
+          else list.push(item);
+          list.sort((x, y) => x.time - y.time);
+          return { ...a, volumeKeyframes: list };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    deleteAudioVolumeKeyframe: (audioClipId, kfId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        audioClips: (project.audioClips || []).map((a) =>
+          a.id === audioClipId
+            ? { ...a, volumeKeyframes: (a.volumeKeyframes || []).filter((k) => k.id !== kfId) }
+            : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
       scheduleAutoSave(updated, set);
     },
 

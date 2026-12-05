@@ -1,15 +1,22 @@
 import React, { useRef } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
   ChevronLeft,
   Copy,
   Crop,
   Diamond,
+  Disc3,
   Gauge,
+  Layers,
   Music,
+  Palette,
   Ratio,
+  Rewind,
   Scissors,
   SlidersHorizontal,
+  Snowflake,
   Sparkles,
   Trash2,
   Type,
@@ -42,14 +49,19 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const selectClip = useEditorStore((s) => s.selectClip);
   const selectLayer = useEditorStore((s) => s.selectLayer);
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
+  const setMaskTarget = useEditorStore((s) => s.setMaskTarget);
   const splitAtTime = useEditorStore((s) => s.splitAtTime);
   const deleteSelectedClip = useEditorStore((s) => s.deleteSelectedClip);
   const duplicateSelectedClip = useEditorStore((s) => s.duplicateSelectedClip);
-  const setClipSpeed = useEditorStore((s) => s.setClipSpeed);
+  const toggleClipReversed = useEditorStore((s) => s.toggleClipReversed);
+  const insertFreezeFrameAt = useEditorStore((s) => s.insertFreezeFrameAt);
+  const reorderClips = useEditorStore((s) => s.reorderClips);
   const setClipVolume = useEditorStore((s) => s.setClipVolume);
   const setAspectRatio = useEditorStore((s) => s.setAspectRatio);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
+  const showToast = useEditorStore((s) => s.showToast);
 
+  const deleteOverlayClip = useEditorStore((s) => s.deleteOverlayClip);
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
   const splitSelectedAudioAtTime = useEditorStore((s) => s.splitSelectedAudioAtTime);
@@ -60,71 +72,12 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
   if (!project) return null;
-  const selectedClip = selectedClipId
-    ? project.clips.find((c) => c.id === selectedClipId) ?? null
-    : null;
+  const selectedClipIdx = selectedClipId
+    ? project.clips.findIndex((c) => c.id === selectedClipId)
+    : -1;
+  const selectedClip = selectedClipIdx >= 0 ? project.clips[selectedClipIdx] : null;
 
-  // Mini-drawers: Velocidade, Volume, Proporção
-  if (activeDrawer === 'speed' && selectedClip) {
-    return (
-      <div style={miniDrawerStyle}>
-        <div style={miniHeaderStyle}>
-          <span style={{ fontSize: 13, fontWeight: 700 }}>Velocidade</span>
-          <span className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: '#00E5DF' }}>
-            {selectedClip.speed.toFixed(2)}x
-          </span>
-          <button
-            type="button"
-            className="cc-icon-btn"
-            onClick={() => setActiveDrawer(null)}
-            aria-label="Concluir velocidade"
-          >
-            <Check size={20} color="#00E5DF" strokeWidth={2.7} />
-          </button>
-        </div>
-        <CapCutSlider
-          value={selectedClip.speed}
-          min={0.25}
-          max={4}
-          step={0.05}
-          defaultValue={1}
-          onCommitStart={() => {
-            beforeRef.current = structuredClone(project);
-          }}
-          onCommitEnd={() => {
-            if (beforeRef.current) {
-              commitHistorySnapshot(beforeRef.current);
-              beforeRef.current = null;
-            }
-          }}
-          onChange={(spd) => setClipSpeed(selectedClip.id, spd)}
-        />
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-          {[0.5, 1, 1.5, 2, 3].map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              onClick={() => setClipSpeed(selectedClip.id, preset, true)}
-              style={{
-                flex: 1,
-                background: Math.abs(selectedClip.speed - preset) < 0.02 ? '#00E5DF' : '#1e1e24',
-                color: Math.abs(selectedClip.speed - preset) < 0.02 ? '#000' : '#e5e7eb',
-                border: 'none',
-                borderRadius: 6,
-                padding: '6px 0',
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              {preset}x
-            </button>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
+  // Mini-drawers: Volume, Proporção
   if (activeDrawer === 'volume' && selectedClip) {
     const pct = Math.round(selectedClip.volume * 100);
     return (
@@ -215,11 +168,52 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     activeDrawer === 'animation' ||
     activeDrawer === 'keyframes' ||
     activeDrawer === 'crop' ||
+    activeDrawer === 'speed' ||
+    activeDrawer === 'mask' ||
+    activeDrawer === 'transition' ||
+    activeDrawer === 'overlay' ||
+    activeDrawer === 'canvas' ||
     activeDrawer === 'audio' ||
     activeDrawer === 'effects' ||
     activeDrawer === 'text'
   ) {
     return null;
+  }
+
+  // Contextual Bar: Selected Overlay (Sobreposição / PiP)
+  if (selectedLayer?.kind === 'overlay') {
+    return (
+      <div style={toolbarContainerStyle}>
+        <button type="button" onClick={() => selectLayer(null)} style={backBtnStyle}>
+          <ChevronLeft size={18} />
+        </button>
+        <div className="no-scrollbar" style={carouselStyle}>
+          <button type="button" onClick={() => setActiveDrawer('overlay')} style={toolBtnStyle}>
+            <Layers size={19} color="#38bdf8" />
+            <span style={{ fontSize: 10, color: '#7dd3fc', fontWeight: 600 }}>Mesclar / PiP</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMaskTarget('overlay');
+              setActiveDrawer('mask');
+            }}
+            style={toolBtnStyle}
+          >
+            <Disc3 size={19} color="#f43f5e" />
+            <span style={{ fontSize: 10, color: '#fda4af' }}>Máscara</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => deleteOverlayClip(selectedLayer.id)}
+            style={toolBtnStyle}
+          >
+            <Trash2 size={19} color="#ff453a" />
+            <span style={{ fontSize: 10, color: '#ff453a' }}>Excluir</span>
+          </button>
+        </div>
+      </div>
+    );
   }
 
   // Contextual Bar: Selected Adjustment/Effect Layer
@@ -237,6 +231,14 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           >
             <SlidersHorizontal size={19} color="#00E5DF" />
             <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 600 }}>Ajustar Cor</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer('mask', 'layer')}
+            style={toolBtnStyle}
+          >
+            <Disc3 size={19} color="#f43f5e" />
+            <span style={{ fontSize: 10, color: '#fda4af' }}>Máscara</span>
           </button>
           <button type="button" onClick={() => setActiveDrawer('effects')} style={toolBtnStyle}>
             <Sparkles size={19} color="#a855f7" />
@@ -265,7 +267,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         <div className="no-scrollbar" style={carouselStyle}>
           <button type="button" onClick={() => setActiveDrawer('audio')} style={toolBtnStyle}>
             <Volume2 size={19} color="#10b981" />
-            <span style={{ fontSize: 10, color: '#d1d5db' }}>Volume / Fade</span>
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Batidas / Duck</span>
           </button>
           <button
             type="button"
@@ -326,6 +328,13 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         },
       },
       {
+        id: 'speed',
+        label: selectedClip.speedRamp?.enabled ? 'Curva ⚡' : 'Velocidade',
+        icon: Gauge,
+        accent: selectedClip.speedRamp?.enabled ? '#00E5DF' : undefined,
+        onClick: () => setActiveDrawer('speed', 'clip'),
+      },
+      {
         id: 'keyframes',
         label: 'Zoom ◆',
         icon: Diamond,
@@ -333,6 +342,16 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         onClick: () => {
           playback.pause();
           setActiveDrawer('keyframes', 'clip');
+        },
+      },
+      {
+        id: 'mask',
+        label: 'Máscara',
+        icon: Disc3,
+        accent: selectedClip.mask?.type && selectedClip.mask.type !== 'none' ? '#f43f5e' : undefined,
+        onClick: () => {
+          playback.pause();
+          setActiveDrawer('mask', 'clip');
         },
       },
       {
@@ -360,11 +379,52 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         },
       },
       {
-        id: 'speed',
-        label: 'Velocidade',
-        icon: Gauge,
-        onClick: () => setActiveDrawer('speed', 'clip'),
+        id: 'freeze',
+        label: 'Congelar',
+        icon: Snowflake,
+        accent: '#38bdf8',
+        onClick: async () => {
+          playback.pause();
+          const captured = await playback.captureRawFrameBlob();
+          if (!captured) {
+            showToast('Aguarde o quadro carregar para congelar');
+            return;
+          }
+          await insertFreezeFrameAt(playback.getTime(), captured);
+        },
       },
+      {
+        id: 'reverse',
+        label: selectedClip.reversed ? 'Revertido' : 'Reverter',
+        icon: Rewind,
+        accent: selectedClip.reversed ? '#fbbf24' : undefined,
+        onClick: () => {
+          playback.pause();
+          toggleClipReversed(selectedClip.id);
+        },
+      },
+      ...(project.clips.length > 1
+        ? [
+            {
+              id: 'move-left',
+              label: 'Mover ◀',
+              icon: ArrowLeft,
+              onClick: () => {
+                if (selectedClipIdx > 0) reorderClips(selectedClipIdx, selectedClipIdx - 1);
+              },
+            },
+            {
+              id: 'move-right',
+              label: 'Mover ▶',
+              icon: ArrowRight,
+              onClick: () => {
+                if (selectedClipIdx < project.clips.length - 1) {
+                  reorderClips(selectedClipIdx, selectedClipIdx + 1);
+                }
+              },
+            },
+          ]
+        : []),
       {
         id: 'volume',
         label: 'Volume',
@@ -430,7 +490,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     );
   }
 
-  // Root Mode (CapCut Main Bottom Bar: Editar, Áudio, Legendas, Efeitos, Ajustar, Proporção)
+  // Root Mode (CapCut Main Bottom Bar)
   const rootTools = [
     {
       id: 'edit',
@@ -439,6 +499,12 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
       onClick: () => {
         if (project.clips[0]) selectClip(project.clips[0].id);
       },
+    },
+    {
+      id: 'overlay',
+      label: 'Sobrepor',
+      icon: Layers,
+      onClick: () => setActiveDrawer('overlay'),
     },
     {
       id: 'audio',
@@ -469,9 +535,20 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
       label: 'Ajustar',
       icon: SlidersHorizontal,
       onClick: () => {
-        // Creates or opens a trimmable color adjustment layer on the timeline
         addAdjustmentLayerAt(playback.getTime(), 'none', true);
       },
+    },
+    {
+      id: 'mask-global',
+      label: 'Máscara',
+      icon: Disc3,
+      onClick: () => setActiveDrawer('mask', 'global'),
+    },
+    {
+      id: 'canvas-bg',
+      label: 'Fundo',
+      icon: Palette,
+      onClick: () => setActiveDrawer('canvas'),
     },
     {
       id: 'aspect',
@@ -483,7 +560,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
 
   return (
     <div style={toolbarContainerStyle}>
-      <div className="no-scrollbar" style={{ ...carouselStyle, justifyContent: 'space-around' }}>
+      <div className="no-scrollbar" style={carouselStyle}>
         {rootTools.map((tool) => {
           const Icon = tool.icon;
           return (

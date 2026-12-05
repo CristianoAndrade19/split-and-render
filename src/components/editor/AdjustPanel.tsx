@@ -5,6 +5,7 @@ import {
   Check,
   CircleDot,
   Contrast,
+  Disc3,
   Droplet,
   Eye,
   Flame,
@@ -162,6 +163,20 @@ export const AdjustPanel: React.FC = () => {
           >
             <RotateCcw size={13} />
             <span>Redefinir</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer('mask', adjustTarget)}
+            style={{
+              ...topActionBtnStyle,
+              borderColor: 'rgba(244, 63, 94, 0.4)',
+              color: '#fda4af',
+            }}
+            title="Aplicar ajuste seletivo com máscara estilo Lightroom"
+          >
+            <Disc3 size={13} color="#f43f5e" />
+            <span>Máscara</span>
           </button>
         </div>
 

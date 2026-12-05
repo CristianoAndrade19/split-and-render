@@ -1,12 +1,23 @@
 import { HSL_CHANNELS, isCurvesModified } from '../../constants/adjustments';
-import type { ClipAdjustments, ClipCrop, EffectPresetId } from '../../types/editor';
+import type {
+  BlendModeType,
+  CanvasBackground,
+  ClipAdjustments,
+  ClipCrop,
+  EffectPresetId,
+  MaskConfig,
+  MaskShapeType,
+  TransitionType,
+} from '../../types/editor';
 import { buildCurvesRgbaLut } from '../math/curvesLut';
 import type { AnimationPose, KeyframeTransformState } from '../math/timelineOps';
 import {
   FULLSCREEN_VERTEX_SHADER,
+  OVERLAY_FRAGMENT_SHADER,
   PASS1_FRAGMENT_SHADER,
   PASS1_VERTEX_SHADER,
   PASS2_FRAGMENT_SHADER,
+  TRANSITION_FRAGMENT_SHADER,
 } from './shaders';
 
 function detectWebKitOrIOS(): boolean {
@@ -19,12 +30,27 @@ function detectWebKitOrIOS(): boolean {
   return isIOS || isSafari;
 }
 
+function hexToRgbNorm(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '').trim();
+  if (clean.length === 6) {
+    const n = parseInt(clean, 16);
+    if (!Number.isNaN(n)) {
+      return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    }
+  }
+  return [0, 0, 0];
+}
+
 export interface RenderFrameParams {
   source: TexImageSource;
   sourceWidth: number;
   sourceHeight: number;
   adjustments: ClipAdjustments;
   effectPreset?: EffectPresetId;
+  mask?: MaskConfig;
+  showMaskOverlay?: boolean;
+  canvasBackground?: CanvasBackground;
+  bgImageSource?: HTMLImageElement | null;
   bypassAdjustments?: boolean;
   rotation: 0 | 90 | 180 | 270;
   mirrorH: boolean;
@@ -36,6 +62,19 @@ export interface RenderFrameParams {
   timeSec: number;
 }
 
+export interface RenderOverlayParams {
+  source: TexImageSource;
+  sourceWidth: number;
+  sourceHeight: number;
+  x: number;
+  y: number;
+  scale: number;
+  rotationDeg: number;
+  opacity: number;
+  blendMode: BlendModeType;
+  mask?: MaskConfig;
+}
+
 const EFFECT_INDEX: Record<EffectPresetId, number> = {
   none: 0,
   'cinema-glow': 1,
@@ -43,6 +82,38 @@ const EFFECT_INDEX: Record<EffectPresetId, number> = {
   'rgb-glitch': 3,
   'blur-dream': 4,
   'noir-grain': 5,
+};
+
+const MASK_TYPE_INDEX: Record<MaskShapeType, number> = {
+  none: 0,
+  linear: 1,
+  radial: 2,
+  rect: 3,
+  split: 4,
+};
+
+const TRANSITION_INDEX: Record<TransitionType, number> = {
+  none: 0,
+  dissolve: 1,
+  'zoom-in': 2,
+  'zoom-out': 3,
+  'slide-left': 4,
+  'slide-right': 5,
+  'slide-up': 6,
+  'flash-black': 7,
+  'flash-white': 8,
+  glitch: 9,
+  spin: 10,
+};
+
+const BLEND_MODE_INDEX: Record<BlendModeType, number> = {
+  normal: 0,
+  screen: 1,
+  multiply: 2,
+  overlay: 3,
+  lighten: 4,
+  darken: 5,
+  'soft-light': 6,
 };
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
@@ -88,17 +159,30 @@ export class VideoRenderer {
 
   private pass1Program: WebGLProgram;
   private pass2Program: WebGLProgram;
+  private transitionProgram: WebGLProgram;
+  private overlayProgram: WebGLProgram;
 
   private videoTex: WebGLTexture;
   private curvesLutTex: WebGLTexture;
+  private bgImageTex: WebGLTexture;
+  private overlayTex: WebGLTexture;
+
   private fboPass1: WebGLFramebuffer;
   private texPass1: WebGLTexture;
+
+  // Screen-sized ping-pong FBOs for transitions & multi-layer overlays
+  private fboScreenA: WebGLFramebuffer;
+  private texScreenA: WebGLTexture;
+  private fboScreenB: WebGLFramebuffer;
+  private texScreenB: WebGLTexture;
+  private screenFboW = 0;
+  private screenFboH = 0;
 
   private fboWidth = 0;
   private fboHeight = 0;
   private lastCurvesSig = '';
+  private lastBgImageRef: HTMLImageElement | null = null;
 
-  // Pre-allocated 2D staging canvas: fixes iOS Safari Metal/ANGLE silent black video textures (HEVC/HDR/MOV)
   private useStagingCanvas: boolean;
   private maxFboDim: number;
   private stagingCanvas: HTMLCanvasElement | null = null;
@@ -106,6 +190,8 @@ export class VideoRenderer {
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
   private p2Locs: Record<string, WebGLUniformLocation | null> = {};
+  private trLocs: Record<string, WebGLUniformLocation | null> = {};
+  private ovLocs: Record<string, WebGLUniformLocation | null> = {};
 
   constructor(canvas: HTMLCanvasElement, options?: { isExport?: boolean }) {
     this.canvas = canvas;
@@ -127,6 +213,8 @@ export class VideoRenderer {
 
     this.pass1Program = createProgram(gl, PASS1_VERTEX_SHADER, PASS1_FRAGMENT_SHADER);
     this.pass2Program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, PASS2_FRAGMENT_SHADER);
+    this.transitionProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, TRANSITION_FRAGMENT_SHADER);
+    this.overlayProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER);
 
     const quadData = new Float32Array([
       -1, -1, 0, 0,
@@ -151,14 +239,24 @@ export class VideoRenderer {
 
     this.videoTex = this.createLinearTexture();
     this.curvesLutTex = this.createLinearTexture();
+    this.bgImageTex = this.createLinearTexture();
+    this.overlayTex = this.createLinearTexture();
     this.texPass1 = this.createLinearTexture();
+    this.texScreenA = this.createLinearTexture();
+    this.texScreenB = this.createLinearTexture();
 
-    const fbo = gl.createFramebuffer();
-    if (!fbo) throw new Error('Falha ao criar Framebuffer WebGL2.');
-    this.fboPass1 = fbo;
+    this.fboPass1 = this.createFbo();
+    this.fboScreenA = this.createFbo();
+    this.fboScreenB = this.createFbo();
 
     this.cacheUniformLocations();
     this.initIdentityCurves();
+  }
+
+  private createFbo(): WebGLFramebuffer {
+    const fbo = this.gl.createFramebuffer();
+    if (!fbo) throw new Error('Falha ao criar Framebuffer WebGL2.');
+    return fbo;
   }
 
   private createLinearTexture(): WebGLTexture {
@@ -194,6 +292,14 @@ export class VideoRenderer {
       'u_wheelMidtones',
       'u_wheelHighlights',
       'u_wheelGlobal',
+      'u_maskType',
+      'u_maskCenter',
+      'u_maskSize',
+      'u_maskAngle',
+      'u_maskFeather',
+      'u_maskInvert',
+      'u_maskMode',
+      'u_maskShowOverlay',
     ];
     for (const name of p1Names) {
       this.p1Locs[name] = gl.getUniformLocation(this.pass1Program, name);
@@ -204,6 +310,7 @@ export class VideoRenderer {
 
     const p2Names = [
       'u_pass1Tex',
+      'u_bgImageTex',
       'u_texelSize',
       'u_bypassAdjust',
       'u_videoAspect',
@@ -212,6 +319,12 @@ export class VideoRenderer {
       'u_mirrorH',
       'u_mirrorV',
       'u_scaleMode',
+      'u_bgMode',
+      'u_bgColor1',
+      'u_bgColor2',
+      'u_bgGradAngle',
+      'u_bgBlur',
+      'u_bgImageAspect',
       'u_cropRect',
       'u_fineRotRad',
       'u_kfZoom',
@@ -232,6 +345,31 @@ export class VideoRenderer {
     ];
     for (const name of p2Names) {
       this.p2Locs[name] = gl.getUniformLocation(this.pass2Program, name);
+    }
+
+    for (const name of ['u_texA', 'u_texB', 'u_transType', 'u_progress']) {
+      this.trLocs[name] = gl.getUniformLocation(this.transitionProgram, name);
+    }
+
+    const ovNames = [
+      'u_baseTex',
+      'u_overlayTex',
+      'u_canvasAspect',
+      'u_overlayAspect',
+      'u_ovCenter',
+      'u_ovScale',
+      'u_ovRotRad',
+      'u_ovOpacity',
+      'u_blendMode',
+      'u_ovMaskType',
+      'u_ovMaskCenter',
+      'u_ovMaskSize',
+      'u_ovMaskAngle',
+      'u_ovMaskFeather',
+      'u_ovMaskInvert',
+    ];
+    for (const name of ovNames) {
+      this.ovLocs[name] = gl.getUniformLocation(this.overlayProgram, name);
     }
   }
 
@@ -260,6 +398,24 @@ export class VideoRenderer {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texPass1, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private ensureScreenFbosSize(width: number, height: number) {
+    if (this.screenFboW === width && this.screenFboH === height) return;
+    const gl = this.gl;
+    this.screenFboW = width;
+    this.screenFboH = height;
+
+    for (const [fbo, tex] of [
+      [this.fboScreenA, this.texScreenA],
+      [this.fboScreenB, this.texScreenB],
+    ] as const) {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
@@ -292,21 +448,25 @@ export class VideoRenderer {
     return this.stagingCanvas;
   }
 
-  private uploadSourceTexture(source: TexImageSource, fboW: number, fboH: number) {
+  private uploadTexSafe(
+    textureUnit: number,
+    tex: WebGLTexture,
+    source: TexImageSource,
+    w: number,
+    h: number,
+  ) {
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
-    // Keep UNPACK_FLIP_Y_WEBGL false (Y flip is handled in PASS1_VERTEX_SHADER)
+    gl.activeTexture(textureUnit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
 
     const isVideoEl =
       typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
 
-    // On iOS / Safari, always blit video via 2D canvas first so Metal/HEVC/HDR CVPixelBuffers never upload black
     if (isVideoEl && this.useStagingCanvas) {
-      const stage = this.ensureStagingCanvas(fboW, fboH);
+      const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
-        this.stagingCtx.drawImage(source, 0, 0, fboW, fboH);
+        this.stagingCtx.drawImage(source, 0, 0, w, h);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
         return;
       }
@@ -315,9 +475,9 @@ export class VideoRenderer {
     try {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     } catch {
-      const stage = this.ensureStagingCanvas(fboW, fboH);
+      const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
-        this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, fboW, fboH);
+        this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, w, h);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, stage);
       }
     }
@@ -331,7 +491,10 @@ export class VideoRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
 
-  public renderFrame(params: RenderFrameParams) {
+  /**
+   * Renders a single clip (Pass 1 + Pass 2) to either a target FBO or the default screen framebuffer.
+   */
+  private renderClipToTarget(params: RenderFrameParams, targetFbo: WebGLFramebuffer | null) {
     const gl = this.gl;
     const {
       source,
@@ -339,6 +502,10 @@ export class VideoRenderer {
       sourceHeight,
       adjustments,
       effectPreset = 'none',
+      mask,
+      showMaskOverlay = false,
+      canvasBackground,
+      bgImageSource,
       bypassAdjustments = false,
       rotation,
       mirrorH,
@@ -350,22 +517,16 @@ export class VideoRenderer {
       timeSec,
     } = params;
 
-    if (sourceWidth <= 0 || sourceHeight <= 0 || this.canvas.width <= 0 || this.canvas.height <= 0) {
-      this.clearBlack();
-      return;
-    }
-
     const maxDim = Math.max(sourceWidth, sourceHeight);
     const fboScale = maxDim > this.maxFboDim ? this.maxFboDim / maxDim : 1;
     const fboW = Math.max(2, Math.round(sourceWidth * fboScale) & ~1);
     const fboH = Math.max(2, Math.round(sourceHeight * fboScale) & ~1);
     this.ensurePass1FboSize(fboW, fboH);
 
-    this.uploadSourceTexture(source, fboW, fboH);
-
+    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH);
     const hasCurves = !bypassAdjustments && this.uploadCurvesIfNeeded(adjustments);
 
-    // ---- PASS 1: Color grading, Lighting, Curves, Color Wheels, HSL ----
+    // ---- PASS 1: Color Grading + Lightroom Selective Mask ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
@@ -410,11 +571,21 @@ export class VideoRenderer {
     );
     gl.uniform3f(this.p1Locs.u_wheelGlobal, cw.global.x, cw.global.y, cw.global.luma / 50);
 
+    const maskTypeIdx = mask ? MASK_TYPE_INDEX[mask.type] ?? 0 : 0;
+    gl.uniform1i(this.p1Locs.u_maskType, maskTypeIdx);
+    gl.uniform2f(this.p1Locs.u_maskCenter, mask?.x ?? 0.5, mask?.y ?? 0.5);
+    gl.uniform2f(this.p1Locs.u_maskSize, mask?.width ?? 0.35, mask?.height ?? 0.35);
+    gl.uniform1f(this.p1Locs.u_maskAngle, ((mask?.angleDeg ?? 0) * Math.PI) / 180);
+    gl.uniform1f(this.p1Locs.u_maskFeather, (mask?.feather ?? 25) / 100);
+    gl.uniform1i(this.p1Locs.u_maskInvert, mask?.invert ? 1 : 0);
+    gl.uniform1i(this.p1Locs.u_maskMode, mask?.mode === 'cutout' ? 1 : 0);
+    gl.uniform1i(this.p1Locs.u_maskShowOverlay, showMaskOverlay ? 1 : 0);
+
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // ---- PASS 2: Crop, Rotation, Keyframe Zoom/Pan, Animations, Effects, Details ----
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // ---- PASS 2: Canvas Background, Crop, Rotation, Keyframe Zoom/Pan, Effects ----
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(this.pass2Program);
 
@@ -422,6 +593,44 @@ export class VideoRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.texPass1);
     gl.uniform1i(this.p2Locs.u_pass1Tex, 0);
     gl.uniform2f(this.p2Locs.u_texelSize, 1 / fboW, 1 / fboH);
+
+    // Canvas Background uniforms
+    let bgModeInt = 0;
+    let c1: [number, number, number] = [0, 0, 0];
+    let c2: [number, number, number] = [0, 0, 0];
+    let bgImgAspect = 1;
+    if (canvasBackground) {
+      if (canvasBackground.mode === 'color') {
+        bgModeInt = 0;
+        c1 = hexToRgbNorm(canvasBackground.color);
+      } else if (canvasBackground.mode === 'gradient') {
+        bgModeInt = 1;
+        c1 = hexToRgbNorm(canvasBackground.color);
+        c2 = hexToRgbNorm(canvasBackground.gradientColor2);
+      } else if (canvasBackground.mode === 'blur') {
+        bgModeInt = 2;
+      } else if (canvasBackground.mode === 'image' && bgImageSource && bgImageSource.complete && bgImageSource.naturalWidth > 0) {
+        bgModeInt = 3;
+        bgImgAspect = bgImageSource.naturalWidth / bgImageSource.naturalHeight;
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.bgImageTex);
+        if (this.lastBgImageRef !== bgImageSource) {
+          this.lastBgImageRef = bgImageSource;
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bgImageSource);
+        }
+      }
+    }
+    gl.uniform1i(this.p2Locs.u_bgImageTex, 2);
+    gl.uniform1i(this.p2Locs.u_bgMode, bgModeInt);
+    gl.uniform3f(this.p2Locs.u_bgColor1, c1[0], c1[1], c1[2]);
+    gl.uniform3f(this.p2Locs.u_bgColor2, c2[0], c2[1], c2[2]);
+    gl.uniform1f(
+      this.p2Locs.u_bgGradAngle,
+      ((canvasBackground?.gradientAngleDeg ?? 135) * Math.PI) / 180,
+    );
+    gl.uniform1f(this.p2Locs.u_bgBlur, (canvasBackground?.blurStrength ?? 65) / 100);
+    gl.uniform1f(this.p2Locs.u_bgImageAspect, bgImgAspect);
 
     gl.uniform1i(this.p2Locs.u_bypassAdjust, bypassAdjustments ? 1 : 0);
     gl.uniform1f(this.p2Locs.u_videoAspect, sourceWidth / sourceHeight);
@@ -465,7 +674,160 @@ export class VideoRenderer {
     gl.uniform1f(this.p2Locs.u_time, timeSec);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /**
+   * Composites active PiP overlays onto the base texture in fboA, ending on the screen framebuffer.
+   */
+  private compositeOverlays(
+    overlays: RenderOverlayParams[],
+    initialBaseTex: WebGLTexture,
+    startPingPongOnB: boolean,
+  ) {
+    const gl = this.gl;
+    let currentBaseTex = initialBaseTex;
+    let writeToB = startPingPongOnB;
+
+    gl.useProgram(this.overlayProgram);
+    gl.bindVertexArray(this.vao);
+
+    for (let i = 0; i < overlays.length; i++) {
+      const ov = overlays[i];
+      if (ov.sourceWidth <= 0 || ov.sourceHeight <= 0 || ov.opacity <= 0.005) continue;
+
+      const isLast = i === overlays.length - 1;
+      const targetFbo = isLast ? null : writeToB ? this.fboScreenB : this.fboScreenA;
+      const nextBaseTex = writeToB ? this.texScreenB : this.texScreenA;
+
+      const maxDim = Math.max(ov.sourceWidth, ov.sourceHeight);
+      const ovScale = maxDim > this.maxFboDim ? this.maxFboDim / maxDim : 1;
+      const ow = Math.max(2, Math.round(ov.sourceWidth * ovScale) & ~1);
+      const oh = Math.max(2, Math.round(ov.sourceHeight * ovScale) & ~1);
+
+      this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, currentBaseTex);
+      gl.uniform1i(this.ovLocs.u_baseTex, 0);
+      gl.uniform1i(this.ovLocs.u_overlayTex, 1);
+
+      gl.uniform1f(this.ovLocs.u_canvasAspect, this.canvas.width / this.canvas.height);
+      gl.uniform1f(this.ovLocs.u_overlayAspect, ov.sourceWidth / ov.sourceHeight);
+      gl.uniform2f(this.ovLocs.u_ovCenter, ov.x, ov.y);
+      gl.uniform1f(this.ovLocs.u_ovScale, ov.scale);
+      gl.uniform1f(this.ovLocs.u_ovRotRad, (ov.rotationDeg * Math.PI) / 180);
+      gl.uniform1f(this.ovLocs.u_ovOpacity, ov.opacity);
+      gl.uniform1i(this.ovLocs.u_blendMode, BLEND_MODE_INDEX[ov.blendMode] ?? 0);
+
+      const m = ov.mask;
+      gl.uniform1i(this.ovLocs.u_ovMaskType, m ? MASK_TYPE_INDEX[m.type] ?? 0 : 0);
+      gl.uniform2f(this.ovLocs.u_ovMaskCenter, m?.x ?? 0.5, m?.y ?? 0.5);
+      gl.uniform2f(this.ovLocs.u_ovMaskSize, m?.width ?? 0.4, m?.height ?? 0.4);
+      gl.uniform1f(this.ovLocs.u_ovMaskAngle, ((m?.angleDeg ?? 0) * Math.PI) / 180);
+      gl.uniform1f(this.ovLocs.u_ovMaskFeather, (m?.feather ?? 15) / 100);
+      gl.uniform1i(this.ovLocs.u_ovMaskInvert, m?.invert ? 1 : 0);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      currentBaseTex = nextBaseTex;
+      writeToB = !writeToB;
+    }
+
     gl.bindVertexArray(null);
+  }
+
+  public renderFrame(params: RenderFrameParams, overlays: RenderOverlayParams[] = []) {
+    const gl = this.gl;
+    if (
+      params.sourceWidth <= 0 ||
+      params.sourceHeight <= 0 ||
+      this.canvas.width <= 0 ||
+      this.canvas.height <= 0
+    ) {
+      this.clearBlack();
+      return;
+    }
+
+    const activeOverlays = overlays.filter(
+      (o) => o.sourceWidth > 0 && o.sourceHeight > 0 && o.opacity > 0.005,
+    );
+
+    if (activeOverlays.length === 0) {
+      this.renderClipToTarget(params, null);
+      gl.bindVertexArray(null);
+      gl.flush();
+      return;
+    }
+
+    this.ensureScreenFbosSize(this.canvas.width, this.canvas.height);
+    this.renderClipToTarget(params, this.fboScreenA);
+    this.compositeOverlays(activeOverlays, this.texScreenA, true);
+    gl.flush();
+  }
+
+  /**
+   * Renders a GPU transition between two fully-graded clips (outgoing A -> incoming B) + any active overlays!
+   */
+  public renderTransitionFrame(
+    paramsA: RenderFrameParams,
+    paramsB: RenderFrameParams,
+    transitionType: TransitionType,
+    progress: number,
+    overlays: RenderOverlayParams[] = [],
+  ) {
+    const gl = this.gl;
+    if (this.canvas.width <= 0 || this.canvas.height <= 0) {
+      this.clearBlack();
+      return;
+    }
+
+    this.ensureScreenFbosSize(this.canvas.width, this.canvas.height);
+    this.renderClipToTarget(paramsA, this.fboScreenA);
+    this.renderClipToTarget(paramsB, this.fboScreenB);
+
+    const activeOverlays = overlays.filter(
+      (o) => o.sourceWidth > 0 && o.sourceHeight > 0 && o.opacity > 0.005,
+    );
+
+    // If overlays exist, write transition result into fboPass1 resized to screen? Even cleaner: draw transition to screen when no overlays, or copy to fboPass1 if overlays exist
+    if (activeOverlays.length === 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.useProgram(this.transitionProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texScreenA);
+      gl.uniform1i(this.trLocs.u_texA, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.texScreenB);
+      gl.uniform1i(this.trLocs.u_texB, 1);
+      gl.uniform1i(this.trLocs.u_transType, TRANSITION_INDEX[transitionType] ?? 1);
+      gl.uniform1f(this.trLocs.u_progress, progress);
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
+      gl.flush();
+      return;
+    }
+
+    // With overlays: render transition into fboPass1 (sized to canvas), then composite overlays on top
+    this.ensurePass1FboSize(this.canvas.width, this.canvas.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.useProgram(this.transitionProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texScreenA);
+    gl.uniform1i(this.trLocs.u_texA, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.texScreenB);
+    gl.uniform1i(this.trLocs.u_texB, 1);
+    gl.uniform1i(this.trLocs.u_transType, TRANSITION_INDEX[transitionType] ?? 1);
+    gl.uniform1f(this.trLocs.u_progress, progress);
+    gl.bindVertexArray(this.vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    this.compositeOverlays(activeOverlays, this.texPass1, false);
     gl.flush();
   }
 
@@ -475,9 +837,17 @@ export class VideoRenderer {
     gl.deleteBuffer(this.vbo);
     gl.deleteTexture(this.videoTex);
     gl.deleteTexture(this.curvesLutTex);
+    gl.deleteTexture(this.bgImageTex);
+    gl.deleteTexture(this.overlayTex);
     gl.deleteTexture(this.texPass1);
+    gl.deleteTexture(this.texScreenA);
+    gl.deleteTexture(this.texScreenB);
     gl.deleteFramebuffer(this.fboPass1);
+    gl.deleteFramebuffer(this.fboScreenA);
+    gl.deleteFramebuffer(this.fboScreenB);
     gl.deleteProgram(this.pass1Program);
     gl.deleteProgram(this.pass2Program);
+    gl.deleteProgram(this.transitionProgram);
+    gl.deleteProgram(this.overlayProgram);
   }
 }

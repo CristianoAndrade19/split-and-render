@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Film,
+  GripVertical,
+  Layers,
   Music,
   Plus,
+  Snowflake,
   Sparkles,
   Type,
   Volume2,
@@ -13,6 +16,7 @@ import {
 import {
   getAudioClipDuration,
   getClipDuration,
+  getOverlayClipDuration,
   getTotalProjectDuration,
   getTotalTimelineDuration,
 } from '../../engine/math/timelineOps';
@@ -33,6 +37,30 @@ type ActiveDragOp =
       startX: number;
       initTrimStart: number;
       initTrimEnd: number;
+      beforeSnapshot: Project;
+    }
+  | {
+      kind: 'video-reorder';
+      clipId: string;
+      fromIndex: number;
+      startX: number;
+    }
+  | {
+      kind: 'overlay-trim';
+      clipId: string;
+      edge: 'start' | 'end';
+      startX: number;
+      initStart: number;
+      initTrimStart: number;
+      initTrimEnd: number;
+      beforeSnapshot: Project;
+    }
+  | {
+      kind: 'overlay-move';
+      clipId: string;
+      startX: number;
+      initStart: number;
+      moved: boolean;
       beforeSnapshot: Project;
     }
   | {
@@ -98,6 +126,10 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const selectLayer = useEditorStore((s) => s.selectLayer);
   const setPxPerSec = useEditorStore((s) => s.setPxPerSec);
   const trimClipAbsolute = useEditorStore((s) => s.trimClipAbsolute);
+  const reorderClips = useEditorStore((s) => s.reorderClips);
+  const openTransitionForClip = useEditorStore((s) => s.openTransitionForClip);
+  const trimOverlayClipAbsolute = useEditorStore((s) => s.trimOverlayClipAbsolute);
+  const moveOverlayClipAbsolute = useEditorStore((s) => s.moveOverlayClipAbsolute);
   const trimAdjustmentClipAbsolute = useEditorStore((s) => s.trimAdjustmentClipAbsolute);
   const moveAdjustmentClipAbsolute = useEditorStore((s) => s.moveAdjustmentClipAbsolute);
   const trimAudioClipAbsolute = useEditorStore((s) => s.trimAudioClipAbsolute);
@@ -114,6 +146,12 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [currentTime, setCurrentTime] = useState(playback.getTime());
   const [containerWidth, setContainerWidth] = useState(390);
+  const [reorderDrag, setReorderDrag] = useState<{
+    clipId: string;
+    fromIndex: number;
+    toIndex: number;
+    deltaX: number;
+  } | null>(null);
 
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const panStateRef = useRef<{
@@ -265,6 +303,42 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       case 'video-trim':
         trimClipAbsolute(op.clipId, op.edge, op.initTrimStart, op.initTrimEnd, totalDeltaSec);
         break;
+      case 'video-reorder': {
+        const clip = project.clips[op.fromIndex];
+        if (!clip) break;
+        const origCenterPx = (clip.timelineStart + getClipDuration(clip) * 0.5) * pxPerSec;
+        const draggedCenterPx = origCenterPx + totalDx;
+        let targetIdx = project.clips.length - 1;
+        for (let i = 0; i < project.clips.length; i++) {
+          const c = project.clips[i];
+          const mid = (c.timelineStart + getClipDuration(c) * 0.5) * pxPerSec;
+          if (draggedCenterPx < mid) {
+            targetIdx = i;
+            break;
+          }
+        }
+        setReorderDrag({
+          clipId: op.clipId,
+          fromIndex: op.fromIndex,
+          toIndex: targetIdx,
+          deltaX: totalDx,
+        });
+        break;
+      }
+      case 'overlay-trim':
+        trimOverlayClipAbsolute(
+          op.clipId,
+          op.edge,
+          op.initStart,
+          op.initTrimStart,
+          op.initTrimEnd,
+          totalDeltaSec,
+        );
+        break;
+      case 'overlay-move':
+        if (Math.abs(totalDx) > 4) op.moved = true;
+        if (op.moved) moveOverlayClipAbsolute(op.clipId, op.initStart, totalDeltaSec);
+        break;
       case 'adj-trim':
         trimAdjustmentClipAbsolute(
           op.clipId,
@@ -306,8 +380,17 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     const op = dragOpRef.current;
     if (!op) return;
     e.stopPropagation();
+    if (op.kind === 'video-reorder') {
+      if (reorderDrag && reorderDrag.toIndex !== reorderDrag.fromIndex) {
+        reorderClips(reorderDrag.fromIndex, reorderDrag.toIndex);
+      }
+      setReorderDrag(null);
+      dragOpRef.current = null;
+      return;
+    }
     if (
       op.kind === 'video-trim' ||
+      op.kind === 'overlay-trim' ||
       op.kind === 'adj-trim' ||
       op.kind === 'audio-trim' ||
       op.kind === 'text-trim' ||
@@ -318,6 +401,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     dragOpRef.current = null;
   };
 
+  const overlayClips = project.overlayClips || [];
   const adjClips = project.adjustmentClips || [];
   const audioClips = project.audioClips || [];
   const textClips = project.textClips || [];
@@ -472,12 +556,13 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </button>
 
           <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 52 }}>
-            {project.clips.map((clip) => {
+            {project.clips.map((clip, clipIdx) => {
               const dur = getClipDuration(clip);
               const left = clip.timelineStart * pxPerSec;
               const width = Math.max(26, dur * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'video' && selectedLayer.id === clip.id;
+              const isDraggingThis = reorderDrag?.clipId === clip.id;
               const asset = mediaMap[clip.mediaId];
               const thumbs = asset?.thumbnails ?? [];
               const thumbCount = Math.max(1, Math.ceil(width / 42));
@@ -496,8 +581,14 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   key={clip.id}
                   data-clip-id={clip.id}
                   data-testid={`timeline-clip-${clip.id}`}
-                  className={`cc-clip-block ${isSelected ? 'selected' : ''}`}
-                  style={{ left, width }}
+                  className={`cc-clip-block ${isSelected ? 'selected' : ''} ${isDraggingThis ? 'dragging' : ''}`}
+                  style={{
+                    left,
+                    width,
+                    transform: isDraggingThis
+                      ? `translateX(${reorderDrag.deltaX}px) translateY(-3px)`
+                      : undefined,
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     selectClip(clip.id);
@@ -595,24 +686,77 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     />
                   ))}
 
-                  {/* Duration Badge */}
+                  {/* Duration + Feature Badges */}
                   <div
                     className="tabular-nums"
                     style={{
                       position: 'absolute',
                       top: 3,
                       left: 5,
-                      background: 'rgba(0,0,0,0.68)',
+                      background: 'rgba(0,0,0,0.72)',
                       color: '#ffffff',
                       fontSize: 9,
                       fontWeight: 600,
                       padding: '1px 5px',
                       borderRadius: 4,
                       pointerEvents: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
                     }}
                   >
-                    {dur.toFixed(1)}s{clip.speed !== 1 ? ` · ${clip.speed}x` : ''}
+                    {clip.isFreezeFrame && <Snowflake size={9} color="#38bdf8" />}
+                    <span>
+                      {dur.toFixed(1)}s
+                      {clip.speedRamp?.enabled
+                        ? ' · Curva'
+                        : clip.speed !== 1
+                          ? ` · ${clip.speed}x`
+                          : ''}
+                    </span>
+                    {clip.reversed && (
+                      <span style={{ color: '#fbbf24', fontWeight: 800 }}>REV</span>
+                    )}
+                    {clip.mask?.type && clip.mask.type !== 'none' && (
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          background: '#f43f5e',
+                          display: 'inline-block',
+                        }}
+                      />
+                    )}
                   </div>
+
+                  {/* Drag-to-Reorder Handle on selected video clip when 2+ clips exist */}
+                  {isSelected && project.clips.length > 1 && (
+                    <div
+                      data-layer-drag="true"
+                      className="cc-reorder-grip"
+                      title="Arraste horizontalmente para reordenar o clipe"
+                      onPointerDown={(e) => {
+                        beginDragOp(e, {
+                          kind: 'video-reorder',
+                          clipId: clip.id,
+                          fromIndex: clipIdx,
+                          startX: e.clientX,
+                        });
+                        setReorderDrag({
+                          clipId: clip.id,
+                          fromIndex: clipIdx,
+                          toIndex: clipIdx,
+                          deltaX: 0,
+                        });
+                      }}
+                      onPointerMove={moveDragOp}
+                      onPointerUp={endDragOp}
+                      onPointerCancel={endDragOp}
+                    >
+                      <GripVertical size={12} />
+                    </div>
+                  )}
 
                   {/* Draggable White Trim Handles */}
                   {isSelected && (
@@ -665,6 +809,69 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               );
             })}
 
+            {/* Drop Indicator Line while dragging to reorder */}
+            {reorderDrag && reorderDrag.toIndex !== reorderDrag.fromIndex && (() => {
+              const targetClip = project.clips[reorderDrag.toIndex];
+              if (!targetClip) return null;
+              const dropX =
+                reorderDrag.toIndex > reorderDrag.fromIndex
+                  ? (targetClip.timelineStart + getClipDuration(targetClip)) * pxPerSec
+                  : targetClip.timelineStart * pxPerSec;
+              return (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: dropX - 1.5,
+                    top: -4,
+                    height: 60,
+                    width: 3,
+                    borderRadius: 2,
+                    background: '#00E5DF',
+                    boxShadow: '0 0 12px rgba(0, 229, 223, 0.9)',
+                    zIndex: 45,
+                    pointerEvents: 'none',
+                  }}
+                />
+              );
+            })()}
+
+            {/* Transition [|] Nodes between consecutive video clips */}
+            {!reorderDrag &&
+              project.clips.slice(0, -1).map((clip) => {
+                const boundaryX = (clip.timelineStart + getClipDuration(clip)) * pxPerSec;
+                const hasTransition =
+                  !!clip.transitionOut && clip.transitionOut.type !== 'none';
+                return (
+                  <button
+                    key={`tr_${clip.id}`}
+                    type="button"
+                    data-testid={`transition-node-${clip.id}`}
+                    className={`cc-transition-node ${hasTransition ? 'active' : ''}`}
+                    style={{ left: boundaryX }}
+                    title={
+                      hasTransition
+                        ? `Transição: ${clip.transitionOut!.type} (${clip.transitionOut!.duration.toFixed(1)}s)`
+                        : 'Adicionar transição entre cortes'
+                    }
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openTransitionForClip(clip.id);
+                    }}
+                  >
+                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                      <path
+                        d="M5 1V9M2 3L8 7M8 3L2 7"
+                        stroke="currentColor"
+                        strokeWidth={hasTransition ? '1.6' : '1.4'}
+                        strokeLinecap="round"
+                        opacity={hasTransition ? 1 : 0.7}
+                      />
+                    </svg>
+                  </button>
+                );
+              })}
+
             {/* Add More Video (+) Button */}
             <button
               type="button"
@@ -693,7 +900,129 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 2: EFFECTS & COLOR ADJUSTMENTS TRACK */}
+        {/* LAYER 2: OVERLAY / PICTURE-IN-PICTURE TRACK (SOBREPOSIÇÃO) */}
+        <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setActiveDrawer('overlay')}
+            style={layerPillStyle('#38bdf8')}
+            title="Adicionar ou editar Sobreposição (PiP)"
+          >
+            <Layers size={11} />
+            <span>Sobrepor</span>
+          </button>
+
+          <div style={{ position: 'absolute', left: trackLeftPx, top: 0, height: 28 }}>
+            {overlayClips.map((ov) => {
+              const dur = getOverlayClipDuration(ov);
+              const left = ov.timelineStart * pxPerSec;
+              const width = Math.max(28, dur * pxPerSec);
+              const isSelected =
+                selectedLayer?.kind === 'overlay' && selectedLayer.id === ov.id;
+              const thumb = mediaMap[ov.mediaId]?.thumbnails?.[0];
+              return (
+                <div
+                  key={ov.id}
+                  data-clip-id={ov.id}
+                  data-layer-drag="true"
+                  className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
+                  style={{
+                    left,
+                    width,
+                    background: 'rgba(56, 189, 248, 0.28)',
+                    border: '1px solid rgba(56, 189, 248, 0.78)',
+                    color: '#e0f2fe',
+                    gap: 5,
+                  }}
+                  onPointerDown={(e) => {
+                    selectLayer({ kind: 'overlay', id: ov.id });
+                    beginDragOp(e, {
+                      kind: 'overlay-move',
+                      clipId: ov.id,
+                      startX: e.clientX,
+                      initStart: ov.timelineStart,
+                      moved: false,
+                      beforeSnapshot: structuredClone(project),
+                    });
+                  }}
+                  onPointerMove={moveDragOp}
+                  onPointerUp={endDragOp}
+                  onPointerCancel={endDragOp}
+                >
+                  {thumb && (
+                    <img
+                      src={thumb}
+                      alt=""
+                      draggable={false}
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 3,
+                        objectFit: 'cover',
+                        flexShrink: 0,
+                        pointerEvents: 'none',
+                      }}
+                    />
+                  )}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {ov.name}
+                    {ov.blendMode !== 'normal' ? ` · ${ov.blendMode}` : ''}
+                  </span>
+
+                  {isSelected && (
+                    <>
+                      <div
+                        data-trim-handle="true"
+                        className="cc-trim-handle compact left"
+                        onPointerDown={(e) =>
+                          beginDragOp(e, {
+                            kind: 'overlay-trim',
+                            clipId: ov.id,
+                            edge: 'start',
+                            startX: e.clientX,
+                            initStart: ov.timelineStart,
+                            initTrimStart: ov.trimStart,
+                            initTrimEnd: ov.trimEnd,
+                            beforeSnapshot: structuredClone(project),
+                          })
+                        }
+                        onPointerMove={moveDragOp}
+                        onPointerUp={endDragOp}
+                        onPointerCancel={endDragOp}
+                      >
+                        <div className="cc-trim-handle-bar" />
+                      </div>
+                      <div
+                        data-trim-handle="true"
+                        className="cc-trim-handle compact right"
+                        onPointerDown={(e) =>
+                          beginDragOp(e, {
+                            kind: 'overlay-trim',
+                            clipId: ov.id,
+                            edge: 'end',
+                            startX: e.clientX,
+                            initStart: ov.timelineStart,
+                            initTrimStart: ov.trimStart,
+                            initTrimEnd: ov.trimEnd,
+                            beforeSnapshot: structuredClone(project),
+                          })
+                        }
+                        onPointerMove={moveDragOp}
+                        onPointerUp={endDragOp}
+                        onPointerCancel={endDragOp}
+                      >
+                        <div className="cc-trim-handle-bar" />
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* LAYER 3: EFFECTS & COLOR ADJUSTMENTS TRACK */}
         <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
           <button
             type="button"
@@ -873,9 +1202,79 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     </div>
                   )}
 
-                  <span style={{ position: 'relative', zIndex: 2, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    ♪ {aud.name}
+                  <span
+                    style={{
+                      position: 'relative',
+                      zIndex: 2,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                  >
+                    <span>♪ {aud.name}</span>
+                    {aud.ducking?.enabled && (
+                      <span
+                        style={{
+                          fontSize: 8,
+                          fontWeight: 800,
+                          background: 'rgba(0,229,223,0.9)',
+                          color: '#000',
+                          borderRadius: 3,
+                          padding: '0 3px',
+                        }}
+                      >
+                        DUCK
+                      </span>
+                    )}
+                    {aud.bpm ? (
+                      <span style={{ fontSize: 8, color: '#facc15', fontWeight: 700 }}>
+                        {aud.bpm}BPM
+                      </span>
+                    ) : null}
                   </span>
+
+                  {/* Beat Marker Dots (Yellow CapCut Beats) */}
+                  {(aud.beats || [])
+                    .filter((b) => b >= aud.trimStart && b <= aud.trimEnd)
+                    .map((b, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          position: 'absolute',
+                          left: Math.max(2, Math.min(width - 2, (b - aud.trimStart) * pxPerSec)),
+                          bottom: 2,
+                          width: 5,
+                          height: 5,
+                          borderRadius: '50%',
+                          background: '#facc15',
+                          boxShadow: '0 0 4px rgba(250, 204, 21, 0.9)',
+                          transform: 'translateX(-50%)',
+                          pointerEvents: 'none',
+                          zIndex: 4,
+                        }}
+                      />
+                    ))}
+
+                  {/* Volume Keyframe Diamonds */}
+                  {(aud.volumeKeyframes || []).map((vkf) => (
+                    <div
+                      key={vkf.id}
+                      style={{
+                        position: 'absolute',
+                        left: Math.max(3, Math.min(width - 3, vkf.time * pxPerSec)),
+                        top: 3,
+                        width: 6,
+                        height: 6,
+                        background: '#00E5DF',
+                        border: '1px solid #000',
+                        transform: 'translateX(-50%) rotate(45deg)',
+                        pointerEvents: 'none',
+                        zIndex: 5,
+                      }}
+                    />
+                  ))}
 
                   {isSelected && (
                     <>

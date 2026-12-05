@@ -2,21 +2,38 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
 import type { AudioTrackClip, Project, TimelineClip } from '../../types/editor';
 import {
+  computeDuckingGainEnvelope,
+  evaluateAudioClipGainAtTime,
+} from '../audio/audioDucking';
+import { detectBeatsFromPcm } from '../audio/beatDetector';
+import {
   computeExportDimensions,
   estimateExportSizeMB,
   getBitrateBps,
 } from '../export/VideoExporter';
 import { buildCurvesRgbaLut, evaluateCurveLut256 } from '../math/curvesLut';
 import {
+  SPEED_RAMP_PRESETS,
+  computeSpeedRampDuration,
+  createDefaultSpeedRamp,
+  mapLocalTimeToSourceOffset,
+} from '../math/speedRamp';
+import {
   computeClipAnimationPose,
   computeCropForPreset,
+  createDefaultAudioDucking,
+  createDefaultCanvasBackground,
   createDefaultCrop,
+  createDefaultMask,
   evaluateClipKeyframes,
+  findActiveTransitionAtTime,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
   getTotalTimelineDuration,
   mergeAdjustments,
   recomputeTimelineStarts,
+  reorderVideoClips,
+  resolveClipSourceTime,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
   trimAudioClipFromSnapshot,
@@ -35,6 +52,9 @@ function makeClip(id: string, duration = 4): TimelineClip {
     trimEnd: duration,
     timelineStart: 0,
     speed: 1,
+    speedRamp: createDefaultSpeedRamp(),
+    reversed: false,
+    isFreezeFrame: false,
     volume: 1,
     muted: false,
     mirrorH: false,
@@ -42,6 +62,7 @@ function makeClip(id: string, duration = 4): TimelineClip {
     rotation: 0,
     scaleMode: 'fit',
     crop: createDefaultCrop(),
+    mask: createDefaultMask('adjustment'),
     keyframes: [],
     adjustments: createDefaultAdjustments(),
     animation: {
@@ -141,7 +162,9 @@ describe('timelineOps', () => {
       createdAt: 0,
       updatedAt: 0,
       aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
       clips: [clip],
+      overlayClips: [],
       adjustmentClips: [
         {
           id: 'a1',
@@ -150,11 +173,13 @@ describe('timelineOps', () => {
           duration: 2.0,
           adjustments: layerAdj,
           effectPreset: 'retro-vhs',
+          mask: createDefaultMask('adjustment'),
         },
       ],
       audioClips: [],
       textClips: [],
       globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
       hasGlobalAdjustmentLayer: false,
       globalMuted: false,
       exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
@@ -182,6 +207,9 @@ describe('timelineOps', () => {
       muted: false,
       fadeIn: 0.2,
       fadeOut: 0.2,
+      beats: [],
+      ducking: createDefaultAudioDucking(),
+      volumeKeyframes: [],
     };
     const trimmed = trimAudioClipFromSnapshot(a, 'start', 1, 0, 8, 1.5);
     expect(trimmed.timelineStart).toBeCloseTo(2.5, 3);
@@ -274,5 +302,156 @@ describe('VideoExporter dimensions and bitrate', () => {
     };
     expect(getBitrateBps(highSettings)).toBe(32_000_000);
     expect(estimateExportSizeMB(8, highSettings)).toBeGreaterThan(30);
+  });
+});
+
+describe('Speed Ramps, Transitions, Reverse, Freeze Frame, Reorder & Masks', () => {
+  it('computes exact analytical speed ramp durations and monotonic source mapping', () => {
+    const hero = SPEED_RAMP_PRESETS.find((p) => p.id === 'hero')!;
+    const ramp = { enabled: true, preset: hero.id, points: hero.points };
+    const totalDur = computeSpeedRampDuration(6.0, 1, ramp);
+    expect(totalDur).toBeGreaterThan(6.0); // Hero preset slows down in the middle
+
+    const startMap = mapLocalTimeToSourceOffset(0, 6.0, 1, ramp);
+    const midMap = mapLocalTimeToSourceOffset(totalDur * 0.5, 6.0, 1, ramp);
+    const endMap = mapLocalTimeToSourceOffset(totalDur, 6.0, 1, ramp);
+
+    expect(startMap.sourceOffset).toBeCloseTo(0, 4);
+    expect(midMap.sourceOffset).toBeGreaterThan(1.5);
+    expect(midMap.sourceOffset).toBeLessThan(4.5);
+    expect(midMap.instantSpeed).toBeLessThan(0.6);
+    expect(endMap.sourceOffset).toBeCloseTo(6.0, 3);
+  });
+
+  it('resolves reversed clips backwards and freeze frames statically', () => {
+    const rev = makeClip('rev', 5);
+    rev.reversed = true;
+    expect(resolveClipSourceTime(rev, 0).sourceTime).toBeCloseTo(5, 3);
+    expect(resolveClipSourceTime(rev, 2).sourceTime).toBeCloseTo(3, 3);
+    expect(resolveClipSourceTime(rev, 5).sourceTime).toBeCloseTo(0, 3);
+
+    const freeze = makeClip('frz', 3);
+    freeze.isFreezeFrame = true;
+    expect(resolveClipSourceTime(freeze, 1.8).sourceTime).toBe(0);
+  });
+
+  it('finds active cut transitions centered on boundary and reorders clips cleanly', () => {
+    const c1 = makeClip('c1', 4);
+    c1.transitionOut = { type: 'dissolve', duration: 0.8 };
+    const c2 = makeClip('c2', 3);
+    const c3 = makeClip('c3', 2);
+    const clips = recomputeTimelineStarts([c1, c2, c3]);
+
+    const mid = findActiveTransitionAtTime(clips, 4.0);
+    expect(mid).not.toBeNull();
+    expect(mid!.progress).toBeCloseTo(0.5, 3);
+    expect(mid!.outgoingClip.id).toBe('c1');
+    expect(mid!.incomingClip.id).toBe('c2');
+    expect(findActiveTransitionAtTime(clips, 2.0)).toBeNull();
+
+    const reordered = reorderVideoClips(clips, 2, 0);
+    expect(reordered.map((c) => c.id)).toEqual(['c3', 'c1', 'c2']);
+    expect(reordered[0].timelineStart).toBe(0);
+    expect(reordered[1].timelineStart).toBeCloseTo(2, 3);
+    expect(reordered[2].timelineStart).toBeCloseTo(6, 3);
+  });
+
+  it('resolves Lightroom mask hierarchy (layer > clip > global)', () => {
+    const clip = makeClip('c1', 4);
+    clip.mask = { ...createDefaultMask('adjustment'), type: 'radial', feather: 40 };
+    const project: Project = {
+      id: 'p_mask',
+      name: 'Mask',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [clip],
+      overlayClips: [],
+      adjustmentClips: [],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: { ...createDefaultMask('adjustment'), type: 'linear' },
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+    expect(getEffectiveAdjustmentsAtTime(clip, project, 1.0).mask?.type).toBe('radial');
+
+    clip.mask = createDefaultMask('adjustment'); // none -> falls back to globalMask
+    expect(getEffectiveAdjustmentsAtTime(clip, project, 1.0).mask?.type).toBe('linear');
+  });
+});
+
+describe('Beat Detection & Auto-Ducking', () => {
+  it('detects synthetic 120 BPM kick track accurately', () => {
+    const sr = 22050;
+    const durSec = 6;
+    const pcm = new Float32Array(sr * durSec);
+    // 120 BPM = beat every 0.5s with a sharp 70Hz kick transient
+    for (let beatIdx = 0; beatIdx < durSec * 2; beatIdx++) {
+      const startSample = Math.round(beatIdx * 0.5 * sr);
+      for (let i = 0; i < Math.round(sr * 0.08); i++) {
+        if (startSample + i < pcm.length) {
+          const env = Math.exp(-i / (sr * 0.02));
+          pcm[startSample + i] = Math.sin((2 * Math.PI * 70 * i) / sr) * env * 0.9;
+        }
+      }
+    }
+    const res = detectBeatsFromPcm(pcm, sr, 'medium');
+    expect(res.beats.length).toBeGreaterThanOrEqual(8);
+    expect(res.bpm).toBeGreaterThanOrEqual(115);
+    expect(res.bpm).toBeLessThanOrEqual(125);
+  });
+
+  it('ducks music gain during speech bursts and respects volume keyframes', () => {
+    const fps = 20;
+    // 3 seconds: silent [0..1s], loud speech [1..2s], silent [2..3s]
+    const rms = new Float32Array(fps * 3);
+    for (let i = 20; i < 40; i++) rms[i] = 0.25;
+
+    const cfg = {
+      enabled: true,
+      reductionPct: 75,
+      threshold: 0.08,
+      attackSec: 0.1,
+      releaseSec: 0.2,
+    };
+    const duckEnv = computeDuckingGainEnvelope(
+      { fps, rms },
+      cfg.reductionPct,
+      cfg.threshold,
+      cfg.attackSec,
+      cfg.releaseSec,
+    )!;
+    expect(duckEnv[5]).toBeCloseTo(1.0, 2); // before speech
+    expect(duckEnv[35]).toBeLessThan(0.4); // during speech (~0.25)
+    expect(duckEnv[58]).toBeGreaterThan(0.85); // recovered after speech
+
+    const audioClip: AudioTrackClip = {
+      id: 'a1',
+      mediaId: 'ma',
+      name: 'BGM',
+      sourceDuration: 5,
+      trimStart: 0,
+      trimEnd: 3,
+      timelineStart: 0,
+      volume: 1.0,
+      muted: false,
+      fadeIn: 0,
+      fadeOut: 0,
+      beats: [],
+      ducking: cfg,
+      volumeKeyframes: [
+        { id: 'k1', time: 0, volume: 0.5 },
+        { id: 'k2', time: 1.0, volume: 1.0 },
+      ],
+    };
+
+    const gStart = evaluateAudioClipGainAtTime(audioClip, 0.0, duckEnv, fps);
+    const gSpeech = evaluateAudioClipGainAtTime(audioClip, 1.75, duckEnv, fps);
+    expect(gStart).toBeCloseTo(0.5, 2);
+    expect(gSpeech).toBeLessThan(0.4);
   });
 });

@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { SplitSquareHorizontal } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Move, RotateCw, SplitSquareHorizontal } from 'lucide-react';
 import { hasAnyAdjustment } from '../../constants/adjustments';
 import { resolveAspectNumber } from '../../engine/export/VideoExporter';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { VideoRenderer } from '../../engine/webgl/VideoRenderer';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
+import type { MaskConfig } from '../../types/editor';
 
 interface PreviewStageProps {
   playback: PlaybackController;
@@ -14,10 +15,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
   const mediaMap = useEditorStore((s) => s.mediaMap);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedLayer = useEditorStore((s) => s.selectedLayer);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
+  const maskTarget = useEditorStore((s) => s.maskTarget);
+  const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
   const isFullscreenPreview = useEditorStore((s) => s.isFullscreenPreview);
   const setIsFullscreenPreview = useEditorStore((s) => s.setIsFullscreenPreview);
   const updateClipCrop = useEditorStore((s) => s.updateClipCrop);
+  const updateActiveMask = useEditorStore((s) => s.updateActiveMask);
+  const updateOverlayClip = useEditorStore((s) => s.updateOverlayClip);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -33,6 +39,26 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     startX: number;
     startY: number;
     initVal: number;
+    beforeSnap: NonNullable<typeof project>;
+  } | null>(null);
+
+  const maskDragRef = useRef<{
+    mode: 'move' | 'rotate';
+    startX: number;
+    startY: number;
+    initX: number;
+    initY: number;
+    centerClientX: number;
+    centerClientY: number;
+    beforeSnap: NonNullable<typeof project>;
+  } | null>(null);
+
+  const overlayDragRef = useRef<{
+    overlayId: string;
+    startX: number;
+    startY: number;
+    initX: number;
+    initY: number;
     beforeSnap: NonNullable<typeof project>;
   } | null>(null);
 
@@ -108,6 +134,29 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     playback.updateScene(project, mediaMap);
   }, [project, mediaMap, playback]);
 
+  useEffect(() => {
+    playback.setShowMaskOverlay(activeDrawer === 'mask' && showMaskOverlay);
+  }, [activeDrawer, showMaskOverlay, playback]);
+
+  const activeMask: MaskConfig | null = useMemo(() => {
+    if (!project || activeDrawer !== 'mask') return null;
+    if (maskTarget === 'overlay' && selectedLayer?.kind === 'overlay') {
+      return (project.overlayClips || []).find((ov) => ov.id === selectedLayer.id)?.mask ?? null;
+    }
+    if (maskTarget === 'layer' && selectedLayer?.kind === 'adjustment') {
+      return (project.adjustmentClips || []).find((l) => l.id === selectedLayer.id)?.mask ?? null;
+    }
+    if (maskTarget === 'clip' && selectedClipId) {
+      return project.clips.find((c) => c.id === selectedClipId)?.mask ?? null;
+    }
+    return project.globalMask ?? null;
+  }, [project, activeDrawer, maskTarget, selectedLayer, selectedClipId]);
+
+  const selectedOverlay = useMemo(() => {
+    if (!project || activeDrawer !== 'overlay' || selectedLayer?.kind !== 'overlay') return null;
+    return (project.overlayClips || []).find((ov) => ov.id === selectedLayer.id) ?? null;
+  }, [project, activeDrawer, selectedLayer]);
+
   const selectedClip = project?.clips.find((c) => c.id === selectedClipId);
   const showCompareBtn =
     !!project &&
@@ -166,6 +215,94 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     e.stopPropagation();
     commitHistorySnapshot(drag.beforeSnap);
     cropDragRef.current = null;
+  };
+
+  // Interactive Lightroom Mask pin drag & rotation
+  const startMaskDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    mode: 'move' | 'rotate',
+  ) => {
+    if (!project || !activeMask) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const canvasRect = canvasRef.current?.getBoundingClientRect();
+    const cx = canvasRect ? canvasRect.left + activeMask.x * canvasRect.width : e.clientX;
+    const cy = canvasRect ? canvasRect.top + activeMask.y * canvasRect.height : e.clientY;
+    maskDragRef.current = {
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      initX: activeMask.x,
+      initY: activeMask.y,
+      centerClientX: cx,
+      centerClientY: cy,
+      beforeSnap: structuredClone(project),
+    };
+  };
+
+  const moveMaskDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = maskDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    if (drag.mode === 'move') {
+      const dx = (e.clientX - drag.startX) / Math.max(80, canvasCssSize.w);
+      const dy = (e.clientY - drag.startY) / Math.max(80, canvasCssSize.h);
+      updateActiveMask({
+        x: Math.max(0, Math.min(1, Number((drag.initX + dx).toFixed(3)))),
+        y: Math.max(0, Math.min(1, Number((drag.initY + dy).toFixed(3)))),
+      });
+    } else {
+      const ang =
+        (Math.atan2(e.clientY - drag.centerClientY, e.clientX - drag.centerClientX) * 180) /
+          Math.PI +
+        90;
+      let norm = ((ang + 180) % 360) - 180;
+      if (norm < -180) norm += 360;
+      updateActiveMask({ angleDeg: Math.round(norm) });
+    }
+  };
+
+  const endMaskDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = maskDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    commitHistorySnapshot(drag.beforeSnap);
+    maskDragRef.current = null;
+  };
+
+  // Interactive Overlay (PiP) drag on preview
+  const startOverlayDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!project || !selectedOverlay) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    overlayDragRef.current = {
+      overlayId: selectedOverlay.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      initX: selectedOverlay.x,
+      initY: selectedOverlay.y,
+      beforeSnap: structuredClone(project),
+    };
+  };
+
+  const moveOverlayDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = overlayDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    const dx = (e.clientX - drag.startX) / Math.max(80, canvasCssSize.w);
+    const dy = (e.clientY - drag.startY) / Math.max(80, canvasCssSize.h);
+    updateOverlayClip(drag.overlayId, {
+      x: Math.max(0, Math.min(1, Number((drag.initX + dx).toFixed(3)))),
+      y: Math.max(0, Math.min(1, Number((drag.initY + dy).toFixed(3)))),
+    });
+  };
+
+  const endOverlayDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = overlayDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    commitHistorySnapshot(drag.beforeSnap);
+    overlayDragRef.current = null;
   };
 
   return (
@@ -256,6 +393,159 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
                 />
               );
             })}
+          </div>
+        )}
+
+        {/* Interactive Lightroom-style Mask Guide when Máscara drawer is open */}
+        {activeDrawer === 'mask' && activeMask && activeMask.type !== 'none' && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              pointerEvents: 'none',
+              overflow: 'hidden',
+              borderRadius: 4,
+            }}
+          >
+            <div
+              style={{
+                position: 'absolute',
+                left: `${activeMask.x * 100}%`,
+                top: `${activeMask.y * 100}%`,
+                transform: `translate(-50%, -50%) rotate(${activeMask.angleDeg}deg)`,
+                width:
+                  activeMask.type === 'linear' || activeMask.type === 'split'
+                    ? '140%'
+                    : `${activeMask.width * 200}%`,
+                height:
+                  activeMask.type === 'linear'
+                    ? 2
+                    : activeMask.type === 'split'
+                      ? `${activeMask.height * 200}%`
+                      : `${activeMask.height * 200}%`,
+                border:
+                  activeMask.type === 'linear'
+                    ? 'none'
+                    : activeMask.type === 'split'
+                      ? 'none'
+                      : '1.5px dashed rgba(0, 229, 223, 0.92)',
+                borderTop:
+                  activeMask.type === 'linear' || activeMask.type === 'split'
+                    ? '2px solid rgba(0, 229, 223, 0.95)'
+                    : undefined,
+                borderBottom:
+                  activeMask.type === 'split'
+                    ? '2px solid rgba(0, 229, 223, 0.95)'
+                    : undefined,
+                borderRadius: activeMask.type === 'radial' ? '50%' : 2,
+                boxShadow:
+                  activeMask.type === 'linear'
+                    ? '0 0 8px rgba(0,229,223,0.65)'
+                    : 'inset 0 0 0 1px rgba(0,0,0,0.45)',
+              }}
+            />
+            {/* Draggable Center Pin */}
+            <div
+              onPointerDown={(e) => startMaskDrag(e, 'move')}
+              onPointerMove={moveMaskDrag}
+              onPointerUp={endMaskDrag}
+              onPointerCancel={endMaskDrag}
+              title="Arraste para mover a máscara"
+              style={{
+                position: 'absolute',
+                left: `${activeMask.x * 100}%`,
+                top: `${activeMask.y * 100}%`,
+                transform: 'translate(-50%, -50%)',
+                width: 28,
+                height: 28,
+                borderRadius: '50%',
+                background: 'rgba(0, 229, 223, 0.92)',
+                border: '2px solid #000',
+                color: '#000',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                pointerEvents: 'auto',
+                touchAction: 'none',
+                cursor: 'move',
+                boxShadow: '0 2px 10px rgba(0,0,0,0.65)',
+              }}
+            >
+              <Move size={13} strokeWidth={2.6} />
+            </div>
+            {/* Draggable Rotation Handle */}
+            <div
+              onPointerDown={(e) => startMaskDrag(e, 'rotate')}
+              onPointerMove={moveMaskDrag}
+              onPointerUp={endMaskDrag}
+              onPointerCancel={endMaskDrag}
+              title="Arraste para girar a máscara"
+              style={{
+                position: 'absolute',
+                left: `calc(${activeMask.x * 100}% + ${Math.sin((activeMask.angleDeg * Math.PI) / 180) * 44}px)`,
+                top: `calc(${activeMask.y * 100}% - ${Math.cos((activeMask.angleDeg * Math.PI) / 180) * 44}px)`,
+                transform: 'translate(-50%, -50%)',
+                width: 22,
+                height: 22,
+                borderRadius: '50%',
+                background: '#ffffff',
+                border: '1.5px solid #000',
+                color: '#000',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                pointerEvents: 'auto',
+                touchAction: 'none',
+                cursor: 'grab',
+                boxShadow: '0 2px 8px rgba(0,0,0,0.6)',
+              }}
+            >
+              <RotateCw size={11} strokeWidth={2.5} />
+            </div>
+          </div>
+        )}
+
+        {/* Interactive Overlay (Sobreposição / PiP) Drag Box */}
+        {activeDrawer === 'overlay' && selectedOverlay && (
+          <div
+            onPointerDown={startOverlayDrag}
+            onPointerMove={moveOverlayDrag}
+            onPointerUp={endOverlayDrag}
+            onPointerCancel={endOverlayDrag}
+            title="Arraste para mover a sobreposição"
+            style={{
+              position: 'absolute',
+              left: `${selectedOverlay.x * 100}%`,
+              top: `${selectedOverlay.y * 100}%`,
+              width: `${Math.max(18, Math.min(95, selectedOverlay.scale * 100))}%`,
+              height: `${Math.max(18, Math.min(95, selectedOverlay.scale * 100))}%`,
+              transform: `translate(-50%, -50%) rotate(${selectedOverlay.rotationDeg}deg)`,
+              border: '2px dashed #38bdf8',
+              borderRadius: 6,
+              background: 'rgba(56, 189, 248, 0.08)',
+              pointerEvents: 'auto',
+              touchAction: 'none',
+              cursor: 'move',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <div
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: '50%',
+                background: 'rgba(56, 189, 248, 0.92)',
+                color: '#000',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                boxShadow: '0 2px 8px rgba(0,0,0,0.6)',
+              }}
+            >
+              <Move size={12} strokeWidth={2.6} />
+            </div>
           </div>
         )}
       </div>

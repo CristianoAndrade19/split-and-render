@@ -1,6 +1,12 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  Activity,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Diamond,
+  Disc3,
+  Loader2,
   Music,
   Plus,
   Scissors,
@@ -9,7 +15,14 @@ import {
   Trash2,
   Type,
   Upload,
+  Volume1,
 } from 'lucide-react';
+import type { BeatSensitivity } from '../../engine/audio/beatDetector';
+import {
+  createDefaultAudioDucking,
+  evaluateVolumeKeyframes,
+  getAudioClipDuration,
+} from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { EffectPresetId, TextStylePreset } from '../../types/editor';
@@ -40,12 +53,20 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const project = useEditorStore(getActiveProjectFromStore);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
   const selectedLayer = useEditorStore((s) => s.selectedLayer);
+  const isDetectingBeats = useEditorStore((s) => s.isDetectingBeats);
 
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
   const addAudioFilesToActiveProject = useEditorStore((s) => s.addAudioFilesToActiveProject);
   const updateAudioClip = useEditorStore((s) => s.updateAudioClip);
   const splitSelectedAudioAtTime = useEditorStore((s) => s.splitSelectedAudioAtTime);
   const deleteAudioClip = useEditorStore((s) => s.deleteAudioClip);
+  const detectBeatsForAudioClip = useEditorStore((s) => s.detectBeatsForAudioClip);
+  const toggleManualBeatAt = useEditorStore((s) => s.toggleManualBeatAt);
+  const clearAudioBeats = useEditorStore((s) => s.clearAudioBeats);
+  const splitVideoOnAudioBeats = useEditorStore((s) => s.splitVideoOnAudioBeats);
+  const updateAudioDucking = useEditorStore((s) => s.updateAudioDucking);
+  const upsertAudioVolumeKeyframe = useEditorStore((s) => s.upsertAudioVolumeKeyframe);
+  const deleteAudioVolumeKeyframe = useEditorStore((s) => s.deleteAudioVolumeKeyframe);
 
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
@@ -56,6 +77,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const [audioTab, setAudioTab] = useState<'general' | 'beats' | 'ducking'>('general');
+  const [beatSens, setBeatSens] = useState<BeatSensitivity>('medium');
 
   if (!project) return null;
 
@@ -126,51 +149,366 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
 
         {activeAudio && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <CapCutSlider
-              label="Volume da faixa (%)"
-              value={Math.round(activeAudio.volume * 100)}
-              min={0}
-              max={200}
-              step={5}
-              defaultValue={100}
-              onChange={(v) => updateAudioClip(activeAudio.id, { volume: v / 100, muted: v === 0 })}
-            />
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <CapCutSlider
-                label="Fade In (s)"
-                value={activeAudio.fadeIn}
-                min={0}
-                max={4}
-                step={0.1}
-                defaultValue={0}
-                onChange={(v) => updateAudioClip(activeAudio.id, { fadeIn: v })}
-              />
-              <CapCutSlider
-                label="Fade Out (s)"
-                value={activeAudio.fadeOut}
-                min={0}
-                max={4}
-                step={0.1}
-                defaultValue={0}
-                onChange={(v) => updateAudioClip(activeAudio.id, { fadeOut: v })}
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            {/* Audio Sub-tabs: Geral | Batidas | Ducking & Vol */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
               <button
                 type="button"
-                onClick={() => splitSelectedAudioAtTime(playback.getTime())}
-                style={subBtnStyle}
+                onClick={() => setAudioTab('general')}
+                style={audioSubTabStyle(audioTab === 'general', '#10b981')}
               >
-                <Scissors size={13} /> Dividir áudio
+                Geral
               </button>
               <button
                 type="button"
-                onClick={() => deleteAudioClip(activeAudio.id)}
-                style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+                onClick={() => setAudioTab('beats')}
+                style={audioSubTabStyle(audioTab === 'beats', '#facc15')}
               >
-                <Trash2 size={13} /> Excluir faixa
+                <Activity size={11} /> Batidas
+              </button>
+              <button
+                type="button"
+                onClick={() => setAudioTab('ducking')}
+                style={audioSubTabStyle(audioTab === 'ducking', '#00E5DF')}
+              >
+                <Volume1 size={11} /> Ducking
               </button>
             </div>
+
+            {audioTab === 'general' && (
+              <>
+                <CapCutSlider
+                  label="Volume da faixa (%)"
+                  value={Math.round(activeAudio.volume * 100)}
+                  min={0}
+                  max={200}
+                  step={5}
+                  defaultValue={100}
+                  onChange={(v) =>
+                    updateAudioClip(activeAudio.id, { volume: v / 100, muted: v === 0 })
+                  }
+                />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <CapCutSlider
+                    label="Fade In (s)"
+                    value={activeAudio.fadeIn}
+                    min={0}
+                    max={4}
+                    step={0.1}
+                    defaultValue={0}
+                    onChange={(v) => updateAudioClip(activeAudio.id, { fadeIn: v })}
+                  />
+                  <CapCutSlider
+                    label="Fade Out (s)"
+                    value={activeAudio.fadeOut}
+                    min={0}
+                    max={4}
+                    step={0.1}
+                    defaultValue={0}
+                    onChange={(v) => updateAudioClip(activeAudio.id, { fadeOut: v })}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => splitSelectedAudioAtTime(playback.getTime())}
+                    style={subBtnStyle}
+                  >
+                    <Scissors size={13} /> Dividir áudio
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteAudioClip(activeAudio.id)}
+                    style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+                  >
+                    <Trash2 size={13} /> Excluir faixa
+                  </button>
+                </div>
+              </>
+            )}
+
+            {audioTab === 'beats' && (() => {
+              const visibleBeats = (activeAudio.beats || [])
+                .filter((b) => b >= activeAudio.trimStart && b <= activeAudio.trimEnd)
+                .map((b) => activeAudio.timelineStart + (b - activeAudio.trimStart))
+                .sort((a, b) => a - b);
+              const nowT = playback.getTime();
+              const prevBeat = [...visibleBeats].reverse().find((t) => t < nowT - 0.04);
+              const nextBeat = visibleBeats.find((t) => t > nowT + 0.04);
+
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {(['low', 'medium', 'high'] as BeatSensitivity[]).map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => setBeatSens(s)}
+                          style={{
+                            padding: '4px 8px',
+                            borderRadius: 6,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            background: beatSens === s ? 'rgba(250, 204, 21, 0.2)' : '#1b1b22',
+                            border:
+                              beatSens === s
+                                ? '1px solid #facc15'
+                                : '1px solid rgba(255,255,255,0.08)',
+                            color: beatSens === s ? '#fde047' : '#9ca3af',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {s === 'low' ? 'Baixa' : s === 'medium' ? 'Média' : 'Alta'}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="tabular-nums" style={{ fontSize: 11, color: '#facc15', fontWeight: 700 }}>
+                      {visibleBeats.length} batidas{activeAudio.bpm ? ` · ${activeAudio.bpm} BPM` : ''}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="detect-beats-btn"
+                    disabled={isDetectingBeats}
+                    onClick={() => void detectBeatsForAudioClip(activeAudio.id, beatSens)}
+                    style={{
+                      width: '100%',
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      background: 'rgba(250, 204, 21, 0.16)',
+                      border: '1px solid rgba(250, 204, 21, 0.6)',
+                      color: '#fde047',
+                      fontSize: 12,
+                      fontWeight: 700,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      cursor: isDetectingBeats ? 'wait' : 'pointer',
+                    }}
+                  >
+                    {isDetectingBeats ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Activity size={14} />
+                    )}
+                    <span>
+                      {isDetectingBeats ? 'Analisando batidas...' : 'Detectar Batidas Automático'}
+                    </span>
+                  </button>
+
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={() => prevBeat !== undefined && playback.seek(prevBeat)}
+                      disabled={prevBeat === undefined}
+                      style={{ ...subBtnStyle, flex: '0 0 auto', padding: '7px 10px', opacity: prevBeat === undefined ? 0.4 : 1 }}
+                      title="Ir para batida anterior"
+                    >
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleManualBeatAt(activeAudio.id, playback.getTime())}
+                      style={subBtnStyle}
+                    >
+                      + / - Batida aqui
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => nextBeat !== undefined && playback.seek(nextBeat)}
+                      disabled={nextBeat === undefined}
+                      style={{ ...subBtnStyle, flex: '0 0 auto', padding: '7px 10px', opacity: nextBeat === undefined ? 0.4 : 1 }}
+                      title="Ir para próxima batida"
+                    >
+                      <ChevronRight size={14} />
+                    </button>
+                    {visibleBeats.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => clearAudioBeats(activeAudio.id)}
+                        style={{ ...subBtnStyle, flex: '0 0 auto', padding: '7px 10px', color: '#9ca3af' }}
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+
+                  {visibleBeats.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="split-on-beats-btn"
+                      onClick={() => splitVideoOnAudioBeats(activeAudio.id)}
+                      style={{
+                        width: '100%',
+                        padding: '8px 10px',
+                        borderRadius: 9,
+                        background: '#00E5DF',
+                        border: 'none',
+                        color: '#000000',
+                        fontSize: 12,
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Scissors size={14} /> Dividir vídeo nas batidas ({visibleBeats.length})
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            {audioTab === 'ducking' && (() => {
+              const duck = activeAudio.ducking || createDefaultAudioDucking();
+              const dur = getAudioClipDuration(activeAudio);
+              const localT = Math.max(0, Math.min(dur, playback.getTime() - activeAudio.timelineStart));
+              const curVol = evaluateVolumeKeyframes(
+                activeAudio.volume,
+                activeAudio.volumeKeyframes,
+                localT,
+              );
+              const nearKf = (activeAudio.volumeKeyframes || []).find(
+                (k) => Math.abs(k.time - localT) < 0.1,
+              );
+
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {/* Auto-Ducking Toggle */}
+                  <button
+                    type="button"
+                    data-testid="toggle-ducking-btn"
+                    onClick={() =>
+                      updateAudioDucking(activeAudio.id, { enabled: !duck.enabled }, true)
+                    }
+                    style={{
+                      width: '100%',
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      background: duck.enabled ? 'rgba(0, 229, 223, 0.18)' : '#1c1c22',
+                      border: duck.enabled
+                        ? '1.5px solid #00E5DF'
+                        : '1px solid rgba(255,255,255,0.1)',
+                      color: duck.enabled ? '#00E5DF' : '#d1d5db',
+                      fontSize: 12,
+                      fontWeight: 700,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span>Auto-Ducking (baixar música na fala)</span>
+                    <span style={{ fontSize: 10, fontWeight: 800 }}>
+                      {duck.enabled ? 'ATIVO' : 'DESLIGADO'}
+                    </span>
+                  </button>
+
+                  {duck.enabled && (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <CapCutSlider
+                          label="Redução (%)"
+                          value={Math.round(duck.reductionPct)}
+                          min={10}
+                          max={95}
+                          step={5}
+                          defaultValue={70}
+                          onChange={(v) => updateAudioDucking(activeAudio.id, { reductionPct: v })}
+                        />
+                        <CapCutSlider
+                          label="Sensib. fala"
+                          value={Math.round(duck.threshold * 100)}
+                          min={2}
+                          max={35}
+                          step={1}
+                          defaultValue={8}
+                          onChange={(v) =>
+                            updateAudioDucking(activeAudio.id, { threshold: v / 100 })
+                          }
+                        />
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                        <CapCutSlider
+                          label="Ataque (s)"
+                          value={Number(duck.attackSec.toFixed(2))}
+                          min={0.05}
+                          max={0.8}
+                          step={0.05}
+                          defaultValue={0.15}
+                          onChange={(v) => updateAudioDucking(activeAudio.id, { attackSec: v })}
+                        />
+                        <CapCutSlider
+                          label="Retorno (s)"
+                          value={Number(duck.releaseSec.toFixed(2))}
+                          min={0.1}
+                          max={1.5}
+                          step={0.05}
+                          defaultValue={0.45}
+                          onChange={(v) => updateAudioDucking(activeAudio.id, { releaseSec: v })}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {/* Manual Volume Keyframes */}
+                  <div
+                    style={{
+                      borderTop: '1px solid rgba(255,255,255,0.08)',
+                      paddingTop: 7,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: 11, color: '#9ca3af', fontWeight: 600 }}>
+                        Keyframes de Volume ({localT.toFixed(1)}s)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (nearKf) {
+                            deleteAudioVolumeKeyframe(activeAudio.id, nearKf.id);
+                          } else {
+                            upsertAudioVolumeKeyframe(activeAudio.id, localT, curVol);
+                          }
+                        }}
+                        style={{
+                          padding: '4px 9px',
+                          borderRadius: 999,
+                          background: nearKf ? 'rgba(255,69,58,0.18)' : 'rgba(0,229,223,0.18)',
+                          border: nearKf ? '1px solid #ff453a' : '1px solid #00E5DF',
+                          color: nearKf ? '#ff6961' : '#00E5DF',
+                          fontSize: 10,
+                          fontWeight: 700,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Diamond size={10} />
+                        {nearKf ? 'Remover ponto' : 'Marcar volume aqui'}
+                      </button>
+                    </div>
+                    <CapCutSlider
+                      label="Volume neste ponto (%)"
+                      value={Math.round(curVol * 100)}
+                      min={0}
+                      max={200}
+                      step={5}
+                      defaultValue={100}
+                      onChange={(v) => upsertAudioVolumeKeyframe(activeAudio.id, localT, v / 100)}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -272,7 +610,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
         </div>
 
         {activeLayer && (
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 6 }}>
             <button
               type="button"
               onClick={() => setActiveDrawer('adjust', 'layer')}
@@ -283,14 +621,26 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                 color: '#00E5DF',
               }}
             >
-              <SlidersHorizontal size={13} /> Ajustar Cores desta camada
+              <SlidersHorizontal size={13} /> Ajustar Cor
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveDrawer('mask', 'layer')}
+              style={{
+                ...subBtnStyle,
+                background: 'rgba(244, 63, 94, 0.14)',
+                borderColor: 'rgba(244, 63, 94, 0.45)',
+                color: '#fda4af',
+              }}
+            >
+              <Disc3 size={13} /> Máscara
             </button>
             <button
               type="button"
               onClick={() => deleteAdjustmentClip(activeLayer.id)}
-              style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+              style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
             >
-              <Trash2 size={13} /> Excluir
+              <Trash2 size={13} />
             </button>
           </div>
         )}
@@ -436,8 +786,27 @@ const drawerStyle: React.CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   gap: 9,
+  maxHeight: 280,
+  overflowY: 'auto',
   flexShrink: 0,
 };
+
+function audioSubTabStyle(active: boolean, color: string): React.CSSProperties {
+  return {
+    padding: '6px 6px',
+    borderRadius: 8,
+    background: active ? `${color}22` : '#1a1a20',
+    border: active ? `1px solid ${color}` : '1px solid rgba(255,255,255,0.08)',
+    color: active ? color : '#9ca3af',
+    fontSize: 11,
+    fontWeight: 700,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    cursor: 'pointer',
+  };
+}
 
 const headerStyle: React.CSSProperties = {
   display: 'flex',

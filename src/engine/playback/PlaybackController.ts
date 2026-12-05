@@ -1,19 +1,33 @@
-import type { AudioTrackClip, MediaAsset, Project, TimelineClip } from '../../types/editor';
+import type {
+  AudioTrackClip,
+  MediaAsset,
+  OverlayClip,
+  Project,
+  TimelineClip,
+} from '../../types/editor';
+import {
+  analyzeProjectVideoSpeechEnvelope,
+  computeDuckingGainEnvelope,
+  evaluateAudioClipGainAtTime,
+  type SpeechEnvelope,
+} from '../audio/audioDucking';
 import {
   computeClipAnimationPose,
   evaluateClipKeyframes,
+  findActiveTransitionAtTime,
   findClipAtTime,
+  getActiveOverlaysAtTime,
   getAudioClipDuration,
   getEffectiveAdjustmentsAtTime,
+  getOverlayClipDuration,
   getTotalProjectDuration,
 } from '../math/timelineOps';
 import { drawTextOverlays } from '../render/textOverlayRenderer';
-import type { VideoRenderer } from '../webgl/VideoRenderer';
+import type { RenderFrameParams, RenderOverlayParams, VideoRenderer } from '../webgl/VideoRenderer';
 
 type TimeListener = (timeSec: number, isPlaying: boolean) => void;
 
 export class PlaybackController {
-  // Hidden DOM host so iOS Safari / WebKit actively decodes video frames & outputs audio
   private domHost: HTMLDivElement;
   private videoA: HTMLVideoElement;
   private videoB: HTMLVideoElement;
@@ -23,8 +37,17 @@ export class PlaybackController {
   private playPendingA = false;
   private playPendingB = false;
 
-  // External audio track player pool (keyed by AudioTrackClip.id)
+  // Image cache (for Freeze Frames, Image Overlays, and Canvas Background Image)
+  private imageCache = new Map<string, HTMLImageElement>();
+  // Overlay video pool (keyed by OverlayClip.id)
+  private overlayVideos = new Map<string, { el: HTMLVideoElement; mediaId: string }>();
+  // External audio track pool (keyed by AudioTrackClip.id)
   private audioElements = new Map<string, { el: HTMLAudioElement; mediaId: string }>();
+
+  // Cached speech envelope for Auto-Ducking
+  private speechEnvelope: SpeechEnvelope | null = null;
+  private duckingGainCache = new Map<string, Float32Array | null>();
+  private lastSpeechSig = '';
 
   private renderer: VideoRenderer | null = null;
   private overlayCanvas: HTMLCanvasElement | null = null;
@@ -34,9 +57,11 @@ export class PlaybackController {
   private currentTime = 0;
   private isPlaying = false;
   private bypassAdjustments = false;
+  private showMaskOverlay = false;
 
   private rafId: number | null = null;
   private lastPerfNow = 0;
+  private lastReverseSeekPerf = 0;
 
   private pendingSeekTime: number | null = null;
   private isSeeking = false;
@@ -47,7 +72,6 @@ export class PlaybackController {
   constructor() {
     this.domHost = document.createElement('div');
     this.domHost.setAttribute('aria-hidden', 'true');
-    // Keep 16x16 active in viewport (opacity 0.02, zIndex 0 behind header) so iOS WebKit actively decodes frames even in Low Power Mode
     Object.assign(this.domHost.style, {
       position: 'fixed',
       left: '4px',
@@ -67,7 +91,7 @@ export class PlaybackController {
     this.domHost.appendChild(this.videoB);
   }
 
-  private createVideoElement(slot: 'A' | 'B'): HTMLVideoElement {
+  private createVideoElement(slot: 'A' | 'B' | 'overlay'): HTMLVideoElement {
     const v = document.createElement('video');
     v.playsInline = true;
     v.setAttribute('playsinline', 'true');
@@ -78,16 +102,17 @@ export class PlaybackController {
     v.style.height = '16px';
     v.style.objectFit = 'cover';
 
-    // Always re-render canvas the moment the video finishes decoding a frame
     const onFrameReady = () => {
-      if (this.activeSlot === slot) {
+      if (slot === 'overlay' || this.activeSlot === slot) {
         this.renderCurrentFrame();
       }
     };
     v.addEventListener('loadeddata', onFrameReady);
     v.addEventListener('canplay', onFrameReady);
     v.addEventListener('seeked', onFrameReady);
-    v.addEventListener('timeupdate', onFrameReady);
+    if (slot !== 'overlay') {
+      v.addEventListener('timeupdate', onFrameReady);
+    }
     return v;
   }
 
@@ -104,10 +129,31 @@ export class PlaybackController {
   public setBypassAdjustments(bypass: boolean) {
     if (this.bypassAdjustments !== bypass) {
       this.bypassAdjustments = bypass;
-      if (!this.isPlaying) {
-        this.renderCurrentFrame();
-      }
+      if (!this.isPlaying) this.renderCurrentFrame();
     }
+  }
+
+  public setShowMaskOverlay(show: boolean) {
+    if (this.showMaskOverlay !== show) {
+      this.showMaskOverlay = show;
+      if (!this.isPlaying) this.renderCurrentFrame();
+    }
+  }
+
+  private getImageForMedia(mediaId?: string): HTMLImageElement | null {
+    if (!mediaId) return null;
+    const asset = this.mediaMap[mediaId];
+    if (!asset) return null;
+    let img = this.imageCache.get(mediaId);
+    if (!img) {
+      img = new Image();
+      img.onload = () => {
+        if (!this.isPlaying) this.renderCurrentFrame();
+      };
+      img.src = asset.objectUrl;
+      this.imageCache.set(mediaId, img);
+    }
+    return img.complete && img.naturalWidth > 0 ? img : null;
   }
 
   public updateScene(project: Project | null, mediaMap: Record<string, MediaAsset>) {
@@ -120,12 +166,55 @@ export class PlaybackController {
       return;
     }
     this.syncAudioPoolElements(project);
+    this.syncOverlayVideoElements(project);
+    this.refreshDuckingEnvelopesIfNeeded(project);
+
     const total = getTotalProjectDuration(project);
     if (this.currentTime > total) {
       this.currentTime = Math.max(0, total);
     }
     if (!this.isPlaying) {
       this.renderAtTime(this.currentTime, true);
+    }
+  }
+
+  private refreshDuckingEnvelopesIfNeeded(project: Project) {
+    const anyDucking = (project.audioClips || []).some((a) => a.ducking?.enabled);
+    if (!anyDucking) {
+      this.duckingGainCache.clear();
+      return;
+    }
+
+    const speechSig = project.clips
+      .map((c) => `${c.id}:${c.trimStart}:${c.trimEnd}:${c.muted}:${c.volume}`)
+      .join('|');
+
+    const rebuildGains = () => {
+      this.duckingGainCache.clear();
+      for (const a of project.audioClips || []) {
+        if (a.ducking?.enabled) {
+          this.duckingGainCache.set(
+            a.id,
+            computeDuckingGainEnvelope(
+              this.speechEnvelope,
+              a.ducking.reductionPct,
+              a.ducking.threshold,
+              a.ducking.attackSec,
+              a.ducking.releaseSec,
+            ),
+          );
+        }
+      }
+    };
+
+    if (speechSig !== this.lastSpeechSig) {
+      this.lastSpeechSig = speechSig;
+      void analyzeProjectVideoSpeechEnvelope(project, this.mediaMap).then((env) => {
+        this.speechEnvelope = env;
+        rebuildGains();
+      });
+    } else {
+      rebuildGains();
     }
   }
 
@@ -152,6 +241,35 @@ export class PlaybackController {
       } else if (existing.mediaId !== clip.mediaId) {
         existing.el.src = asset.objectUrl;
         existing.mediaId = clip.mediaId;
+      }
+    }
+  }
+
+  private syncOverlayVideoElements(project: Project) {
+    const activeVideoOverlays = (project.overlayClips || []).filter((o) => o.kind === 'video');
+    const activeIds = new Set(activeVideoOverlays.map((o) => o.id));
+    for (const [id, entry] of this.overlayVideos.entries()) {
+      if (!activeIds.has(id)) {
+        entry.el.pause();
+        entry.el.src = '';
+        entry.el.remove();
+        this.overlayVideos.delete(id);
+      }
+    }
+    for (const ov of activeVideoOverlays) {
+      const asset = this.mediaMap[ov.mediaId];
+      if (!asset) continue;
+      const existing = this.overlayVideos.get(ov.id);
+      if (!existing) {
+        const el = this.createVideoElement('overlay');
+        el.src = asset.objectUrl;
+        el.load();
+        this.domHost.appendChild(el);
+        this.overlayVideos.set(ov.id, { el, mediaId: ov.mediaId });
+      } else if (existing.mediaId !== ov.mediaId) {
+        existing.el.src = asset.objectUrl;
+        existing.el.load();
+        existing.mediaId = ov.mediaId;
       }
     }
   }
@@ -188,7 +306,7 @@ export class PlaybackController {
 
   private ensureSlotMedia(slot: 'A' | 'B', mediaId: string) {
     const asset = this.mediaMap[mediaId];
-    if (!asset) return;
+    if (!asset || asset.kind === 'image') return;
     const video = slot === 'A' ? this.videoA : this.videoB;
     const loaded = slot === 'A' ? this.loadedMediaA : this.loadedMediaB;
     if (loaded !== mediaId) {
@@ -207,29 +325,27 @@ export class PlaybackController {
   private preloadNextClip(currentIndex: number) {
     if (!this.project) return;
     const nextClip = this.project.clips[currentIndex + 1];
-    if (!nextClip) return;
+    if (!nextClip || nextClip.isFreezeFrame) return;
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
     const standbyVideo = this.getStandbyVideo();
     const loaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
     if (loaded !== nextClip.mediaId) {
       this.ensureSlotMedia(standbySlot, nextClip.mediaId);
     }
+    const targetStart = nextClip.reversed ? nextClip.trimEnd : nextClip.trimStart;
     if (
       standbyVideo.readyState >= 1 &&
-      Math.abs(standbyVideo.currentTime - nextClip.trimStart) > 0.08 &&
+      Math.abs(standbyVideo.currentTime - targetStart) > 0.08 &&
       !standbyVideo.seeking
     ) {
       try {
-        standbyVideo.currentTime = Math.max(0.001, nextClip.trimStart);
+        standbyVideo.currentTime = Math.max(0.001, targetStart);
       } catch {
-        // Ignore seek errors before metadata is ready
+        // ignore
       }
     }
   }
 
-  /**
-   * Starts synchronized playback directly inside the user click/tap gesture so iOS Safari unlocks audio!
-   */
   public play() {
     if (!this.project) return;
     const total = getTotalProjectDuration(this.project);
@@ -240,9 +356,8 @@ export class PlaybackController {
 
     this.isPlaying = true;
     this.lastPerfNow = performance.now();
-
-    // Synchronously start video & audio elements inside user gesture stack
     this.syncActiveClipForPlayback(true);
+    this.syncOverlayVideosPlayback(true);
     this.syncExternalAudioClips(true);
     this.notifyListeners();
 
@@ -261,19 +376,15 @@ export class PlaybackController {
     this.videoB.pause();
     this.playPendingA = false;
     this.playPendingB = false;
-    for (const entry of this.audioElements.values()) {
-      entry.el.pause();
-    }
+    for (const entry of this.audioElements.values()) entry.el.pause();
+    for (const entry of this.overlayVideos.values()) entry.el.pause();
     this.notifyListeners();
     this.renderAtTime(this.currentTime, true);
   }
 
   public togglePlay() {
-    if (this.isPlaying) {
-      this.pause();
-    } else {
-      this.play();
-    }
+    if (this.isPlaying) this.pause();
+    else this.play();
   }
 
   public seek(timeSec: number) {
@@ -285,6 +396,7 @@ export class PlaybackController {
 
     if (this.isPlaying) {
       this.syncActiveClipForPlayback(true);
+      this.syncOverlayVideosPlayback(true);
       this.syncExternalAudioClips(true);
     } else {
       this.coalescedSeekAndRender(clamped);
@@ -299,8 +411,28 @@ export class PlaybackController {
     this.performSeekAndRender(timeSec);
   }
 
+  private syncPausedOverlays(timeSec: number) {
+    if (!this.project) return;
+    const active = getActiveOverlaysAtTime(this.project.overlayClips, timeSec);
+    for (const { clip, sourceTime } of active) {
+      if (clip.kind !== 'video') continue;
+      const entry = this.overlayVideos.get(clip.id);
+      if (!entry) continue;
+      const v = entry.el;
+      if (v.readyState >= 1 && Math.abs(v.currentTime - sourceTime) > 0.04 && !v.seeking) {
+        try {
+          v.currentTime = Math.max(0.001, sourceTime);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private performSeekAndRender(timeSec: number) {
     if (!this.project) return;
+    this.syncPausedOverlays(timeSec);
+
     const hit = findClipAtTime(this.project.clips, timeSec);
     if (!hit) {
       this.renderer?.clearBlack();
@@ -309,6 +441,12 @@ export class PlaybackController {
     }
 
     const { clip, index, sourceTime } = hit;
+    if (clip.isFreezeFrame) {
+      this.isSeeking = false;
+      this.renderSceneAt(timeSec);
+      return;
+    }
+
     if (this.currentClipId !== clip.id) {
       const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
       const standbyLoaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
@@ -327,7 +465,7 @@ export class PlaybackController {
 
     const drawWhenReady = () => {
       this.isSeeking = false;
-      this.renderClipFrame(clip, hit.localTime, video);
+      this.renderSceneAt(timeSec);
       if (this.pendingSeekTime !== null) {
         const nextT = this.pendingSeekTime;
         this.pendingSeekTime = null;
@@ -422,9 +560,16 @@ export class PlaybackController {
       return;
     }
 
-    const { clip, index, localTime, sourceTime } = hit;
-    const switchedClip = this.currentClipId !== clip.id;
+    const { clip, index, localTime, sourceTime, instantSpeed } = hit;
+    if (clip.isFreezeFrame) {
+      this.videoA.pause();
+      this.videoB.pause();
+      this.currentClipId = clip.id;
+      this.preloadNextClip(index);
+      return;
+    }
 
+    const switchedClip = this.currentClipId !== clip.id;
     if (switchedClip) {
       const prevVideo = this.getActiveVideo();
       prevVideo.pause();
@@ -442,9 +587,29 @@ export class PlaybackController {
     }
 
     this.preloadNextClip(index);
-
     const video = this.getActiveVideo();
-    video.playbackRate = Math.max(0.25, Math.min(4, clip.speed));
+
+    // Reversed clips cannot use negative playbackRate in HTML5; step smoothly via seeking!
+    if (clip.reversed) {
+      if (!video.paused) video.pause();
+      video.muted = true;
+      const now = performance.now();
+      if (
+        video.readyState >= 1 &&
+        !video.seeking &&
+        (forceSeek || now - this.lastReverseSeekPerf >= 34)
+      ) {
+        this.lastReverseSeekPerf = now;
+        try {
+          video.currentTime = Math.max(0.001, sourceTime);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    video.playbackRate = Math.max(0.25, Math.min(4, instantSpeed));
 
     const pose = computeClipAnimationPose(clip, localTime);
     const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
@@ -454,7 +619,7 @@ export class PlaybackController {
     }
 
     if ((forceSeek || switchedClip) && video.readyState >= 1) {
-      if (Math.abs(video.currentTime - sourceTime) > 0.08) {
+      if (Math.abs(video.currentTime - sourceTime) > 0.1) {
         try {
           video.currentTime = sourceTime;
         } catch {
@@ -465,6 +630,48 @@ export class PlaybackController {
 
     if (video.paused) {
       this.safePlayVideo(this.activeSlot, video, true);
+    }
+  }
+
+  private syncOverlayVideosPlayback(forceSeek: boolean) {
+    if (!this.project) return;
+    const clips: OverlayClip[] = (this.project.overlayClips || []).filter(
+      (o) => o.kind === 'video',
+    );
+    for (const clip of clips) {
+      const entry = this.overlayVideos.get(clip.id);
+      if (!entry) continue;
+      const v = entry.el;
+      const dur = getOverlayClipDuration(clip);
+      const end = clip.timelineStart + dur;
+      const inRange =
+        this.isPlaying &&
+        this.currentTime >= clip.timelineStart - 0.02 &&
+        this.currentTime < end - 0.01;
+
+      if (!inRange) {
+        if (!v.paused) v.pause();
+        continue;
+      }
+
+      const sourceTime = clip.trimStart + Math.max(0, this.currentTime - clip.timelineStart);
+      const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
+      v.muted = shouldMute;
+      if (!shouldMute) v.volume = Math.max(0, Math.min(1, clip.volume));
+
+      if (v.readyState >= 1 && (forceSeek || Math.abs(v.currentTime - sourceTime) > 0.2)) {
+        try {
+          v.currentTime = sourceTime;
+        } catch {
+          // ignore
+        }
+      }
+      if (v.paused) {
+        v.play().catch(() => {
+          v.muted = true;
+          v.play().catch(() => {});
+        });
+      }
     }
   }
 
@@ -489,19 +696,13 @@ export class PlaybackController {
 
       const local = Math.max(0, this.currentTime - clip.timelineStart);
       const sourceTime = clip.trimStart + local;
-      const rem = dur - local;
-      let fadeGain = 1;
-      if (clip.fadeIn > 0 && local < clip.fadeIn) {
-        fadeGain *= Math.max(0, Math.min(1, local / clip.fadeIn));
-      }
-      if (clip.fadeOut > 0 && rem < clip.fadeOut) {
-        fadeGain *= Math.max(0, Math.min(1, rem / clip.fadeOut));
-      }
+      const duckEnv = this.duckingGainCache.get(clip.id) ?? null;
+      const gain = evaluateAudioClipGainAtTime(clip, this.currentTime, duckEnv, 20);
 
-      const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
+      const shouldMute = this.project.globalMuted || clip.muted || gain <= 0.001;
       el.muted = shouldMute;
       if (!shouldMute) {
-        el.volume = Math.max(0, Math.min(1, clip.volume * fadeGain));
+        el.volume = Math.max(0, Math.min(1, gain));
       }
 
       if (el.readyState >= 1 && (forceSeek || Math.abs(el.currentTime - sourceTime) > 0.2)) {
@@ -533,6 +734,9 @@ export class PlaybackController {
 
     if (
       hit &&
+      !hit.clip.reversed &&
+      !hit.clip.isFreezeFrame &&
+      !hit.clip.speedRamp?.enabled &&
       this.currentClipId === hit.clip.id &&
       !video.paused &&
       !video.seeking &&
@@ -560,15 +764,9 @@ export class PlaybackController {
     }
 
     this.syncActiveClipForPlayback(false);
+    this.syncOverlayVideosPlayback(false);
     this.syncExternalAudioClips(false);
-
-    const updatedHit = findClipAtTime(this.project.clips, this.currentTime);
-    if (updatedHit) {
-      this.renderClipFrame(updatedHit.clip, updatedHit.localTime, this.getActiveVideo());
-    } else {
-      this.renderer?.clearBlack();
-      this.renderTextOverlayAt(this.currentTime);
-    }
+    this.renderSceneAt(this.currentTime);
     this.notifyListeners();
 
     this.rafId = requestAnimationFrame(this.tick);
@@ -588,21 +786,183 @@ export class PlaybackController {
       this.coalescedSeekAndRender(timeSec);
       return;
     }
+    this.renderSceneAt(timeSec);
+  }
+
+  private buildRenderParamsForClip(
+    clip: TimelineClip,
+    localTime: number,
+    timeSec: number,
+    videoEl: HTMLVideoElement | null,
+  ): RenderFrameParams | null {
+    if (!this.project) return null;
+
+    let source: TexImageSource | null = null;
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+
+    if (clip.isFreezeFrame) {
+      const img = this.getImageForMedia(clip.mediaId);
+      if (!img) return null;
+      source = img;
+      sourceWidth = img.naturalWidth;
+      sourceHeight = img.naturalHeight;
+    } else if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      source = videoEl;
+      sourceWidth = videoEl.videoWidth;
+      sourceHeight = videoEl.videoHeight;
+    } else {
+      return null;
+    }
+
+    const { adjustments, effectPreset, mask } = getEffectiveAdjustmentsAtTime(
+      clip,
+      this.project,
+      timeSec,
+    );
+    const pose = computeClipAnimationPose(clip, localTime);
+    const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
+    const bgImg =
+      this.project.canvasBackground?.mode === 'image'
+        ? this.getImageForMedia(this.project.canvasBackground.imageMediaId)
+        : null;
+
+    return {
+      source,
+      sourceWidth,
+      sourceHeight,
+      adjustments,
+      effectPreset,
+      mask,
+      showMaskOverlay: this.showMaskOverlay,
+      canvasBackground: this.project.canvasBackground,
+      bgImageSource: bgImg,
+      bypassAdjustments: this.bypassAdjustments,
+      rotation: clip.rotation,
+      mirrorH: clip.mirrorH,
+      mirrorV: clip.mirrorV,
+      scaleMode: clip.scaleMode,
+      crop: clip.crop,
+      keyframe,
+      pose,
+      timeSec,
+    };
+  }
+
+  private collectActiveOverlayParams(timeSec: number): RenderOverlayParams[] {
+    if (!this.project) return [];
+    const active = getActiveOverlaysAtTime(this.project.overlayClips, timeSec);
+    const result: RenderOverlayParams[] = [];
+
+    for (const { clip } of active) {
+      if (clip.kind === 'image') {
+        const img = this.getImageForMedia(clip.mediaId);
+        if (!img) continue;
+        result.push({
+          source: img,
+          sourceWidth: img.naturalWidth,
+          sourceHeight: img.naturalHeight,
+          x: clip.x,
+          y: clip.y,
+          scale: clip.scale,
+          rotationDeg: clip.rotationDeg,
+          opacity: clip.opacity,
+          blendMode: clip.blendMode,
+          mask: clip.mask,
+        });
+      } else {
+        const entry = this.overlayVideos.get(clip.id);
+        const v = entry?.el;
+        if (!v || v.readyState < 2 || v.videoWidth === 0) continue;
+        result.push({
+          source: v,
+          sourceWidth: v.videoWidth,
+          sourceHeight: v.videoHeight,
+          x: clip.x,
+          y: clip.y,
+          scale: clip.scale,
+          rotationDeg: clip.rotationDeg,
+          opacity: clip.opacity,
+          blendMode: clip.blendMode,
+          mask: clip.mask,
+        });
+      }
+    }
+    return result;
+  }
+
+  private renderSceneAt(timeSec: number) {
+    if (!this.renderer || !this.project) return;
+    const overlays = this.collectActiveOverlayParams(timeSec);
+
+    // Check active GPU transition between clips
+    const tr = findActiveTransitionAtTime(this.project.clips, timeSec);
+    if (tr) {
+      const activeVideo = this.getActiveVideo();
+      const standbyVideo = this.getStandbyVideo();
+      const activeIsOutgoing = this.currentClipId === tr.outgoingClip.id;
+      const vidA = activeIsOutgoing ? activeVideo : standbyVideo;
+      const vidB = activeIsOutgoing ? standbyVideo : activeVideo;
+
+      // Ensure standby video has the partner clip loaded
+      if (!tr.outgoingClip.isFreezeFrame && !activeIsOutgoing) {
+        const slot = this.activeSlot === 'A' ? 'B' : 'A';
+        this.ensureSlotMedia(slot, tr.outgoingClip.mediaId);
+      }
+      if (!tr.incomingClip.isFreezeFrame && activeIsOutgoing) {
+        const slot = this.activeSlot === 'A' ? 'B' : 'A';
+        this.ensureSlotMedia(slot, tr.incomingClip.mediaId);
+      }
+
+      const paramsA = this.buildRenderParamsForClip(
+        tr.outgoingClip,
+        tr.outgoingLocalTime,
+        timeSec,
+        vidA,
+      );
+      const paramsB = this.buildRenderParamsForClip(
+        tr.incomingClip,
+        tr.incomingLocalTime,
+        timeSec,
+        vidB,
+      );
+
+      if (paramsA && paramsB) {
+        this.renderer.renderTransitionFrame(
+          paramsA,
+          paramsB,
+          tr.transition.type,
+          tr.progress,
+          overlays,
+        );
+        this.renderTextOverlayAt(timeSec);
+        return;
+      }
+    }
+
     const hit = findClipAtTime(this.project.clips, timeSec);
     if (!hit) {
-      this.renderer?.clearBlack();
+      this.renderer.clearBlack();
       this.renderTextOverlayAt(timeSec);
       return;
     }
-    this.renderClipFrame(hit.clip, hit.localTime, this.getActiveVideo());
+
+    const params = this.buildRenderParamsForClip(
+      hit.clip,
+      hit.localTime,
+      timeSec,
+      this.getActiveVideo(),
+    );
+    if (!params) return;
+
+    this.renderer.renderFrame(params, overlays);
+    this.renderTextOverlayAt(timeSec);
   }
 
   private clearOverlay() {
     if (!this.overlayCanvas) return;
     const ctx = this.overlayCanvas.getContext('2d');
-    if (ctx) {
-      ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
-    }
+    if (ctx) ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
   }
 
   private renderTextOverlayAt(timeSec: number) {
@@ -619,36 +979,28 @@ export class PlaybackController {
     );
   }
 
-  private renderClipFrame(clip: TimelineClip, localTime: number, video: HTMLVideoElement) {
-    if (!this.renderer || !this.project) return;
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
+  /**
+   * Captures the exact raw video frame at the current playhead as a JPEG Blob (for Freeze Frame / Congelar Quadro).
+   */
+  public async captureRawFrameBlob(): Promise<{ blob: Blob; width: number; height: number } | null> {
+    const video = this.getActiveVideo();
+    if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      return null;
+    }
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
 
-    const { adjustments, effectPreset } = getEffectiveAdjustmentsAtTime(
-      clip,
-      this.project,
-      this.currentTime,
+    const blob = await new Promise<Blob | null>((resolve) =>
+      c.toBlob((b) => resolve(b), 'image/jpeg', 0.92),
     );
-    const pose = computeClipAnimationPose(clip, localTime);
-    const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
-
-    this.renderer.renderFrame({
-      source: video,
-      sourceWidth: video.videoWidth,
-      sourceHeight: video.videoHeight,
-      adjustments,
-      effectPreset,
-      bypassAdjustments: this.bypassAdjustments,
-      rotation: clip.rotation,
-      mirrorH: clip.mirrorH,
-      mirrorV: clip.mirrorV,
-      scaleMode: clip.scaleMode,
-      crop: clip.crop,
-      keyframe,
-      pose,
-      timeSec: this.currentTime,
-    });
-
-    this.renderTextOverlayAt(this.currentTime);
+    if (!blob) return null;
+    return { blob, width: w, height: h };
   }
 
   public captureThumbnailDataUrl(): string | undefined {
@@ -681,7 +1033,13 @@ export class PlaybackController {
       entry.el.src = '';
       entry.el.remove();
     }
+    for (const entry of this.overlayVideos.values()) {
+      entry.el.src = '';
+      entry.el.remove();
+    }
     this.audioElements.clear();
+    this.overlayVideos.clear();
+    this.imageCache.clear();
     this.domHost.remove();
     this.listeners.clear();
   }

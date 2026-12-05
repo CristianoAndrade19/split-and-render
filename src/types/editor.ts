@@ -44,7 +44,6 @@ export interface ColorWheelsValues {
 }
 
 export interface ClipAdjustments {
-  // Iluminação & Cor
   brightness: number; // -50..50
   contrast: number; // -50..50
   saturation: number; // -50..50
@@ -56,14 +55,12 @@ export interface ClipAdjustments {
   tint: number; // -50..50 (Matiz)
   fade: number; // 0..100 (Esmaecer)
 
-  // Detalhes & Efeitos Ópticos
   sharpen: number; // 0..100 (Nitidez)
   clarity: number; // 0..100 (Clareza)
   vignette: number; // -50..50 (Vinheta)
   grain: number; // 0..100 (Granulação)
   aberration: number; // 0..100 (Aberração)
 
-  // Avançados
   hsl: Record<HslChannelKey, HslChannelValues>;
   curves: CurvesValues;
   colorWheels: ColorWheelsValues;
@@ -156,6 +153,104 @@ export interface ClipCrop {
   preset: CropPreset;
 }
 
+// ---- Speed Ramps (Curva de Velocidade) ----
+export type SpeedRampPresetId =
+  | 'none'
+  | 'custom'
+  | 'montage'
+  | 'hero'
+  | 'bullet'
+  | 'flash-in'
+  | 'flash-out'
+  | 'jump-cut';
+
+export interface SpeedRampPoint {
+  t: number; // 0..1 normalized source progress
+  speed: number; // 0.2..5.0
+}
+
+export interface SpeedRampConfig {
+  enabled: boolean;
+  preset: SpeedRampPresetId;
+  points: SpeedRampPoint[];
+}
+
+// ---- Lightroom-Style Masks (por clipe, camada de ajuste ou vídeo inteiro) ----
+export type MaskShapeType = 'none' | 'linear' | 'radial' | 'rect' | 'split';
+
+export interface MaskConfig {
+  type: MaskShapeType;
+  x: number; // 0..1 center X
+  y: number; // 0..1 center Y
+  width: number; // 0.05..1.0 radius/half-width
+  height: number; // 0.05..1.0 radius/half-height
+  angleDeg: number; // -180..180
+  feather: number; // 0..100
+  invert: boolean;
+  mode: 'adjustment' | 'cutout'; // adjustment = Lightroom selective color/light, cutout = alpha crop
+}
+
+// ---- Transitions between cuts ----
+export type TransitionType =
+  | 'none'
+  | 'dissolve'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'slide-left'
+  | 'slide-right'
+  | 'slide-up'
+  | 'flash-black'
+  | 'flash-white'
+  | 'glitch'
+  | 'spin';
+
+export interface ClipTransition {
+  type: TransitionType;
+  duration: number; // 0.1..2.0 seconds
+}
+
+// ---- Canvas Background Fill (Preencher Bordas / Fundo) ----
+export type CanvasBackgroundMode = 'black' | 'blur' | 'color' | 'gradient' | 'image';
+
+export interface CanvasBackground {
+  mode: CanvasBackgroundMode;
+  color: string; // hex e.g. '#0f172a'
+  gradientColor2: string; // hex
+  gradientAngleDeg: number; // 0..360
+  blurStrength: number; // 0..100
+  imageMediaId?: string;
+}
+
+// ---- Overlays / Picture-in-Picture (Sobreposição) ----
+export type BlendModeType =
+  | 'normal'
+  | 'screen'
+  | 'multiply'
+  | 'overlay'
+  | 'lighten'
+  | 'darken'
+  | 'soft-light';
+
+export interface OverlayClip {
+  id: string;
+  mediaId: string;
+  kind: 'video' | 'image';
+  name: string;
+  sourceDuration: number;
+  trimStart: number;
+  trimEnd: number;
+  timelineStart: number;
+  x: number; // 0..1 center
+  y: number; // 0..1 center
+  scale: number; // 0.15..2.0
+  rotationDeg: number; // -180..180
+  opacity: number; // 0..1
+  blendMode: BlendModeType;
+  mask: MaskConfig;
+  volume: number;
+  muted: boolean;
+}
+
 export type EffectPresetId =
   | 'none'
   | 'cinema-glow'
@@ -171,6 +266,22 @@ export interface AdjustmentLayerClip {
   duration: number;
   adjustments: ClipAdjustments;
   effectPreset: EffectPresetId;
+  mask: MaskConfig;
+}
+
+// ---- Audio Track Clips with Beat Detection & Auto-Ducking / Volume Keyframes ----
+export interface VolumeKeyframe {
+  id: string;
+  time: number; // local seconds inside audio clip
+  volume: number; // 0..2
+}
+
+export interface AudioDuckingConfig {
+  enabled: boolean;
+  reductionPct: number; // 10..95 (% reduced during video speech)
+  threshold: number; // 0.02..0.4 (RMS speech threshold)
+  attackSec: number; // 0.05..0.8
+  releaseSec: number; // 0.1..1.5
 }
 
 export interface AudioTrackClip {
@@ -185,6 +296,10 @@ export interface AudioTrackClip {
   muted: boolean;
   fadeIn: number;
   fadeOut: number;
+  beats: number[]; // source timestamps in seconds
+  bpm?: number;
+  ducking: AudioDuckingConfig;
+  volumeKeyframes: VolumeKeyframe[];
 }
 
 export type TextStylePreset =
@@ -209,7 +324,7 @@ export interface TextOverlayClip {
 
 export interface MediaAsset {
   id: string;
-  kind?: 'video' | 'audio';
+  kind?: 'video' | 'audio' | 'image';
   name: string;
   blob: Blob;
   objectUrl: string;
@@ -230,6 +345,9 @@ export interface TimelineClip {
   trimEnd: number;
   timelineStart: number;
   speed: number;
+  speedRamp: SpeedRampConfig;
+  reversed: boolean;
+  isFreezeFrame: boolean;
   volume: number; // 0..2 (1 = 100%)
   muted: boolean;
   mirrorH: boolean;
@@ -237,9 +355,11 @@ export interface TimelineClip {
   rotation: 0 | 90 | 180 | 270;
   scaleMode: 'fit' | 'fill';
   crop: ClipCrop;
+  mask: MaskConfig;
   keyframes: TransformKeyframe[];
   adjustments: ClipAdjustments;
   animation: ClipAnimation;
+  transitionOut?: ClipTransition; // transition from this clip to the next clip
 }
 
 export type AspectRatioOption = 'original' | '9:16' | '16:9' | '1:1' | '4:5' | '4:3';
@@ -261,11 +381,14 @@ export interface Project {
   createdAt: number;
   updatedAt: number;
   aspectRatio: AspectRatioOption;
+  canvasBackground: CanvasBackground;
   clips: TimelineClip[];
+  overlayClips: OverlayClip[];
   adjustmentClips: AdjustmentLayerClip[];
   audioClips: AudioTrackClip[];
   textClips: TextOverlayClip[];
   globalAdjustments: ClipAdjustments;
+  globalMask: MaskConfig;
   hasGlobalAdjustmentLayer: boolean;
   globalMuted: boolean;
   exportSettings: ExportSettings;
@@ -274,6 +397,7 @@ export interface Project {
 
 export type SelectedLayer =
   | { kind: 'video'; id: string }
+  | { kind: 'overlay'; id: string }
   | { kind: 'adjustment'; id: string }
   | { kind: 'audio'; id: string }
   | { kind: 'text'; id: string }
@@ -287,6 +411,10 @@ export type ActiveDrawer =
   | 'keyframes'
   | 'crop'
   | 'speed'
+  | 'mask'
+  | 'transition'
+  | 'overlay'
+  | 'canvas'
   | 'volume'
   | 'aspect'
   | 'audio'

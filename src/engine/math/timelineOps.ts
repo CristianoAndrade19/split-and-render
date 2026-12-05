@@ -1,19 +1,30 @@
 import { HSL_CHANNELS, cloneAdjustments, createDefaultAdjustments } from '../../constants/adjustments';
 import type {
   AdjustmentLayerClip,
+  AudioDuckingConfig,
   AudioTrackClip,
+  CanvasBackground,
   ClipAdjustments,
   ClipCrop,
+  ClipTransition,
   CropPreset,
   CurvePoint,
   EffectPresetId,
   HslChannelKey,
   KeyframeEasing,
+  MaskConfig,
+  OverlayClip,
   Project,
   TextOverlayClip,
   TimelineClip,
   TransformKeyframe,
+  VolumeKeyframe,
 } from '../../types/editor';
+import {
+  computeSpeedRampDuration,
+  createDefaultSpeedRamp,
+  mapLocalTimeToSourceOffset,
+} from './speedRamp';
 
 export const MIN_CLIP_DURATION_SEC = 0.1;
 
@@ -28,16 +39,57 @@ export function createDefaultCrop(): ClipCrop {
   };
 }
 
-export function normalizeClip(clip: Partial<TimelineClip> & Pick<TimelineClip, 'id' | 'mediaId' | 'name' | 'sourceDuration' | 'trimStart' | 'trimEnd' | 'timelineStart'>): TimelineClip {
+export function createDefaultMask(mode: 'adjustment' | 'cutout' = 'adjustment'): MaskConfig {
+  return {
+    type: 'none',
+    x: 0.5,
+    y: 0.5,
+    width: 0.35,
+    height: 0.35,
+    angleDeg: 0,
+    feather: 28,
+    invert: false,
+    mode,
+  };
+}
+
+export function createDefaultCanvasBackground(): CanvasBackground {
+  return {
+    mode: 'black',
+    color: '#0f172a',
+    gradientColor2: '#1e1b4b',
+    gradientAngleDeg: 135,
+    blurStrength: 65,
+  };
+}
+
+export function createDefaultAudioDucking(): AudioDuckingConfig {
+  return {
+    enabled: false,
+    reductionPct: 70,
+    threshold: 0.08,
+    attackSec: 0.15,
+    releaseSec: 0.45,
+  };
+}
+
+export function normalizeClip(
+  clip: Partial<TimelineClip> &
+    Pick<
+      TimelineClip,
+      'id' | 'mediaId' | 'name' | 'sourceDuration' | 'trimStart' | 'trimEnd' | 'timelineStart'
+    >,
+): TimelineClip {
   return {
     speed: 1,
+    reversed: false,
+    isFreezeFrame: false,
     volume: 1,
     muted: false,
     mirrorH: false,
     mirrorV: false,
     rotation: 0,
     scaleMode: 'fit',
-    crop: createDefaultCrop(),
     keyframes: [],
     adjustments: createDefaultAdjustments(),
     animation: {
@@ -47,25 +99,77 @@ export function normalizeClip(clip: Partial<TimelineClip> & Pick<TimelineClip, '
       outDuration: 0.5,
     },
     ...clip,
+    speedRamp: clip.speedRamp
+      ? { ...createDefaultSpeedRamp(), ...clip.speedRamp }
+      : createDefaultSpeedRamp(),
+    mask: clip.mask
+      ? { ...createDefaultMask('adjustment'), ...clip.mask }
+      : createDefaultMask('adjustment'),
+    crop: clip.crop ? { ...createDefaultCrop(), ...clip.crop } : createDefaultCrop(),
+  };
+}
+
+export function normalizeAudioClip(a: AudioTrackClip): AudioTrackClip {
+  return {
+    ...a,
+    beats: Array.isArray(a.beats) ? a.beats : [],
+    ducking: a.ducking ? { ...createDefaultAudioDucking(), ...a.ducking } : createDefaultAudioDucking(),
+    volumeKeyframes: Array.isArray(a.volumeKeyframes) ? a.volumeKeyframes : [],
+  };
+}
+
+export function normalizeAdjustmentClip(adj: AdjustmentLayerClip): AdjustmentLayerClip {
+  return {
+    ...adj,
+    mask: adj.mask ? { ...createDefaultMask('adjustment'), ...adj.mask } : createDefaultMask('adjustment'),
+  };
+}
+
+export function normalizeOverlayClip(ov: OverlayClip): OverlayClip {
+  return {
+    ...ov,
+    mask: ov.mask ? { ...createDefaultMask('cutout'), ...ov.mask } : createDefaultMask('cutout'),
   };
 }
 
 export function normalizeProject(project: Project): Project {
   return {
     ...project,
+    canvasBackground: project.canvasBackground
+      ? { ...createDefaultCanvasBackground(), ...project.canvasBackground }
+      : createDefaultCanvasBackground(),
+    globalMask: project.globalMask
+      ? { ...createDefaultMask('adjustment'), ...project.globalMask }
+      : createDefaultMask('adjustment'),
     clips: (project.clips || []).map((c) => normalizeClip(c)),
-    adjustmentClips: Array.isArray(project.adjustmentClips) ? project.adjustmentClips : [],
-    audioClips: Array.isArray(project.audioClips) ? project.audioClips : [],
+    overlayClips: Array.isArray(project.overlayClips)
+      ? project.overlayClips.map(normalizeOverlayClip)
+      : [],
+    adjustmentClips: Array.isArray(project.adjustmentClips)
+      ? project.adjustmentClips.map(normalizeAdjustmentClip)
+      : [],
+    audioClips: Array.isArray(project.audioClips)
+      ? project.audioClips.map(normalizeAudioClip)
+      : [],
     textClips: Array.isArray(project.textClips) ? project.textClips : [],
   };
 }
 
-export function getClipDuration(clip: Pick<TimelineClip, 'trimStart' | 'trimEnd' | 'speed'>): number {
-  const speed = Math.max(0.1, clip.speed || 1);
-  return Math.max(MIN_CLIP_DURATION_SEC, (clip.trimEnd - clip.trimStart) / speed);
+export function getClipDuration(
+  clip: Pick<TimelineClip, 'trimStart' | 'trimEnd' | 'speed' | 'speedRamp'>,
+): number {
+  const sourceSpan = Math.max(0.05, clip.trimEnd - clip.trimStart);
+  return Math.max(
+    MIN_CLIP_DURATION_SEC,
+    computeSpeedRampDuration(sourceSpan, clip.speed || 1, clip.speedRamp),
+  );
 }
 
 export function getAudioClipDuration(clip: Pick<AudioTrackClip, 'trimStart' | 'trimEnd'>): number {
+  return Math.max(MIN_CLIP_DURATION_SEC, clip.trimEnd - clip.trimStart);
+}
+
+export function getOverlayClipDuration(clip: Pick<OverlayClip, 'trimStart' | 'trimEnd'>): number {
   return Math.max(MIN_CLIP_DURATION_SEC, clip.trimEnd - clip.trimStart);
 }
 
@@ -90,8 +194,13 @@ export function getTotalTimelineDuration(clips: TimelineClip[]): number {
   return last.timelineStart + getClipDuration(last);
 }
 
-export function getTotalProjectDuration(project: Pick<Project, 'clips' | 'adjustmentClips' | 'audioClips' | 'textClips'>): number {
+export function getTotalProjectDuration(
+  project: Pick<Project, 'clips' | 'overlayClips' | 'adjustmentClips' | 'audioClips' | 'textClips'>,
+): number {
   let maxEnd = getTotalTimelineDuration(project.clips);
+  for (const ov of project.overlayClips || []) {
+    maxEnd = Math.max(maxEnd, ov.timelineStart + getOverlayClipDuration(ov));
+  }
   for (const a of project.audioClips || []) {
     maxEnd = Math.max(maxEnd, a.timelineStart + getAudioClipDuration(a));
   }
@@ -104,10 +213,42 @@ export function getTotalProjectDuration(project: Pick<Project, 'clips' | 'adjust
   return maxEnd;
 }
 
+/**
+ * Computes sourceTime & instantaneous speed for a clip at localTime, supporting speed ramps, freeze frame, and reverse.
+ */
+export function resolveClipSourceTime(
+  clip: TimelineClip,
+  localTime: number,
+): { sourceTime: number; instantSpeed: number } {
+  if (clip.isFreezeFrame) {
+    return { sourceTime: 0, instantSpeed: 1 };
+  }
+  const sourceSpan = Math.max(0.05, clip.trimEnd - clip.trimStart);
+  const { sourceOffset, instantSpeed } = mapLocalTimeToSourceOffset(
+    localTime,
+    sourceSpan,
+    clip.speed || 1,
+    clip.speedRamp,
+  );
+  const rawTime = clip.reversed
+    ? clip.trimEnd - sourceOffset
+    : clip.trimStart + sourceOffset;
+  return {
+    sourceTime: Math.max(clip.trimStart, Math.min(clip.trimEnd, rawTime)),
+    instantSpeed,
+  };
+}
+
 export function findClipAtTime(
   clips: TimelineClip[],
   timeSec: number,
-): { clip: TimelineClip; index: number; localTime: number; sourceTime: number } | null {
+): {
+  clip: TimelineClip;
+  index: number;
+  localTime: number;
+  sourceTime: number;
+  instantSpeed: number;
+} | null {
   if (clips.length === 0) return null;
   const clamped = Math.max(0, timeSec);
   for (let i = 0; i < clips.length; i++) {
@@ -115,16 +256,93 @@ export function findClipAtTime(
     const dur = getClipDuration(clip);
     const end = clip.timelineStart + dur;
     const isLast = i === clips.length - 1;
-    if (clamped >= clip.timelineStart - 1e-4 && (clamped < end - 1e-4 || (isLast && clamped <= end + 1e-4))) {
+    if (
+      clamped >= clip.timelineStart - 1e-4 &&
+      (clamped < end - 1e-4 || (isLast && clamped <= end + 1e-4))
+    ) {
       const localTime = Math.max(0, Math.min(dur, clamped - clip.timelineStart));
-      const sourceTime = Math.min(
-        clip.trimEnd,
-        Math.max(clip.trimStart, clip.trimStart + localTime * Math.max(0.1, clip.speed)),
-      );
-      return { clip, index: i, localTime, sourceTime };
+      const { sourceTime, instantSpeed } = resolveClipSourceTime(clip, localTime);
+      return { clip, index: i, localTime, sourceTime, instantSpeed };
     }
   }
   return null;
+}
+
+/**
+ * Checks whether timeSec falls inside an active transition window between clip[i] and clip[i+1].
+ * Transition spans [cutTime - halfDur, cutTime + halfDur] centered cleanly on the cut point!
+ */
+export interface ActiveTransitionState {
+  outgoingClip: TimelineClip;
+  outgoingLocalTime: number;
+  outgoingSourceTime: number;
+  incomingClip: TimelineClip;
+  incomingLocalTime: number;
+  incomingSourceTime: number;
+  transition: ClipTransition;
+  progress: number; // 0..1
+}
+
+export function findActiveTransitionAtTime(
+  clips: TimelineClip[],
+  timeSec: number,
+): ActiveTransitionState | null {
+  for (let i = 0; i < clips.length - 1; i++) {
+    const outClip = clips[i];
+    const tr = outClip.transitionOut;
+    if (!tr || tr.type === 'none' || tr.duration <= 0.02) continue;
+
+    const inClip = clips[i + 1];
+    const outDur = getClipDuration(outClip);
+    const inDur = getClipDuration(inClip);
+    const maxSafeDur = Math.min(tr.duration, outDur * 0.9, inDur * 0.9);
+    if (maxSafeDur <= 0.04) continue;
+
+    const cutTime = outClip.timelineStart + outDur;
+    const startT = cutTime - maxSafeDur * 0.5;
+    const endT = cutTime + maxSafeDur * 0.5;
+
+    if (timeSec >= startT && timeSec <= endT) {
+      const progress = Math.max(0, Math.min(1, (timeSec - startT) / maxSafeDur));
+      const outLocal = Math.max(0, Math.min(outDur, timeSec - outClip.timelineStart));
+      // Hold near end of outgoing clip once past cutTime, and near start of incoming before cutTime
+      const inLocal = Math.max(0, Math.min(inDur, timeSec - inClip.timelineStart));
+      return {
+        outgoingClip: outClip,
+        outgoingLocalTime: outLocal,
+        outgoingSourceTime: resolveClipSourceTime(outClip, outLocal).sourceTime,
+        incomingClip: inClip,
+        incomingLocalTime: inLocal,
+        incomingSourceTime: resolveClipSourceTime(inClip, inLocal).sourceTime,
+        transition: { ...tr, duration: maxSafeDur },
+        progress,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Reorders main track video clips cleanly and recomputes magnetic timelineStart positions.
+ */
+export function reorderVideoClips(
+  clips: TimelineClip[],
+  fromIndex: number,
+  toIndex: number,
+): TimelineClip[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= clips.length ||
+    toIndex >= clips.length
+  ) {
+    return clips;
+  }
+  const next = [...clips];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return recomputeTimelineStarts(next);
 }
 
 function clampAnimationDurations(clip: TimelineClip): TimelineClip {
@@ -141,9 +359,6 @@ function clampAnimationDurations(clip: TimelineClip): TimelineClip {
   };
 }
 
-/**
- * Evaluates Vegas/CapCut-style manual zoom/pan/rotation keyframes at local clip time.
- */
 export interface KeyframeTransformState {
   zoom: number;
   panX: number;
@@ -203,9 +418,27 @@ export function evaluateClipKeyframes(
   return { zoom: 1, panX: 0, panY: 0, rotationDeg: 0 };
 }
 
-/**
- * Computes centered crop margins (left/right/top/bottom) for a desired crop aspect ratio.
- */
+export function evaluateVolumeKeyframes(
+  baseVolume: number,
+  keyframes: VolumeKeyframe[] | undefined,
+  localTime: number,
+): number {
+  if (!keyframes || keyframes.length === 0) return baseVolume;
+  const sorted = [...keyframes].sort((a, b) => a.time - b.time);
+  if (sorted.length === 1 || localTime <= sorted[0].time) return sorted[0].volume;
+  const last = sorted[sorted.length - 1];
+  if (localTime >= last.time) return last.volume;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (localTime >= a.time && localTime <= b.time) {
+      const t = (localTime - a.time) / Math.max(1e-5, b.time - a.time);
+      return a.volume + (b.volume - a.volume) * t;
+    }
+  }
+  return baseVolume;
+}
+
 export function computeCropForPreset(
   videoAspect: number,
   preset: CropPreset,
@@ -234,20 +467,15 @@ export function computeCropForPreset(
     return { left: 0, right: 0, top: 0, bottom: 0, fineRotationDeg, preset };
   }
   if (target < videoAspect) {
-    // Crop left & right
     const keepWidthRatio = target / videoAspect;
     const margin = Math.min(0.45, Math.max(0, (1 - keepWidthRatio) / 2));
     return { left: margin, right: margin, top: 0, bottom: 0, fineRotationDeg, preset };
   }
-  // Crop top & bottom
   const keepHeightRatio = videoAspect / target;
   const margin = Math.min(0.45, Math.max(0, (1 - keepHeightRatio) / 2));
   return { left: 0, right: 0, top: margin, bottom: margin, fineRotationDeg, preset };
 }
 
-/**
- * Splits a clip at the current playhead time, preserving adjustments, crop, and remapping keyframes.
- */
 export function splitClipAtPlayhead(
   clips: TimelineClip[],
   clipId: string,
@@ -265,18 +493,17 @@ export function splitClipAtPlayhead(
     return null;
   }
 
-  const splitSourceTime = target.trimStart + localTime * target.speed;
+  const splitSourceTime = target.isFreezeFrame
+    ? target.trimStart + localTime
+    : resolveClipSourceTime(target, localTime).sourceTime;
   const rightId = generateId();
 
-  // Split & remap keyframes seamlessly (evaluating boundary state if keyframes straddle the cut)
   const kfs = target.keyframes || [];
   let leftKeyframes: TransformKeyframe[] = [];
   let rightKeyframes: TransformKeyframe[] = [];
   if (kfs.length > 0) {
     const boundaryPose = evaluateClipKeyframes(kfs, localTime);
-    leftKeyframes = kfs
-      .filter((k) => k.time <= localTime + 0.001)
-      .map((k) => ({ ...k }));
+    leftKeyframes = kfs.filter((k) => k.time <= localTime + 0.001).map((k) => ({ ...k }));
     rightKeyframes = kfs
       .filter((k) => k.time >= localTime - 0.001)
       .map((k) => ({
@@ -305,12 +532,21 @@ export function splitClipAtPlayhead(
     }
   }
 
+  const leftTrimStart = target.reversed ? splitSourceTime : target.trimStart;
+  const leftTrimEnd = target.reversed ? target.trimEnd : splitSourceTime;
+  const rightTrimStart = target.reversed ? target.trimStart : splitSourceTime;
+  const rightTrimEnd = target.reversed ? splitSourceTime : target.trimEnd;
+
   const leftClip = clampAnimationDurations({
     ...target,
-    trimEnd: splitSourceTime,
+    trimStart: leftTrimStart,
+    trimEnd: leftTrimEnd,
     crop: { ...(target.crop || createDefaultCrop()) },
+    mask: { ...(target.mask || createDefaultMask('adjustment')) },
+    speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
     keyframes: leftKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
+    transitionOut: undefined,
     animation: {
       inType: target.animation.inType,
       inDuration: target.animation.inDuration,
@@ -322,8 +558,11 @@ export function splitClipAtPlayhead(
   const rightClip = clampAnimationDurations({
     ...target,
     id: rightId,
-    trimStart: splitSourceTime,
+    trimStart: rightTrimStart,
+    trimEnd: rightTrimEnd,
     crop: { ...(target.crop || createDefaultCrop()) },
+    mask: { ...(target.mask || createDefaultMask('adjustment')) },
+    speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
     keyframes: rightKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
     animation: {
@@ -342,9 +581,6 @@ export function splitClipAtPlayhead(
   };
 }
 
-/**
- * Trims either the start or end handle of a clip in timeline seconds, keeping magnetic alignment.
- */
 export function trimClipEdge(
   clips: TimelineClip[],
   clipId: string,
@@ -362,7 +598,14 @@ export function trimClipEdge(
   let nextTrimStart = clip.trimStart;
   let nextTrimEnd = clip.trimEnd;
 
-  if (edge === 'start') {
+  if (clip.isFreezeFrame) {
+    if (edge === 'end') {
+      nextTrimEnd = Math.max(0.2, Math.min(30, clip.trimEnd + deltaTimelineSec));
+    } else {
+      const nextDur = Math.max(0.2, Math.min(30, clip.trimEnd - deltaTimelineSec));
+      nextTrimEnd = nextDur;
+    }
+  } else if (edge === 'start') {
     nextTrimStart = Math.max(
       0,
       Math.min(clip.trimEnd - minSourceSpan, clip.trimStart + deltaSource),
@@ -374,20 +617,15 @@ export function trimClipEdge(
     );
   }
 
-  const updated = clampAnimationDurations({
+  const next = [...clips];
+  next[idx] = clampAnimationDurations({
     ...clip,
     trimStart: nextTrimStart,
     trimEnd: nextTrimEnd,
   });
-
-  const next = [...clips];
-  next[idx] = updated;
   return recomputeTimelineStarts(next);
 }
 
-/**
- * Deterministic trim based on initial clip bounds + total accumulated timeline delta (zero drift while dragging).
- */
 export function trimClipFromSnapshot(
   clips: TimelineClip[],
   clipId: string,
@@ -406,7 +644,13 @@ export function trimClipFromSnapshot(
   let nextTrimStart = initialTrimStart;
   let nextTrimEnd = initialTrimEnd;
 
-  if (edge === 'start') {
+  if (clip.isFreezeFrame) {
+    if (edge === 'end') {
+      nextTrimEnd = Math.max(0.2, Math.min(30, initialTrimEnd + totalDeltaTimelineSec));
+    } else {
+      nextTrimEnd = Math.max(0.2, Math.min(30, initialTrimEnd - totalDeltaTimelineSec));
+    }
+  } else if (edge === 'start') {
     nextTrimStart = Math.max(
       0,
       Math.min(initialTrimEnd - minSourceSpan, initialTrimStart + deltaSource),
@@ -427,9 +671,6 @@ export function trimClipFromSnapshot(
   return recomputeTimelineStarts(next);
 }
 
-/**
- * Trims start or end of any overlay span (Adjustment/Effect Layer or Text/Subtitle Layer).
- */
 export function trimOverlaySpan(
   initialStart: number,
   initialDuration: number,
@@ -452,9 +693,44 @@ export function trimOverlaySpan(
   };
 }
 
-/**
- * Trims start or end of an audio track clip using initial snapshot values.
- */
+export function trimOverlayClipFromSnapshot(
+  clip: OverlayClip,
+  edge: 'start' | 'end',
+  initialTimelineStart: number,
+  initialTrimStart: number,
+  initialTrimEnd: number,
+  totalDeltaSec: number,
+): OverlayClip {
+  if (clip.kind === 'image') {
+    const initialDur = initialTrimEnd - initialTrimStart;
+    const span = trimOverlaySpan(initialTimelineStart, initialDur, edge, totalDeltaSec, 0.2);
+    return {
+      ...clip,
+      timelineStart: span.timelineStart,
+      trimStart: 0,
+      trimEnd: span.duration,
+    };
+  }
+  if (edge === 'start') {
+    const maxDelta = initialTrimEnd - initialTrimStart - MIN_CLIP_DURATION_SEC;
+    const minDelta = Math.max(-initialTrimStart, -initialTimelineStart);
+    const clamped = Math.max(minDelta, Math.min(maxDelta, totalDeltaSec));
+    return {
+      ...clip,
+      timelineStart: Number((initialTimelineStart + clamped).toFixed(3)),
+      trimStart: Number((initialTrimStart + clamped).toFixed(3)),
+    };
+  }
+  const nextTrimEnd = Math.max(
+    initialTrimStart + MIN_CLIP_DURATION_SEC,
+    Math.min(clip.sourceDuration, initialTrimEnd + totalDeltaSec),
+  );
+  return {
+    ...clip,
+    trimEnd: Number(nextTrimEnd.toFixed(3)),
+  };
+}
+
 export function trimAudioClipFromSnapshot(
   clip: AudioTrackClip,
   edge: 'start' | 'end',
@@ -519,12 +795,12 @@ export function splitAudioClipAtTime(
 export interface AnimationPose {
   opacity: number;
   scale: number;
-  translateX: number; // normalized [-1..1]
-  translateY: number; // normalized [-1..1]
-  blur: number; // 0..1
+  translateX: number;
+  translateY: number;
+  blur: number;
   flashColor: [number, number, number];
-  flashAlpha: number; // 0..1
-  audioGain: number; // 0..1
+  flashAlpha: number;
+  audioGain: number;
 }
 
 function easeOutCubic(t: number): number {
@@ -595,8 +871,8 @@ export function computeClipAnimationPose(clip: TimelineClip, localTime: number):
 
   const timeRemaining = dur - localTime;
   if (outType !== 'none' && outDuration > 0 && timeRemaining < outDuration) {
-    const p = Math.max(0, Math.min(1, timeRemaining / outDuration)); // 1 -> 0
-    const outProgress = 1 - p; // 0 -> 1
+    const p = Math.max(0, Math.min(1, timeRemaining / outDuration));
+    const outProgress = 1 - p;
     const e = easeInCubic(outProgress);
     switch (outType) {
       case 'fade':
@@ -690,9 +966,6 @@ function mergeCurvePoints(base: CurvePoint[], global: CurvePoint[]): CurvePoint[
   }));
 }
 
-/**
- * Merges clip-level adjustments with an overlay/global adjustment.
- */
 export function mergeAdjustments(
   clipAdj: ClipAdjustments,
   globalAdj: ClipAdjustments,
@@ -759,31 +1032,62 @@ export function mergeAdjustments(
 }
 
 /**
- * Evaluates effective color adjustments + active visual effect preset at a given timeline timestamp.
+ * Evaluates effective color adjustments, effect preset, AND Lightroom-style mask (per clip, active adjustment layer, or whole video).
  */
 export function getEffectiveAdjustmentsAtTime(
   clip: TimelineClip,
   project: Project,
   timeSec: number,
-): { adjustments: ClipAdjustments; effectPreset: EffectPresetId } {
+): { adjustments: ClipAdjustments; effectPreset: EffectPresetId; mask: MaskConfig } {
   let combined = mergeAdjustments(
     clip.adjustments,
     project.globalAdjustments,
     project.hasGlobalAdjustmentLayer,
   );
   let effectPreset: EffectPresetId = 'none';
+  let activeMask: MaskConfig =
+    clip.mask && clip.mask.type !== 'none'
+      ? clip.mask
+      : project.globalMask && project.globalMask.type !== 'none'
+        ? project.globalMask
+        : createDefaultMask('adjustment');
 
   const layers: AdjustmentLayerClip[] = project.adjustmentClips || [];
   for (const layer of layers) {
-    if (timeSec >= layer.timelineStart - 1e-4 && timeSec <= layer.timelineStart + layer.duration + 1e-4) {
+    if (
+      timeSec >= layer.timelineStart - 1e-4 &&
+      timeSec <= layer.timelineStart + layer.duration + 1e-4
+    ) {
       combined = mergeAdjustments(combined, layer.adjustments, true);
       if (layer.effectPreset && layer.effectPreset !== 'none') {
         effectPreset = layer.effectPreset;
       }
+      if (layer.mask && layer.mask.type !== 'none') {
+        activeMask = layer.mask;
+      }
     }
   }
 
-  return { adjustments: combined, effectPreset };
+  return { adjustments: combined, effectPreset, mask: activeMask };
+}
+
+export function getActiveOverlaysAtTime(
+  overlays: OverlayClip[] | undefined,
+  timeSec: number,
+): { clip: OverlayClip; localTime: number; sourceTime: number }[] {
+  if (!overlays || overlays.length === 0) return [];
+  const list: { clip: OverlayClip; localTime: number; sourceTime: number }[] = [];
+  for (const clip of overlays) {
+    const dur = getOverlayClipDuration(clip);
+    const end = clip.timelineStart + dur;
+    if (timeSec >= clip.timelineStart - 1e-4 && timeSec <= end + 1e-4) {
+      const localTime = Math.max(0, Math.min(dur, timeSec - clip.timelineStart));
+      const sourceTime =
+        clip.kind === 'image' ? 0 : Math.min(clip.trimEnd, clip.trimStart + localTime);
+      list.push({ clip, localTime, sourceTime });
+    }
+  }
+  return list;
 }
 
 export function getActiveTextClipsAtTime(
