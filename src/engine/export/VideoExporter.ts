@@ -13,6 +13,7 @@ import {
   computeDuckingGainEnvelope,
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
+import { buildVarispeedAudioBuffer } from '../audio/varispeedResampler';
 import {
   computeClipAnimationPose,
   evaluateClipKeyframes,
@@ -213,27 +214,6 @@ async function loadImageAsset(asset: MediaAsset | undefined): Promise<HTMLImageE
   });
 }
 
-function reverseAudioBufferSegment(
-  ctx: OfflineAudioContext,
-  srcBuffer: AudioBuffer,
-  trimStart: number,
-  trimEnd: number,
-): AudioBuffer {
-  const sr = srcBuffer.sampleRate;
-  const s0 = Math.max(0, Math.floor(trimStart * sr));
-  const s1 = Math.min(srcBuffer.length, Math.ceil(trimEnd * sr));
-  const len = Math.max(1, s1 - s0);
-  const out = ctx.createBuffer(srcBuffer.numberOfChannels, len, sr);
-  for (let ch = 0; ch < srcBuffer.numberOfChannels; ch++) {
-    const srcData = srcBuffer.getChannelData(ch);
-    const dstData = out.getChannelData(ch);
-    for (let i = 0; i < len; i++) {
-      dstData[i] = srcData[s1 - 1 - i];
-    }
-  }
-  return out;
-}
-
 async function selectSupportedVideoConfig(
   width: number,
   height: number,
@@ -349,7 +329,7 @@ async function renderMixedAudioBuffer(
 
   let scheduledAny = false;
 
-  // 1. Video clip audio tracks (supporting Reversed audio!)
+  // 1. Video clip audio tracks with true CapCut varispeed pitch shift (constant speed, speed ramp pitch curve, and reverse!)
   for (const clip of project.clips) {
     if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001) continue;
     const asset = mediaMap[clip.mediaId];
@@ -359,10 +339,11 @@ async function renderMixedAudioBuffer(
 
     const src = offlineCtx.createBufferSource();
     const clipDur = getClipDuration(clip);
-    const effectiveRate = clip.speedRamp?.enabled
-      ? Math.max(0.25, Math.min(4, (clip.trimEnd - clip.trimStart) / Math.max(0.1, clipDur)))
-      : Math.max(0.25, Math.min(4, clip.speed));
-    src.playbackRate.value = effectiveRate;
+
+    const needsVarispeedResample =
+      clip.reversed ||
+      Boolean(clip.speedRamp?.enabled) ||
+      Math.abs((clip.speed || 1) - 1) > 0.001;
 
     const gainNode = offlineCtx.createGain();
     const baseGain = Math.max(0, Math.min(2, clip.volume));
@@ -385,11 +366,23 @@ async function renderMixedAudioBuffer(
     src.connect(gainNode);
     gainNode.connect(offlineCtx.destination);
 
-    if (clip.reversed) {
-      src.buffer = reverseAudioBufferSegment(offlineCtx, decoded, clip.trimStart, clip.trimEnd);
-      src.start(clip.timelineStart, 0, Math.max(0.01, clip.trimEnd - clip.trimStart));
+    if (needsVarispeedResample) {
+      // Sample-accurate cubic varispeed buffer: exact pitch curve on speed ramps, slow=grave, fast=agudo, + reverse!
+      const resampled = buildVarispeedAudioBuffer(
+        offlineCtx,
+        decoded,
+        clip.trimStart,
+        clip.trimEnd,
+        clip.speed || 1,
+        clip.speedRamp,
+        clip.reversed,
+      );
+      src.buffer = resampled;
+      src.playbackRate.value = 1.0;
+      src.start(clip.timelineStart, 0, resampled.duration);
     } else {
       src.buffer = decoded;
+      src.playbackRate.value = 1.0;
       src.start(clip.timelineStart, clip.trimStart, Math.max(0.01, clip.trimEnd - clip.trimStart));
     }
     scheduledAny = true;

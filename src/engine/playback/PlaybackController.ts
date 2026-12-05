@@ -11,6 +11,7 @@ import {
   evaluateAudioClipGainAtTime,
   type SpeechEnvelope,
 } from '../audio/audioDucking';
+import { resamplePcmVarispeed } from '../audio/varispeedResampler';
 import {
   computeClipAnimationPose,
   evaluateClipKeyframes,
@@ -26,6 +27,39 @@ import { drawTextOverlays } from '../render/textOverlayRenderer';
 import type { RenderFrameParams, RenderOverlayParams, VideoRenderer } from '../webgl/VideoRenderer';
 
 type TimeListener = (timeSec: number, isPlaying: boolean) => void;
+
+const MAX_VARISPEED_DECODE_BYTES = 120 * 1024 * 1024;
+
+function disablePitchPreservation(media: HTMLMediaElement) {
+  const m = media as HTMLMediaElement & {
+    preservesPitch?: boolean;
+    webkitPreservesPitch?: boolean;
+    mozPreservesPitch?: boolean;
+  };
+  try {
+    if ('preservesPitch' in m) m.preservesPitch = false;
+    if ('webkitPreservesPitch' in m) m.webkitPreservesPitch = false;
+    if ('mozPreservesPitch' in m) m.mozPreservesPitch = false;
+  } catch {
+    // ignore
+  }
+}
+
+function clipNeedsWebAudioVarispeed(clip: TimelineClip): boolean {
+  return (
+    Boolean(clip.speedRamp?.enabled) ||
+    clip.reversed ||
+    clip.speed < 0.5 ||
+    clip.speed > 4.0
+  );
+}
+
+function getVarispeedClipSignature(clip: TimelineClip): string {
+  const rampSig = clip.speedRamp?.enabled
+    ? clip.speedRamp.points.map((p) => `${p.t.toFixed(3)}:${p.speed.toFixed(2)}`).join(',')
+    : 'off';
+  return `${clip.mediaId}|${clip.trimStart.toFixed(3)}|${clip.trimEnd.toFixed(3)}|${clip.speed.toFixed(2)}|${clip.reversed ? 1 : 0}|${rampSig}`;
+}
 
 export class PlaybackController {
   private domHost: HTMLDivElement;
@@ -48,6 +82,20 @@ export class PlaybackController {
   private speechEnvelope: SpeechEnvelope | null = null;
   private duckingGainCache = new Map<string, Float32Array | null>();
   private lastSpeechSig = '';
+
+  // Live Web Audio Varispeed Engine (exact continuous pitch curves on Speed Ramps, <0.5x slow-mo, & reverse!)
+  private liveAudioCtx: AudioContext | null = null;
+  private decodedVideoAudio = new Map<string, AudioBuffer | null>();
+  private decodingVideoAudio = new Set<string>();
+  private varispeedBufferCache = new Map<string, AudioBuffer>();
+  private activeVarispeedNode: {
+    clipId: string;
+    sig: string;
+    source: AudioBufferSourceNode;
+    gain: GainNode;
+    startedAtCtx: number;
+    startedAtLocal: number;
+  } | null = null;
 
   private renderer: VideoRenderer | null = null;
   private overlayCanvas: HTMLCanvasElement | null = null;
@@ -109,6 +157,7 @@ export class PlaybackController {
     v.setAttribute('webkit-playsinline', 'true');
     v.preload = 'auto';
     v.muted = true;
+    disablePitchPreservation(v);
     v.style.width = '16px';
     v.style.height = '16px';
     v.style.objectFit = 'cover';
@@ -216,6 +265,7 @@ export class PlaybackController {
     this.syncAudioPoolElements(project);
     this.syncOverlayVideoElements(project);
     this.refreshDuckingEnvelopesIfNeeded(project);
+    this.prewarmVarispeedAudioIfNeeded(project);
 
     const total = getTotalProjectDuration(project);
     if (this.currentTime > total) {
@@ -352,6 +402,173 @@ export class PlaybackController {
     return this.activeSlot === 'A' ? this.videoB : this.videoA;
   }
 
+  private ensureLiveAudioCtx(): AudioContext | null {
+    if (this.liveAudioCtx) {
+      if (this.liveAudioCtx.state === 'suspended') {
+        this.liveAudioCtx.resume().catch(() => {});
+      }
+      return this.liveAudioCtx;
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      this.liveAudioCtx = new AudioCtx();
+      return this.liveAudioCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  private prewarmVarispeedAudioIfNeeded(project: Project) {
+    for (const clip of project.clips) {
+      if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001) continue;
+      if (!clipNeedsWebAudioVarispeed(clip)) continue;
+      this.requestDecodeVideoAudio(clip.mediaId);
+    }
+  }
+
+  private requestDecodeVideoAudio(mediaId: string) {
+    if (this.decodedVideoAudio.has(mediaId) || this.decodingVideoAudio.has(mediaId)) return;
+    const asset = this.mediaMap[mediaId];
+    if (!asset || asset.kind === 'image' || asset.sizeBytes > MAX_VARISPEED_DECODE_BYTES) {
+      this.decodedVideoAudio.set(mediaId, null);
+      return;
+    }
+    const ctx = this.liveAudioCtx;
+    if (!ctx) return;
+
+    this.decodingVideoAudio.add(mediaId);
+    void asset.blob
+      .arrayBuffer()
+      .then((buf) => ctx.decodeAudioData(buf))
+      .then((decoded) => {
+        this.decodedVideoAudio.set(mediaId, decoded);
+        this.decodingVideoAudio.delete(mediaId);
+      })
+      .catch(() => {
+        this.decodedVideoAudio.set(mediaId, null);
+        this.decodingVideoAudio.delete(mediaId);
+      });
+  }
+
+  private getOrBuildVarispeedBuffer(clip: TimelineClip): AudioBuffer | null {
+    const ctx = this.liveAudioCtx;
+    if (!ctx) return null;
+    const sig = getVarispeedClipSignature(clip);
+    const cached = this.varispeedBufferCache.get(sig);
+    if (cached) return cached;
+
+    const decoded = this.decodedVideoAudio.get(clip.mediaId);
+    if (!decoded) {
+      this.requestDecodeVideoAudio(clip.mediaId);
+      return null;
+    }
+
+    const srcChannels: Float32Array[] = [];
+    for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+      srcChannels.push(decoded.getChannelData(ch));
+    }
+
+    const res = resamplePcmVarispeed({
+      srcChannels,
+      srcSampleRate: decoded.sampleRate,
+      outSampleRate: ctx.sampleRate,
+      trimStart: clip.trimStart,
+      trimEnd: clip.trimEnd,
+      speed: clip.speed || 1,
+      speedRamp: clip.speedRamp,
+      reversed: clip.reversed,
+    });
+
+    const outBuf = ctx.createBuffer(res.channels.length, res.channels[0].length, ctx.sampleRate);
+    for (let ch = 0; ch < res.channels.length; ch++) {
+      outBuf.getChannelData(ch).set(res.channels[ch]);
+    }
+
+    // Keep cache compact (max 12 clips)
+    if (this.varispeedBufferCache.size >= 12) {
+      const oldestKey = this.varispeedBufferCache.keys().next().value;
+      if (oldestKey) this.varispeedBufferCache.delete(oldestKey);
+    }
+    this.varispeedBufferCache.set(sig, outBuf);
+    return outBuf;
+  }
+
+  private stopLiveVarispeedAudio() {
+    if (!this.activeVarispeedNode) return;
+    try {
+      this.activeVarispeedNode.source.stop();
+      this.activeVarispeedNode.source.disconnect();
+      this.activeVarispeedNode.gain.disconnect();
+    } catch {
+      // ignore
+    }
+    this.activeVarispeedNode = null;
+  }
+
+  /**
+   * Plays exact sample-accurate varispeed AudioBuffer via Web Audio for Speed Ramps, <0.5x slow-mo, and Reverse.
+   * Returns true if Web Audio is actively driving this clip's audio (so the <video> element stays muted).
+   */
+  private syncLiveVarispeedAudio(
+    clip: TimelineClip,
+    localTime: number,
+    targetGain: number,
+    shouldMute: boolean,
+    forceSeek: boolean,
+  ): boolean {
+    if (!this.isPlaying || shouldMute || !clipNeedsWebAudioVarispeed(clip)) {
+      this.stopLiveVarispeedAudio();
+      return false;
+    }
+
+    const ctx = this.ensureLiveAudioCtx();
+    if (!ctx) return false;
+
+    const buf = this.getOrBuildVarispeedBuffer(clip);
+    if (!buf) {
+      this.stopLiveVarispeedAudio();
+      return false;
+    }
+
+    const sig = getVarispeedClipSignature(clip);
+    const active = this.activeVarispeedNode;
+
+    if (active && active.clipId === clip.id && active.sig === sig && !forceSeek) {
+      const expectedLocal = active.startedAtLocal + (ctx.currentTime - active.startedAtCtx);
+      if (Math.abs(expectedLocal - localTime) <= 0.14) {
+        if (Math.abs(active.gain.gain.value - targetGain) > 0.01) {
+          active.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
+        }
+        return true;
+      }
+    }
+
+    this.stopLiveVarispeedAudio();
+    if (localTime >= buf.duration - 0.02) return true;
+
+    const source = ctx.createBufferSource();
+    source.buffer = buf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(Math.max(0, Math.min(2, targetGain)), ctx.currentTime);
+    source.connect(gain);
+    gain.connect(ctx.destination);
+
+    const offset = Math.max(0, Math.min(buf.duration - 0.01, localTime));
+    source.start(0, offset);
+    this.activeVarispeedNode = {
+      clipId: clip.id,
+      sig,
+      source,
+      gain,
+      startedAtCtx: ctx.currentTime,
+      startedAtLocal: offset,
+    };
+    return true;
+  }
+
   private ensureSlotMedia(slot: 'A' | 'B', mediaId: string) {
     const asset = this.mediaMap[mediaId];
     if (!asset || asset.kind === 'image') return;
@@ -365,6 +582,7 @@ export class PlaybackController {
       }
       video.src = asset.objectUrl;
       video.load();
+      disablePitchPreservation(video);
       if (slot === 'A') this.loadedMediaA = mediaId;
       else this.loadedMediaB = mediaId;
     }
@@ -408,6 +626,11 @@ export class PlaybackController {
     this.isPlaying = true;
     this.visualDirty = true;
     this.lastPerfNow = performance.now();
+    // Unlock Web Audio inside user gesture (required on iOS Safari) & kick off varispeed audio decode if needed
+    if (this.project.clips.some((c) => clipNeedsWebAudioVarispeed(c))) {
+      this.ensureLiveAudioCtx();
+      this.prewarmVarispeedAudioIfNeeded(this.project);
+    }
     this.syncActiveClipForPlayback(true);
     this.syncOverlayVideosPlayback(true);
     this.syncExternalAudioClips(true);
@@ -426,6 +649,7 @@ export class PlaybackController {
     }
     this.videoA.pause();
     this.videoB.pause();
+    this.stopLiveVarispeedAudio();
     this.playPendingA = false;
     this.playPendingB = false;
     for (const entry of this.audioElements.values()) entry.el.pause();
@@ -618,6 +842,7 @@ export class PlaybackController {
     if (clip.isFreezeFrame) {
       if (!this.videoA.paused) this.videoA.pause();
       if (!this.videoB.paused) this.videoB.pause();
+      this.stopLiveVarispeedAudio();
       this.currentClipId = clip.id;
       this.preloadNextClip(index, clip.id);
       return;
@@ -627,6 +852,7 @@ export class PlaybackController {
     if (switchedClip) {
       const prevVideo = this.getActiveVideo();
       prevVideo.pause();
+      this.stopLiveVarispeedAudio();
 
       const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
       const standbyLoaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
@@ -644,8 +870,20 @@ export class PlaybackController {
 
     this.preloadNextClip(index, clip.id);
     const video = this.getActiveVideo();
+    const pose = computeClipAnimationPose(clip, localTime);
+    const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
+    const targetVol = Math.max(0, Math.min(2, clip.volume * pose.audioGain));
 
-    // Reversed clips cannot use negative playbackRate in HTML5; step smoothly via seeking!
+    // Try exact Web Audio varispeed engine for Speed Ramps, <0.5x slow-mo, and Reverse clips!
+    const drivenByWebAudio = this.syncLiveVarispeedAudio(
+      clip,
+      localTime,
+      targetVol,
+      shouldMute,
+      forceSeek || switchedClip,
+    );
+
+    // Reversed clips cannot use negative playbackRate in HTML5; step smoothly via seeking while Web Audio plays reversed audio!
     if (clip.reversed) {
       if (!video.paused) video.pause();
       if (!video.muted) video.muted = true;
@@ -665,25 +903,34 @@ export class PlaybackController {
       return;
     }
 
+    // CapCut-style pitch shift (slow = grave, fast = agudo) via preservesPitch = false
+    disablePitchPreservation(video);
+
     // Avoid thrashing playbackRate/muted/volume on every rAF (causes audio micro-stutters on iOS WebKit!)
     const targetRate = Math.max(0.25, Math.min(4, instantSpeed));
-    if (Math.abs(video.playbackRate - targetRate) > 0.015) {
+    const rateTol = clip.speedRamp?.enabled ? 0.008 : 0.015;
+    if (Math.abs(video.playbackRate - targetRate) > rateTol) {
       video.playbackRate = targetRate;
     }
 
-    const pose = computeClipAnimationPose(clip, localTime);
-    const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
-    if (video.muted !== shouldMute) {
-      video.muted = shouldMute;
+    const muteVideoEl = shouldMute || drivenByWebAudio;
+    if (video.muted !== muteVideoEl) {
+      video.muted = muteVideoEl;
     }
-    if (!shouldMute) {
-      const targetVol = Math.max(0, Math.min(1, clip.volume * pose.audioGain));
-      if (Math.abs(video.volume - targetVol) > 0.008) {
-        video.volume = targetVol;
+    if (!muteVideoEl) {
+      const clampedElVol = Math.max(0, Math.min(1, targetVol));
+      if (Math.abs(video.volume - clampedElVol) > 0.008) {
+        video.volume = clampedElVol;
       }
     }
 
-    if ((forceSeek || switchedClip) && video.readyState >= 1) {
+    // Keep speed-ramped video synced tightly when instantSpeed exceeds native playbackRate bounds
+    const driftLimit = clip.speedRamp?.enabled ? 0.22 : 0.1;
+    if (
+      video.readyState >= 1 &&
+      !video.seeking &&
+      (forceSeek || switchedClip || (clip.speedRamp?.enabled && Math.abs(video.currentTime - sourceTime) > driftLimit))
+    ) {
       if (Math.abs(video.currentTime - sourceTime) > 0.1) {
         try {
           video.currentTime = sourceTime;
@@ -1184,6 +1431,14 @@ export class PlaybackController {
 
   public dispose() {
     this.pause();
+    this.stopLiveVarispeedAudio();
+    if (this.liveAudioCtx) {
+      this.liveAudioCtx.close().catch(() => {});
+      this.liveAudioCtx = null;
+    }
+    this.decodedVideoAudio.clear();
+    this.decodingVideoAudio.clear();
+    this.varispeedBufferCache.clear();
     this.videoA.src = '';
     this.videoB.src = '';
     for (const entry of this.audioElements.values()) {

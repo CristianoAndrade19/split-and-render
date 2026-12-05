@@ -6,6 +6,7 @@ import {
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
 import { detectBeatsFromPcm } from '../audio/beatDetector';
+import { resamplePcmVarispeed } from '../audio/varispeedResampler';
 import {
   computeExportDimensions,
   estimateExportSizeMB,
@@ -492,5 +493,106 @@ describe('480p Live Preview Engine & Pass 1 Fast-Path', () => {
 
     const masked = { ...createDefaultMask('adjustment'), type: 'radial' as const };
     expect(hasPass1ColorWork(def, masked)).toBe(true);
+  });
+});
+
+describe('Varispeed Audio Pitch Shifting & Speed Ramp Pitch Curve', () => {
+  function measureFreqHz(samples: Float32Array, sr: number, startSec: number, endSec: number): number {
+    const s0 = Math.max(0, Math.floor(startSec * sr));
+    const s1 = Math.min(samples.length - 1, Math.floor(endSec * sr));
+    let risingCrossings = 0;
+    for (let i = s0 + 1; i <= s1; i++) {
+      if (samples[i - 1] <= 0 && samples[i] > 0) risingCrossings++;
+    }
+    return risingCrossings / Math.max(1e-4, (s1 - s0) / sr);
+  }
+
+  it('shifts pitch down when slow (0.5x -> 220Hz grave) and up when fast (2.0x -> 880Hz agudo)', () => {
+    const sr = 48000;
+    const dur = 2.0;
+    const src = new Float32Array(sr * dur);
+    for (let i = 0; i < src.length; i++) {
+      src[i] = Math.sin((2 * Math.PI * 440 * i) / sr);
+    }
+
+    const slow = resamplePcmVarispeed({
+      srcChannels: [src],
+      srcSampleRate: sr,
+      outSampleRate: sr,
+      trimStart: 0,
+      trimEnd: dur,
+      speed: 0.5,
+    });
+    expect(slow.duration).toBeCloseTo(4.0, 2);
+    const slowHz = measureFreqHz(slow.channels[0], sr, 0.5, 3.5);
+    expect(slowHz).toBeGreaterThan(216);
+    expect(slowHz).toBeLessThan(224);
+
+    const fast = resamplePcmVarispeed({
+      srcChannels: [src],
+      srcSampleRate: sr,
+      outSampleRate: sr,
+      trimStart: 0,
+      trimEnd: dur,
+      speed: 2.0,
+    });
+    expect(fast.duration).toBeCloseTo(1.0, 2);
+    const fastHz = measureFreqHz(fast.channels[0], sr, 0.1, 0.9);
+    expect(fastHz).toBeGreaterThan(872);
+    expect(fastHz).toBeLessThan(888);
+  });
+
+  it('produces a continuous pitch curve matching a Speed Ramp (0.5x grave -> 2.0x agudo) and supports reverse', () => {
+    const sr = 48000;
+    const dur = 2.0;
+    const src = new Float32Array(sr * dur);
+    for (let i = 0; i < src.length; i++) {
+      src[i] = Math.sin((2 * Math.PI * 440 * i) / sr);
+    }
+
+    const ramp = {
+      enabled: true,
+      preset: 'custom' as const,
+      points: [
+        { t: 0, speed: 0.5 },
+        { t: 1, speed: 2.0 },
+      ],
+    };
+
+    const res = resamplePcmVarispeed({
+      srcChannels: [src],
+      srcSampleRate: sr,
+      outSampleRate: sr,
+      trimStart: 0,
+      trimEnd: dur,
+      speed: 1,
+      speedRamp: ramp,
+    });
+
+    const expectedDur = computeSpeedRampDuration(dur, 1, ramp);
+    expect(res.duration).toBeCloseTo(expectedDur, 2);
+
+    const startHz = measureFreqHz(res.channels[0], sr, 0.05, 0.25);
+    const midHz = measureFreqHz(res.channels[0], sr, expectedDur * 0.45, expectedDur * 0.6);
+    const endHz = measureFreqHz(res.channels[0], sr, expectedDur - 0.2, expectedDur - 0.02);
+
+    expect(startHz).toBeLessThan(280); // starts slow & grave (~220Hz)
+    expect(midHz).toBeGreaterThan(startHz + 100); // rises continuously
+    expect(endHz).toBeGreaterThan(740); // finishes fast & agudo (~880Hz)
+
+    // Verify reversed waveform ramp reads backwards accurately
+    const linearRamp = new Float32Array(sr);
+    for (let i = 0; i < sr; i++) linearRamp[i] = i / sr;
+    const revRes = resamplePcmVarispeed({
+      srcChannels: [linearRamp],
+      srcSampleRate: sr,
+      outSampleRate: sr,
+      trimStart: 0,
+      trimEnd: 1.0,
+      speed: 1,
+      reversed: true,
+    });
+    expect(revRes.channels[0][10]).toBeGreaterThan(0.95);
+    expect(revRes.channels[0][revRes.channels[0].length - 10]).toBeLessThan(0.05);
   });
 });

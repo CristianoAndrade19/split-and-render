@@ -4,6 +4,7 @@ import {
   getAudioClipDuration,
   getClipDuration,
   getTotalTimelineDuration,
+  resolveClipSourceTime,
 } from '../math/timelineOps';
 
 export interface SpeechEnvelope {
@@ -139,9 +140,7 @@ export async function analyzeProjectVideoSpeechEnvelope(
 
       for (let f = startIdx; f <= endIdx; f++) {
         const local = Math.max(0, f / fps - clip.timelineStart);
-        const srcTime = clip.reversed
-          ? clip.trimEnd - local * clip.speed
-          : clip.trimStart + local * clip.speed;
+        const srcTime = resolveClipSourceTime(clip, local).sourceTime;
         const centerSample = Math.floor(srcTime * sr);
         const win = Math.max(64, Math.floor(sr / fps));
         const s0 = Math.max(0, centerSample);
