@@ -325,6 +325,39 @@ interface EditorState {
   // Undo / Redo
   undo: () => void;
   redo: () => void;
+
+  // Hierarchical Back Navigation (for left-edge swipe & iOS Safari native swipe-back)
+  stepBack: () => boolean;
+}
+
+export type BackActionTarget =
+  | 'exit-fullscreen'
+  | 'close-media-picker'
+  | 'close-export'
+  | 'close-relink'
+  | 'close-drawer'
+  | 'deselect-layer'
+  | 'close-project'
+  | null;
+
+export function resolveBackAction(state: {
+  isFullscreenPreview: boolean;
+  showMediaPicker: boolean;
+  showExportModal: boolean;
+  showRelinkModal: boolean;
+  activeDrawer: ActiveDrawer;
+  selectedClipId: string | null;
+  selectedLayer: SelectedLayer;
+  activeProjectId: string | null;
+}): BackActionTarget {
+  if (state.isFullscreenPreview) return 'exit-fullscreen';
+  if (state.showMediaPicker) return 'close-media-picker';
+  if (state.showExportModal) return 'close-export';
+  if (state.showRelinkModal) return 'close-relink';
+  if (state.activeDrawer !== null) return 'close-drawer';
+  if (state.selectedClipId !== null || state.selectedLayer !== null) return 'deselect-layer';
+  if (state.activeProjectId !== null) return 'close-project';
+  return null;
 }
 
 let saveTimer: number | null = null;
@@ -1117,6 +1150,52 @@ export const useEditorStore = create<EditorState>((set, get) => {
         undoStack: [],
         redoStack: [],
       });
+    },
+
+    stepBack: () => {
+      const state = get();
+      const action = resolveBackAction(state);
+      if (!action) return false;
+      switch (action) {
+        case 'exit-fullscreen':
+          set({ isFullscreenPreview: false });
+          return true;
+        case 'close-media-picker':
+          set({ showMediaPicker: false });
+          return true;
+        case 'close-export':
+          set({ showExportModal: false });
+          return true;
+        case 'close-relink':
+          set({ showRelinkModal: false });
+          return true;
+        case 'close-drawer':
+          set({ activeDrawer: null, showMaskOverlay: false, activeTransitionClipId: null });
+          return true;
+        case 'deselect-layer':
+          set({
+            selectedClipId: null,
+            selectedLayer: null,
+            adjustTarget: 'global',
+            maskTarget: 'global',
+          });
+          return true;
+        case 'close-project':
+          // Capture & persist current project asynchronously, then return to Home synchronously (instant back-swipe!)
+          void state.saveProjectNow();
+          set({
+            activeProjectId: null,
+            selectedClipId: null,
+            selectedLayer: null,
+            activeDrawer: null,
+            showExportModal: false,
+            showRelinkModal: false,
+            isFullscreenPreview: false,
+            undoStack: [],
+            redoStack: [],
+          });
+          return true;
+      }
     },
 
     renameProject: async (projectId, name) => {

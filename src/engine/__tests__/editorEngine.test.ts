@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
+import { resolveBackAction } from '../../store/useEditorStore';
 import type { AudioTrackClip, Project, TimelineClip } from '../../types/editor';
 import {
   computeDuckingGainEnvelope,
@@ -1075,5 +1076,66 @@ describe('Zero-RAM MP4 & Apple QuickTime .MOV Audio Extractor', () => {
     expect(adts[0]).toBe(0xff);
     expect(adts[1]).toBe(0xf1);
     expect(Array.from(adts.subarray(7))).toEqual(Array.from(aacPayloads[2]));
+  });
+});
+
+describe('Left-Edge Swipe & Native Back Navigation Hierarchy', () => {
+  it('resolves exact single-level back steps from fullscreen -> modals -> drawers -> selected clip -> Home', () => {
+    const base = {
+      isFullscreenPreview: false,
+      showMediaPicker: false,
+      showExportModal: false,
+      showRelinkModal: false,
+      activeDrawer: null as null | 'adjust',
+      selectedClipId: null as string | null,
+      selectedLayer: null as null | { kind: 'video'; id: string },
+      activeProjectId: null as string | null,
+    };
+
+    expect(resolveBackAction(base)).toBeNull();
+    expect(resolveBackAction({ ...base, activeProjectId: 'p1' })).toBe('close-project');
+    expect(
+      resolveBackAction({ ...base, activeProjectId: 'p1', selectedClipId: 'c1' }),
+    ).toBe('deselect-layer');
+    expect(
+      resolveBackAction({
+        ...base,
+        activeProjectId: 'p1',
+        selectedClipId: 'c1',
+        activeDrawer: 'adjust',
+      }),
+    ).toBe('close-drawer');
+    expect(
+      resolveBackAction({
+        ...base,
+        activeProjectId: 'p1',
+        activeDrawer: 'adjust',
+        showRelinkModal: true,
+      }),
+    ).toBe('close-relink');
+    expect(
+      resolveBackAction({
+        ...base,
+        activeProjectId: 'p1',
+        showExportModal: true,
+        showRelinkModal: true,
+      }),
+    ).toBe('close-export');
+    expect(
+      resolveBackAction({
+        ...base,
+        activeProjectId: 'p1',
+        showMediaPicker: true,
+        showExportModal: true,
+      }),
+    ).toBe('close-media-picker');
+    expect(
+      resolveBackAction({
+        ...base,
+        activeProjectId: 'p1',
+        isFullscreenPreview: true,
+        showMediaPicker: true,
+      }),
+    ).toBe('exit-fullscreen');
   });
 });
