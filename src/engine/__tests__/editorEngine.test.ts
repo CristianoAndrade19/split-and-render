@@ -9,17 +9,27 @@ import {
 } from '../audio/audioDucking';
 import { detectBeatsFromPcm } from '../audio/beatDetector';
 import {
+  buildAudioSpecificConfig,
+  buildSilentAacFrame,
   extractAudioRangeAsAdts,
+  extractRawAudioPacketsInRange,
   parseMp4AudioTrackFromBlob,
   parseMp4MoovAudioTrack,
 } from '../audio/mp4AudioExtractor';
 import { resamplePcmVarispeed } from '../audio/varispeedResampler';
 import {
+  buildPassThroughAacTimeline,
   computeExportDimensions,
   estimateExportSizeMB,
   getBitrateBps,
   sanitizeVideoChunkMeta,
 } from '../export/VideoExporter';
+import {
+  buildAvcCodecStringFromAvcC,
+  buildHevcCodecStringFromHvcC,
+  parseMp4MoovVideoTrack,
+  parseMp4VideoTrackFromBlob,
+} from '../export/mp4VideoDemuxer';
 import { ChunkedBlobMp4Sink } from '../export/opfsExportSink';
 import {
   buildDirectColorOverlayCss,
@@ -1233,5 +1243,315 @@ describe('Zero-RAM-Spike Streaming MP4 Export Sink & Metadata Sanitizer', () => 
     expect(second?.decoderConfig?.description).toBeInstanceOf(Uint8Array);
     expect((second?.decoderConfig?.description as Uint8Array).byteLength).toBe(4);
     expect(second?.decoderConfig?.colorSpace).toBeUndefined();
+  });
+});
+
+describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Direct AAC Pass-Through', () => {
+  function makeBox(type: string, payload: Uint8Array, useLargeSize = false): Uint8Array {
+    const hdrSize = useLargeSize ? 16 : 8;
+    const total = hdrSize + payload.byteLength;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    if (useLargeSize) {
+      dv.setUint32(0, 1, false);
+      dv.setUint32(8, Math.floor(total / 4294967296), false);
+      dv.setUint32(12, total >>> 0, false);
+    } else {
+      dv.setUint32(0, total, false);
+    }
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, hdrSize);
+    return out;
+  }
+
+  function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+    const len = parts.reduce((acc, p) => acc + p.byteLength, 0);
+    const out = new Uint8Array(new ArrayBuffer(len));
+    let pos = 0;
+    for (const p of parts) {
+      out.set(p, pos);
+      pos += p.byteLength;
+    }
+    return out;
+  }
+
+  it('builds ISO/IEC 14496-15 hvc1 & avc1 codec strings for iPhone 4K60 HEVC (Main & Main 10) and H.264', () => {
+    // iPhone 8-bit HEVC Main profile, compat=0x60000000 (rev=0x6), L153 (5.1), constraint 0xB0
+    const hvcCMain = new Uint8Array([
+      1, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 153,
+    ]);
+    expect(buildHevcCodecStringFromHvcC(hvcCMain)).toBe('hvc1.1.6.L153.B0');
+
+    // iPhone 10-bit HDR HEVC Main 10 profile, compat=0x20000000 (rev=0x4), L153, constraint 0x90
+    const hvcCMain10 = new Uint8Array([
+      1, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 153,
+    ]);
+    expect(buildHevcCodecStringFromHvcC(hvcCMain10)).toBe('hvc1.2.4.L153.90');
+
+    const avcC = new Uint8Array([1, 0x64, 0x00, 0x32, 0xff]);
+    expect(buildAvcCodecStringFromAvcC(avcC)).toBe('avc1.640032');
+  });
+
+  it('parses portrait iPhone .MOV video track with tkhd 90deg CW matrix, signed ctts v1 B-frame PTS reordering, stss keyframes & co64', async () => {
+    // Build synthetic 4-frame 60fps HEVC .MOV with B-frame reordering:
+    // DTS ticks (timescale=600): [0, 10, 20, 30] (each 10 ticks = 16.667ms)
+    // ctts v1 signed CTO:       [+20, +30, 0, +10] -> raw PTS [20, 40, 20? wait: use valid reorder [20, 40, 10, 30] -> CTO [+20, +30, -10, 0] -> normalized PTS [10? min=10 -> PTS 10,30,0,20]!]
+    const ftyp = makeBox('ftyp', new Uint8Array([0x71, 0x74, 0x20, 0x20, 0, 0, 0, 0]));
+    const mdatPayload = new Uint8Array(128);
+    const mdat = makeBox('mdat', mdatPayload, true);
+    const mdatDataStart = ftyp.byteLength + 16;
+
+    // tkhd v0 with 90deg CW portrait matrix: a=0, b=+1 (0x00010000), c=-1 (0xffff0000), d=0
+    const tkhdPayload = new Uint8Array(84);
+    const tkhdDv = new DataView(tkhdPayload.buffer);
+    tkhdDv.setInt32(40, 0, false); // a = 0
+    tkhdDv.setInt32(44, 65536, false); // b = +1.0
+    tkhdDv.setInt32(52, -65536, false); // c = -1.0
+    tkhdDv.setInt32(56, 0, false); // d = 0
+    const tkhd = makeBox('tkhd', tkhdPayload);
+
+    const hvcCData = new Uint8Array([
+      1, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 153,
+    ]);
+    const hvcCBox = makeBox('hvcC', hvcCData);
+    // VisualSampleEntry fixed payload after 8B box hdr = 78 bytes (width at +24, height at +26 inside payload -> +32/+34 from entry start)
+    const hvc1Hdr = new Uint8Array(78);
+    const hvc1Dv = new DataView(hvc1Hdr.buffer);
+    hvc1Dv.setUint16(24, 3840, false);
+    hvc1Dv.setUint16(26, 2160, false);
+    const hvc1Entry = makeBox('hvc1', concatBytes(hvc1Hdr, hvcCBox));
+    const stsdHdr = new Uint8Array(8);
+    new DataView(stsdHdr.buffer).setUint32(4, 1, false);
+    const stsd = makeBox('stsd', concatBytes(stsdHdr, hvc1Entry));
+
+    // stts: 4 samples, delta = 10 ticks @ timescale 600 -> 16667us each
+    const sttsBuf = new Uint8Array(16);
+    const sttsDv = new DataView(sttsBuf.buffer);
+    sttsDv.setUint32(4, 1, false);
+    sttsDv.setUint32(8, 4, false);
+    sttsDv.setUint32(12, 10, false);
+    const stts = makeBox('stts', sttsBuf);
+
+    // ctts v1 (signed): CTO = [+10, +20, -10, 0] -> raw PTS = [10, 30, 10? Wait: DTS=[0,10,20,30], CTO=[+10,+30,-10,0] -> raw PTS=[10,40,10? Use +20,+30,-10,0 -> raw=[20,40,10,30], min=10 -> norm=[10,30,0,20]!]
+    const cttsBuf = new Uint8Array(8 + 4 * 8);
+    cttsBuf[0] = 1; // version 1 = signed int32
+    const cttsDv = new DataView(cttsBuf.buffer);
+    cttsDv.setUint32(4, 4, false);
+    const ctos = [20, 30, -10, 0];
+    for (let i = 0; i < 4; i++) {
+      cttsDv.setUint32(8 + i * 8, 1, false);
+      cttsDv.setInt32(12 + i * 8, ctos[i], false);
+    }
+    const ctts = makeBox('ctts', cttsBuf);
+
+    // stss: sample 1 (idx 0) and sample 4 (idx 3) are keyframes
+    const stssBuf = new Uint8Array(16);
+    const stssDv = new DataView(stssBuf.buffer);
+    stssDv.setUint32(4, 2, false);
+    stssDv.setUint32(8, 1, false);
+    stssDv.setUint32(12, 4, false);
+    const stss = makeBox('stss', stssBuf);
+
+    // stsc: 4 samples in chunk 1
+    const stscBuf = new Uint8Array(20);
+    const stscDv = new DataView(stscBuf.buffer);
+    stscDv.setUint32(4, 1, false);
+    stscDv.setUint32(8, 1, false);
+    stscDv.setUint32(12, 4, false);
+    stscDv.setUint32(16, 1, false);
+    const stsc = makeBox('stsc', stscBuf);
+
+    // stsz: uniform 16 bytes, 4 samples
+    const stszBuf = new Uint8Array(12);
+    const stszDv = new DataView(stszBuf.buffer);
+    stszDv.setUint32(4, 16, false);
+    stszDv.setUint32(8, 4, false);
+    const stsz = makeBox('stsz', stszBuf);
+
+    // co64: 1 chunk at mdatDataStart
+    const co64Buf = new Uint8Array(16);
+    const co64Dv = new DataView(co64Buf.buffer);
+    co64Dv.setUint32(4, 1, false);
+    co64Dv.setUint32(12, mdatDataStart, false);
+    const co64 = makeBox('co64', co64Buf);
+
+    const hdlrBuf = new Uint8Array(12);
+    hdlrBuf.set([118, 105, 100, 101], 8); // 'vide'
+    const mdhdBuf = new Uint8Array(20);
+    new DataView(mdhdBuf.buffer).setUint32(12, 600, false);
+
+    const stbl = makeBox('stbl', concatBytes(stsd, stts, ctts, stss, stsc, stsz, co64));
+    const mdia = makeBox(
+      'mdia',
+      concatBytes(makeBox('mdhd', mdhdBuf), makeBox('hdlr', hdlrBuf), makeBox('minf', stbl)),
+    );
+    const moovPayload = makeBox('trak', concatBytes(tkhd, mdia));
+    const blob = new Blob([concatBytes(ftyp, mdat, makeBox('moov', moovPayload))], {
+      type: 'video/quicktime',
+    });
+
+    const track = await parseMp4VideoTrackFromBlob(blob);
+    expect(track).not.toBeNull();
+    expect(track!.codec).toBe('hvc1.1.6.L153.B0');
+    expect(track!.codedWidth).toBe(3840);
+    expect(track!.codedHeight).toBe(2160);
+    expect(track!.displayRotationDeg).toBe(90);
+    expect(track!.keyframeIndices).toEqual([0, 3]);
+    expect(track!.samples).toHaveLength(4);
+    // Verify B-frame PTS normalization: min raw PTS = 10 -> normalized PTS ticks = [10, 30, 0, 20] -> [16667, 50000, 0, 33333] us!
+    expect(track!.samples.map((s) => s.ptsUs)).toEqual([16667, 50000, 0, 33333]);
+    expect(track!.samples[2].offset).toBe(mdatDataStart + 32);
+
+    // Pure buffer parser matches blob parser
+    const moovDirectBuf = new Uint8Array(new ArrayBuffer(moovPayload.byteLength));
+    moovDirectBuf.set(moovPayload);
+    const direct = parseMp4MoovVideoTrack(moovDirectBuf.buffer);
+    expect(direct?.codec).toBe('hvc1.1.6.L153.B0');
+  });
+
+  it('remuxes raw AAC packets across cuts & muted gaps with silent AAC-LC frames (QuickTime wave->mp4a->esds, 44.1kHz mono/stereo)', async () => {
+    // Verify ASC synthesizer & silent AAC-LC frames (exact ISO/IEC 14496-3 SCE & CPE lengths)
+    expect(Array.from(buildAudioSpecificConfig(2, 4, 2))).toEqual([0x12, 0x10]); // 44.1kHz stereo
+    expect(Array.from(buildAudioSpecificConfig(2, 3, 2))).toEqual([0x11, 0x90]); // 48kHz stereo
+    expect(Array.from(buildSilentAacFrame(1))).toEqual([0x00, 0x00, 0x00, 0x07]);
+    expect(Array.from(buildSilentAacFrame(2))).toEqual([0x21, 0x00, 0x00, 0x00, 0x00, 0x1c]);
+
+    // Build synthetic 44.1kHz stereo QuickTime .MOV with nested `wave -> mp4a -> esds` and 100 AAC frames (~2.32s)
+    const sampleCount = 100;
+    const frameSize = 8;
+    const ftyp = makeBox('ftyp', new Uint8Array([0x71, 0x74, 0x20, 0x20, 0, 0, 0, 0]));
+    const mdatPayload = new Uint8Array(sampleCount * frameSize);
+    for (let i = 0; i < sampleCount; i++) {
+      mdatPayload[i * frameSize] = 0x21;
+      mdatPayload[i * frameSize + 1] = i & 0xff;
+    }
+    const mdat = makeBox('mdat', mdatPayload);
+    const mdatDataStart = ftyp.byteLength + 8;
+
+    const esdsPayload = new Uint8Array([
+      0, 0, 0, 0,
+      0x03, 23, 0, 1, 0,
+      0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x05, 2, 0x12, 0x10, // AAC-LC 44100Hz stereo!
+    ]);
+    // Apple QuickTime nested `wave -> mp4a -> esds`
+    const wave = makeBox('wave', makeBox('mp4a', makeBox('esds', esdsPayload)));
+    const mp4aHdr = new Uint8Array(44);
+    const mp4aDv = new DataView(mp4aHdr.buffer);
+    mp4aDv.setUint16(6, 1, false);
+    mp4aDv.setUint16(8, 1, false);
+    mp4aDv.setUint16(16, 2, false);
+    mp4aDv.setUint32(24, 44100 << 16, false);
+    const stsdHdr = new Uint8Array(8);
+    new DataView(stsdHdr.buffer).setUint32(4, 1, false);
+    const stsd = makeBox('stsd', concatBytes(stsdHdr, makeBox('mp4a', concatBytes(mp4aHdr, wave))));
+
+    const sttsBuf = new Uint8Array(16);
+    const sttsDv = new DataView(sttsBuf.buffer);
+    sttsDv.setUint32(4, 1, false);
+    sttsDv.setUint32(8, sampleCount, false);
+    sttsDv.setUint32(12, 1024, false);
+    const stts = makeBox('stts', sttsBuf);
+
+    const stscBuf = new Uint8Array(20);
+    const stscDv = new DataView(stscBuf.buffer);
+    stscDv.setUint32(4, 1, false);
+    stscDv.setUint32(8, 1, false);
+    stscDv.setUint32(12, sampleCount, false);
+    stscDv.setUint32(16, 1, false);
+    const stsc = makeBox('stsc', stscBuf);
+
+    const stszBuf = new Uint8Array(12);
+    const stszDv = new DataView(stszBuf.buffer);
+    stszDv.setUint32(4, frameSize, false);
+    stszDv.setUint32(8, sampleCount, false);
+    const stsz = makeBox('stsz', stszBuf);
+
+    const stcoBuf = new Uint8Array(12);
+    const stcoDv = new DataView(stcoBuf.buffer);
+    stcoDv.setUint32(4, 1, false);
+    stcoDv.setUint32(8, mdatDataStart, false);
+    const stco = makeBox('stco', stcoBuf);
+
+    const hdlrBuf = new Uint8Array(12);
+    hdlrBuf.set([115, 111, 117, 110], 8); // 'soun'
+    const mdhdBuf = new Uint8Array(20);
+    new DataView(mdhdBuf.buffer).setUint32(12, 44100, false);
+
+    const stbl = makeBox('stbl', concatBytes(stsd, stts, stsc, stsz, stco));
+    const mdia = makeBox(
+      'mdia',
+      concatBytes(makeBox('mdhd', mdhdBuf), makeBox('hdlr', hdlrBuf), makeBox('minf', stbl)),
+    );
+    const blob = new Blob(
+      [concatBytes(ftyp, mdat, makeBox('moov', makeBox('trak', mdia)))],
+      { type: 'video/quicktime' },
+    );
+
+    const track = await parseMp4AudioTrackFromBlob(blob);
+    expect(track).not.toBeNull();
+    expect(track!.sampleRate).toBe(44100);
+    expect(track!.channelConfig).toBe(2);
+    expect(Array.from(track!.ascBytes)).toEqual([0x12, 0x10]);
+
+    const rawRange = await extractRawAudioPacketsInRange(blob, track!, 0.5, 1.0);
+    expect(rawRange.length).toBeGreaterThanOrEqual(20);
+
+    // Build a 3-clip project: [0..0.5s normal] + [0.5..1.0s muted] + [1.0..1.5s jump-cut normal]
+    const clip1 = { ...makeClip('c1', 2.3), trimStart: 0.0, trimEnd: 0.5 };
+    const clip2 = { ...makeClip('c2', 2.3), trimStart: 0.5, trimEnd: 1.0, muted: true };
+    const clip3 = { ...makeClip('c3', 2.3), trimStart: 1.2, trimEnd: 1.7 };
+    const clips = recomputeTimelineStarts([clip1, clip2, clip3]);
+    const project: Project = {
+      id: 'p_pt',
+      name: 'PassThrough',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      clips,
+      textClips: [],
+      audioClips: [],
+      overlayClips: [],
+      adjustmentClips: [],
+      globalMuted: false,
+      canvasBackground: createDefaultCanvasBackground(),
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask(),
+      hasGlobalAdjustmentLayer: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'recommended', customBitrateMbps: 20 },
+    };
+    const mediaMap = {
+      m1: {
+        id: 'm1',
+        name: 'match.mov',
+        kind: 'video' as const,
+        mimeType: 'video/quicktime',
+        sizeBytes: blob.size,
+        duration: 2.3,
+        width: 1080,
+        height: 1920,
+        blob,
+        objectUrl: 'blob:test',
+        thumbnails: [],
+      },
+    };
+
+    const prepared = await buildPassThroughAacTimeline(project, mediaMap, 1.5);
+    expect(prepared).not.toBeNull();
+    expect(prepared!.usedPassThrough).toBe(true);
+    expect(prepared!.sampleRate).toBe(44100);
+    expect(prepared!.numberOfChannels).toBe(2);
+    expect(Array.from(prepared!.packets[0].description!)).toEqual([0x12, 0x10]);
+    // Verify strictly monotonic timestamps, exact 1.5s coverage, and silent frames filling the muted middle clip!
+    const pkts = prepared!.packets;
+    for (let i = 1; i < pkts.length; i++) {
+      expect(pkts[i].timestamp).toBeGreaterThan(pkts[i - 1].timestamp);
+    }
+    const last = pkts[pkts.length - 1];
+    expect((last.timestamp + last.duration) / 1_000_000).toBeGreaterThanOrEqual(1.45);
+    const silentCount = pkts.filter((p) => p.data.byteLength === 6 && p.data[5] === 0x1c).length;
+    const realCount = pkts.filter((p) => p.data.byteLength === 8).length;
+    expect(silentCount).toBeGreaterThanOrEqual(18);
+    expect(realCount).toBeGreaterThanOrEqual(38);
   });
 });

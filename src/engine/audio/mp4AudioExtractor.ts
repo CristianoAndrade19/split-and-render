@@ -39,8 +39,45 @@ export interface Mp4AudioTrackInfo {
   audioObjectType: number; // 2 = AAC-LC
   samplingFreqIndex: number;
   channelConfig: number;
+  ascBytes: Uint8Array; // raw MPEG-4 AudioSpecificConfig bytes for mp4-muxer esds
   durationSec: number;
   samples: Mp4AudioSample[];
+}
+
+export interface Mp4RawAudioPacket {
+  data: Uint8Array;
+  startSec: number;
+  durationSec: number;
+}
+
+/**
+ * Synthesizes a 2-byte MPEG-4 AudioSpecificConfig (ASC) for AAC-LC/Main/SSR.
+ */
+export function buildAudioSpecificConfig(
+  audioObjectType: number,
+  samplingFreqIndex: number,
+  channelConfig: number,
+): Uint8Array {
+  const aot = Math.max(1, Math.min(31, audioObjectType));
+  const sfi = Math.max(0, Math.min(12, samplingFreqIndex));
+  const ch = Math.max(1, Math.min(7, channelConfig));
+  return new Uint8Array([
+    ((aot & 0x1f) << 3) | ((sfi & 0x0f) >> 1),
+    ((sfi & 0x01) << 7) | ((ch & 0x0f) << 3),
+  ]);
+}
+
+/**
+ * Returns a spec-compliant ISO/IEC 14496-3 AAC-LC raw_data_block containing 1024 silent PCM samples
+ * (zero scalefactor bands + ID_END), used to pad muted clips/gaps during zero-reencode AAC pass-through.
+ */
+export function buildSilentAacFrame(channelConfig: number): Uint8Array {
+  if (channelConfig === 1) {
+    // Mono SCE (id_syn_ele=0, max_sfb=0, ID_END=7) -> 32 bits exact
+    return new Uint8Array([0x00, 0x00, 0x00, 0x07]);
+  }
+  // Stereo CPE (id_syn_ele=1, common_window=1, max_sfb=0, ms_mask=0, L+R zero gains, ID_END=7) -> 48 bits exact
+  return new Uint8Array([0x21, 0x00, 0x00, 0x00, 0x00, 0x1c]);
 }
 
 function readFourCC(bytes: Uint8Array, offset: number): string {
@@ -119,16 +156,23 @@ function readDescriptorLength(bytes: Uint8Array, pos: number, end: number): { le
   return { len, next: pos };
 }
 
+interface ParsedAscInfo {
+  audioObjectType: number;
+  samplingFreqIndex: number;
+  channelConfig: number;
+  ascBytes: Uint8Array;
+}
+
 function parseEsdsAudioSpecificConfig(
   bytes: Uint8Array,
   start: number,
   end: number,
-): { audioObjectType: number; samplingFreqIndex: number; channelConfig: number } | null {
+): ParsedAscInfo | null {
   // esds is a FullBox (4 bytes version + flags) followed by MPEG-4 Elementary Stream Descriptor tree
   let pos = start + 4;
   if (pos + 4 > end) return null;
 
-  const walk = (from: number, limit: number): { audioObjectType: number; samplingFreqIndex: number; channelConfig: number } | null => {
+  const walk = (from: number, limit: number): ParsedAscInfo | null => {
     let p = from;
     let guard = 0;
     while (p + 2 <= limit && guard++ < 64) {
@@ -157,6 +201,7 @@ function parseEsdsAudioSpecificConfig(
       } else if (tag === 0x05) {
         // DecoderSpecificInfo -> AudioSpecificConfig (at least 2 bytes)
         if (p + 2 > descEnd) return null;
+        const rawAsc = bytes.slice(p, descEnd);
         const b0 = bytes[p];
         const b1 = bytes[p + 1];
         let audioObjectType = (b0 >> 3) & 0x1f;
@@ -167,7 +212,14 @@ function parseEsdsAudioSpecificConfig(
         if (audioObjectType < 1 || audioObjectType > 4) audioObjectType = 2;
         if (samplingFreqIndex >= AAC_SAMPLE_RATES.length) samplingFreqIndex = 3;
         if (channelConfig < 1 || channelConfig > 7) channelConfig = 2;
-        return { audioObjectType, samplingFreqIndex, channelConfig };
+        return {
+          audioObjectType,
+          samplingFreqIndex,
+          channelConfig,
+          ascBytes: rawAsc.byteLength >= 2
+            ? rawAsc
+            : buildAudioSpecificConfig(audioObjectType, samplingFreqIndex, channelConfig),
+        };
       }
       p = descEnd;
     }
@@ -175,6 +227,28 @@ function parseEsdsAudioSpecificConfig(
   };
 
   return walk(pos, end);
+}
+
+function findEsdsInBoxes(
+  bytes: Uint8Array,
+  dv: DataView,
+  start: number,
+  end: number,
+  depth = 0,
+): ParsedAscInfo | null {
+  if (depth > 4 || start + 8 > end) return null;
+  const children = iterChildBoxes(bytes, dv, start, end);
+  for (const child of children) {
+    if (child.type === 'esds') {
+      const asc = parseEsdsAudioSpecificConfig(bytes, child.dataStart, child.end);
+      if (asc) return asc;
+    } else if (child.type === 'wave' || child.type === 'mp4a') {
+      // Apple QuickTime .MOV nests `esds` inside `wave` or `wave -> mp4a -> esds`
+      const nested = findEsdsInBoxes(bytes, dv, child.dataStart, child.end, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
 }
 
 function parseMp4aStsd(
@@ -188,6 +262,7 @@ function parseMp4aStsd(
   audioObjectType: number;
   samplingFreqIndex: number;
   channelConfig: number;
+  ascBytes: Uint8Array;
 } | null {
   // stsd FullBox: version/flags (4) + entryCount (4)
   if (dataStart + 8 > end) return null;
@@ -224,23 +299,23 @@ function parseMp4aStsd(
 
       if (!sampleRate || sampleRate < 8000) sampleRate = 48000;
 
-      // Search child boxes (and Apple QuickTime `wave` sub-container) for `esds`
-      let asc: { audioObjectType: number; samplingFreqIndex: number; channelConfig: number } | null = null;
-      if (childStart + 8 <= entryEnd) {
-        const children = iterChildBoxes(bytes, dv, childStart, entryEnd);
-        for (const child of children) {
-          if (child.type === 'esds') {
-            asc = parseEsdsAudioSpecificConfig(bytes, child.dataStart, child.end);
-            if (asc) break;
-          } else if (child.type === 'wave') {
-            const waveChildren = iterChildBoxes(bytes, dv, child.dataStart, child.end);
-            for (const wc of waveChildren) {
-              if (wc.type === 'esds') {
-                asc = parseEsdsAudioSpecificConfig(bytes, wc.dataStart, wc.end);
-                if (asc) break;
-              }
+      // Search child boxes (including Apple QuickTime `wave -> esds` and `wave -> mp4a -> esds`)
+      let asc = findEsdsInBoxes(bytes, dv, childStart, entryEnd);
+
+      // Fallback bounded byte scan for `'esds'` inside the mp4a sample entry if padding differs
+      if (!asc) {
+        for (let scan = pos + 36; scan + 16 <= entryEnd; scan++) {
+          if (
+            bytes[scan + 4] === 0x65 && // 'e'
+            bytes[scan + 5] === 0x73 && // 's'
+            bytes[scan + 6] === 0x64 && // 'd'
+            bytes[scan + 7] === 0x73 // 's'
+          ) {
+            const bSize = dv.getUint32(scan, false);
+            if (bSize >= 16 && scan + bSize <= entryEnd) {
+              asc = parseEsdsAudioSpecificConfig(bytes, scan + 8, scan + bSize);
+              if (asc) break;
             }
-            if (asc) break;
           }
         }
       }
@@ -249,6 +324,8 @@ function parseMp4aStsd(
       const channelConfig = asc ? asc.channelConfig : Math.max(1, Math.min(7, channelCount));
       const audioObjectType = asc ? asc.audioObjectType : 2;
       const resolvedSr = AAC_SAMPLE_RATES[samplingFreqIndex] ?? sampleRate;
+      const ascBytes =
+        asc?.ascBytes ?? buildAudioSpecificConfig(audioObjectType, samplingFreqIndex, channelConfig);
 
       return {
         sampleRate: resolvedSr,
@@ -256,6 +333,7 @@ function parseMp4aStsd(
         audioObjectType,
         samplingFreqIndex,
         channelConfig,
+        ascBytes,
       };
     }
 
@@ -422,6 +500,7 @@ export function parseMp4MoovAudioTrack(moovBuffer: ArrayBuffer): Mp4AudioTrackIn
       audioObjectType: codecInfo.audioObjectType,
       samplingFreqIndex: codecInfo.samplingFreqIndex,
       channelConfig: codecInfo.channelConfig,
+      ascBytes: codecInfo.ascBytes,
       durationSec: tsTicks / timescale,
       samples,
     };
@@ -599,4 +678,94 @@ export async function extractAudioRangeAsAdts(
     adtsBuffer: finalBuf,
     actualStartSec: samples[firstIdx].startSec,
   };
+}
+
+/**
+ * Extracts raw compressed AAC access units overlapping `[startSec, endSec]` directly via coalesced
+ * `blob.slice()` reads (ZERO decoding, ZERO re-encoding, ZERO AudioEncoder required!).
+ * Used for lossless direct AAC pass-through on iOS 16–18 Safari where WebCodecs `AudioEncoder` is absent.
+ */
+export async function extractRawAudioPacketsInRange(
+  blob: Blob,
+  track: Mp4AudioTrackInfo,
+  startSec: number,
+  endSec: number,
+  maxBytes = MAX_EXTRACTED_AUDIO_BYTES,
+): Promise<Mp4RawAudioPacket[]> {
+  const { samples } = track;
+  if (samples.length === 0 || endSec <= startSec + 0.001) return [];
+
+  // Binary search first sample whose end >= startSec
+  let lo = 0;
+  let hi = samples.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (samples[mid].startSec + samples[mid].durationSec <= startSec + 0.0005) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const firstIdx = lo;
+
+  let lastIdx = firstIdx;
+  let totalBytes = 0;
+  while (lastIdx < samples.length && samples[lastIdx].startSec < endSec - 0.0005) {
+    const sz = samples[lastIdx].size;
+    if (sz > 0) {
+      if (totalBytes + sz > maxBytes) break;
+      totalBytes += sz;
+    }
+    lastIdx++;
+  }
+  lastIdx = Math.max(firstIdx, lastIdx - 1);
+  if (totalBytes === 0) return [];
+
+  interface ReadBatch {
+    fileStart: number;
+    fileEnd: number;
+    sampleIndices: number[];
+  }
+  const batches: ReadBatch[] = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const s = samples[i];
+    if (s.size <= 0 || s.offset < 0 || s.offset + s.size > blob.size) continue;
+    if (s.startSec >= endSec - 0.0005) break;
+    const prev = batches[batches.length - 1];
+    if (
+      prev &&
+      s.offset >= prev.fileEnd &&
+      s.offset - prev.fileEnd <= MAX_COALESCE_GAP_BYTES &&
+      s.offset + s.size - prev.fileStart <= MAX_BATCH_READ_BYTES
+    ) {
+      prev.fileEnd = s.offset + s.size;
+      prev.sampleIndices.push(i);
+    } else {
+      batches.push({
+        fileStart: s.offset,
+        fileEnd: s.offset + s.size,
+        sampleIndices: [i],
+      });
+    }
+  }
+
+  const packets: Mp4RawAudioPacket[] = [];
+  for (const batch of batches) {
+    const chunkBuf = await blob.slice(batch.fileStart, batch.fileEnd).arrayBuffer();
+    const chunkBytes = new Uint8Array(chunkBuf);
+    for (const idx of batch.sampleIndices) {
+      const s = samples[idx];
+      const rel = s.offset - batch.fileStart;
+      if (rel < 0 || rel + s.size > chunkBytes.byteLength) continue;
+      const pktData = new Uint8Array(s.size);
+      pktData.set(chunkBytes.subarray(rel, rel + s.size));
+      packets.push({
+        data: pktData,
+        startSec: s.startSec,
+        durationSec: s.durationSec > 0 ? s.durationSec : 1024 / track.sampleRate,
+      });
+    }
+  }
+
+  return packets;
 }

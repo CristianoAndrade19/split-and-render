@@ -14,7 +14,9 @@ import {
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
 import {
+  buildSilentAacFrame,
   extractAudioRangeAsAdts,
+  extractRawAudioPacketsInRange,
   parseMp4AudioTrackFromBlob,
   type Mp4AudioTrackInfo,
 } from '../audio/mp4AudioExtractor';
@@ -36,6 +38,7 @@ import {
   type RenderFrameParams,
   type RenderOverlayParams,
 } from '../webgl/VideoRenderer';
+import { Mp4HardwareVideoStepper } from './mp4VideoDemuxer';
 import { createMp4ExportSink } from './opfsExportSink';
 
 export interface ExportProgress {
@@ -141,26 +144,49 @@ export function estimateExportSizeMB(durationSec: number, settings: ExportSettin
   return Number((((videoBps + audioBps) * durationSec) / 8 / (1024 * 1024)).toFixed(1));
 }
 
-function seekVideoExact(video: HTMLVideoElement, timeSec: number): Promise<void> {
+function seekVideoExact(video: HTMLVideoElement, timeSec: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const target = timeSec === 0 && video.readyState < 2 ? 0.001 : timeSec;
-    if (video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.002) {
-      resolve();
+    if (video.error) {
+      resolve(false);
       return;
     }
-    const done = () => {
-      video.removeEventListener('seeked', done);
+    const target = timeSec === 0 && video.readyState < 2 ? 0.001 : timeSec;
+    if (video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.002) {
+      resolve(true);
+      return;
+    }
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
       clearTimeout(timer);
-      resolve();
+      resolve(ok);
     };
-    const timer = window.setTimeout(done, 1200);
-    video.addEventListener('seeked', done, { once: true });
+    const onSeeked = () => finish(!video.error);
+    const onError = () => finish(false);
+    const timer = window.setTimeout(() => finish(false), 1200);
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.addEventListener('error', onError, { once: true });
     try {
       video.currentTime = target;
     } catch {
-      done();
+      finish(false);
     }
   });
+}
+
+function disposeExportDecoderVideo(video: HTMLVideoElement | null) {
+  if (!video) return;
+  try {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+  } catch {
+    // ignore
+  }
 }
 
 function createExportDecoderVideo(): HTMLVideoElement {
@@ -566,6 +592,201 @@ async function renderMixedAudioBuffer(
   return await offlineCtx.startRendering();
 }
 
+export interface EncodedAudioPacket {
+  data: Uint8Array;
+  type: 'key' | 'delta';
+  timestamp: number;
+  duration: number;
+  description?: Uint8Array;
+}
+
+export interface PreparedAudioTrack {
+  muxerCodec: 'aac' | 'opus';
+  codecString: string;
+  sampleRate: number;
+  numberOfChannels: number;
+  packets: EncodedAudioPacket[];
+  usedPassThrough: boolean;
+}
+
+/**
+ * Zero-reencode Direct Raw AAC Pass-Through Timeline Builder.
+ *
+ * Why this is essential on iPhone (iOS 16–18 Safari / Chrome iOS):
+ * Apple WebKit provides `VideoEncoder` + `VideoDecoder` WITHOUT `AudioEncoder` (`typeof AudioEncoder === 'undefined'`).
+ * By extracting raw compressed AAC packets directly from the source MP4/MOV via `blob.slice()` and padding
+ * muted/gap/speed-changed spans with valid ISO/IEC 14496-3 silent AAC-LC frames, exported videos ALWAYS keep
+ * crisp, frame-locked original audio with ~2 MB RAM and ZERO audio re-encoding!
+ */
+export async function buildPassThroughAacTimeline(
+  project: Project,
+  mediaMap: Record<string, MediaAsset>,
+  totalDuration: number,
+  signal?: AbortSignal,
+): Promise<PreparedAudioTrack | null> {
+  if (project.globalMuted || totalDuration <= 0) return null;
+
+  const trackCache = new Map<string, Mp4AudioTrackInfo | null>();
+  const getTrack = async (asset: MediaAsset | undefined): Promise<Mp4AudioTrackInfo | null> => {
+    if (!asset || asset.kind === 'image') return null;
+    let cached = trackCache.get(asset.id);
+    if (cached === undefined) {
+      cached = await parseMp4AudioTrackFromBlob(asset.blob);
+      trackCache.set(asset.id, cached);
+    }
+    return cached;
+  };
+
+  interface PassThroughSpan {
+    mediaId: string;
+    timelineStart: number;
+    durationSec: number;
+    trimStart: number;
+    trimEnd: number;
+    canRemux: boolean;
+  }
+
+  const buildFromSpans = async (spans: PassThroughSpan[]): Promise<PreparedAudioTrack | null> => {
+    // Pick target AAC format from the first remuxable clip with a valid MP4/MOV AAC track
+    let targetTrack: Mp4AudioTrackInfo | null = null;
+    for (const span of spans) {
+      if (!span.canRemux) continue;
+      const tr = await getTrack(mediaMap[span.mediaId]);
+      if (tr && tr.samples.length > 0) {
+        targetTrack = tr;
+        break;
+      }
+    }
+    if (!targetTrack) return null;
+
+    const totalDurUs = Math.max(1, Math.round(totalDuration * 1_000_000));
+    const silentFrame = buildSilentAacFrame(targetTrack.channelConfig);
+    const silentDurUs = Math.max(1, Math.round((1024 / targetTrack.sampleRate) * 1_000_000));
+    const packets: EncodedAudioPacket[] = [];
+    let cursorUs = 0;
+    let lastTsUs = -1;
+    let realPacketCount = 0;
+
+    const pushPacket = (data: Uint8Array, durationUs: number) => {
+      const ts = lastTsUs >= 0 ? Math.max(lastTsUs + 1, cursorUs) : cursorUs;
+      lastTsUs = ts;
+      packets.push({
+        data,
+        type: 'key',
+        timestamp: ts,
+        duration: Math.max(1, durationUs),
+      });
+      cursorUs = ts + Math.max(1, durationUs);
+    };
+
+    const appendSilenceUntil = (targetEndUs: number) => {
+      let guard = 0;
+      while (cursorUs + Math.round(silentDurUs * 0.5) < targetEndUs && guard++ < 500_000) {
+        pushPacket(silentFrame, silentDurUs);
+      }
+    };
+
+    const sorted = [...spans].sort((a, b) => a.timelineStart - b.timelineStart);
+    for (const span of sorted) {
+      if (signal?.aborted) {
+        throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+      }
+      const clipStartUs = Math.max(0, Math.round(span.timelineStart * 1_000_000));
+      const clipEndUs = Math.min(
+        totalDurUs,
+        Math.round((span.timelineStart + span.durationSec) * 1_000_000),
+      );
+      if (clipEndUs <= clipStartUs) continue;
+
+      if (clipStartUs > cursorUs + Math.round(silentDurUs * 0.5)) {
+        appendSilenceUntil(clipStartUs);
+      }
+
+      const asset = mediaMap[span.mediaId];
+      const track = span.canRemux ? await getTrack(asset) : null;
+      const compatible = Boolean(
+        asset &&
+          track &&
+          track.sampleRate === targetTrack.sampleRate &&
+          track.channelConfig === targetTrack.channelConfig,
+      );
+
+      if (compatible && asset && track) {
+        // Drift compensation keeps A/V sync within +/- half an AAC frame (~10.6ms) even across hundreds of cuts!
+        const driftSec = Math.max(0, (cursorUs - clipStartUs) / 1_000_000);
+        const extractStart = span.trimStart + driftSec;
+        if (extractStart < span.trimEnd - 0.002) {
+          const rawPkts = await extractRawAudioPacketsInRange(
+            asset.blob,
+            track,
+            extractStart,
+            span.trimEnd,
+          );
+          for (const pkt of rawPkts) {
+            const pktDurUs = Math.max(1, Math.round(pkt.durationSec * 1_000_000));
+            if (cursorUs + Math.round(pktDurUs * 0.5) > clipEndUs) break;
+            pushPacket(pkt.data, pktDurUs);
+            realPacketCount++;
+          }
+        }
+      }
+
+      if (cursorUs < clipEndUs) {
+        appendSilenceUntil(clipEndUs);
+      }
+    }
+
+    if (realPacketCount === 0 || packets.length === 0) return null;
+    appendSilenceUntil(totalDurUs);
+    packets[0].description = new Uint8Array(targetTrack.ascBytes);
+
+    return {
+      muxerCodec: 'aac',
+      codecString: 'mp4a.40.2',
+      sampleRate: targetTrack.sampleRate,
+      numberOfChannels: targetTrack.channelCount,
+      packets,
+      usedPassThrough: true,
+    };
+  };
+
+  // Prefer primary video timeline audio first
+  const videoSpans: PassThroughSpan[] = project.clips.map((c) => ({
+    mediaId: c.mediaId,
+    timelineStart: c.timelineStart,
+    durationSec: getClipDuration(c),
+    trimStart: c.trimStart,
+    trimEnd: c.trimEnd,
+    canRemux:
+      !c.muted &&
+      !c.isFreezeFrame &&
+      c.volume > 0.001 &&
+      !c.reversed &&
+      !c.speedRamp?.enabled &&
+      Math.abs((c.speed || 1) - 1) <= 0.01,
+  }));
+
+  const fromVideo = await buildFromSpans(videoSpans);
+  if (fromVideo) {
+    trackCache.clear();
+    return fromVideo;
+  }
+
+  // Fallback to external MP4/M4A audio clips if video clips are muted or speed-changed
+  const extSpans: PassThroughSpan[] = (project.audioClips || []).map((a) => ({
+    mediaId: a.mediaId,
+    timelineStart: a.timelineStart,
+    durationSec: getAudioClipDuration(a),
+    trimStart: a.trimStart,
+    trimEnd: a.trimEnd,
+    canRemux: !a.muted && a.volume > 0.001,
+  }));
+
+  const fromExternal = await buildFromSpans(extSpans);
+  trackCache.clear();
+  return fromExternal;
+}
+
 export async function exportProjectVideo(
   project: Project,
   mediaMap: Record<string, MediaAsset>,
@@ -626,13 +847,184 @@ export async function exportProjectVideo(
 }
 
 interface ExportSceneResources {
-  decoderA: HTMLVideoElement;
+  decoderA: HTMLVideoElement | null;
   loadedA: { current: string | null };
   decoderB: HTMLVideoElement | null;
   loadedB: { current: string | null };
   overlayDecoder: HTMLVideoElement | null;
   loadedOverlay: { current: string | null };
+  stepperA: Mp4HardwareVideoStepper | null;
+  stepperAId: string | null;
+  stepperB: Mp4HardwareVideoStepper | null;
+  stepperBId: string | null;
+  overlayStepper: Mp4HardwareVideoStepper | null;
+  overlayStepperId: string | null;
+  stepperUnsupportedAssets: Set<string>;
   imageCache: Map<string, HTMLImageElement | null>;
+}
+
+function createEmptyExportResources(): ExportSceneResources {
+  return {
+    decoderA: null,
+    loadedA: { current: null },
+    decoderB: null,
+    loadedB: { current: null },
+    overlayDecoder: null,
+    loadedOverlay: { current: null },
+    stepperA: null,
+    stepperAId: null,
+    stepperB: null,
+    stepperBId: null,
+    overlayStepper: null,
+    overlayStepperId: null,
+    stepperUnsupportedAssets: new Set<string>(),
+    imageCache: new Map(),
+  };
+}
+
+function disposeExportResources(res: ExportSceneResources) {
+  res.stepperA?.dispose();
+  res.stepperA = null;
+  res.stepperAId = null;
+  res.stepperB?.dispose();
+  res.stepperB = null;
+  res.stepperBId = null;
+  res.overlayStepper?.dispose();
+  res.overlayStepper = null;
+  res.overlayStepperId = null;
+
+  disposeExportDecoderVideo(res.decoderA);
+  res.decoderA = null;
+  res.loadedA.current = null;
+  disposeExportDecoderVideo(res.decoderB);
+  res.decoderB = null;
+  res.loadedB.current = null;
+  disposeExportDecoderVideo(res.overlayDecoder);
+  res.overlayDecoder = null;
+  res.loadedOverlay.current = null;
+  res.imageCache.clear();
+}
+
+async function getOrCreateSlotStepper(
+  res: ExportSceneResources,
+  slot: 'A' | 'B' | 'overlay',
+  asset: MediaAsset,
+): Promise<Mp4HardwareVideoStepper | null> {
+  if (res.stepperUnsupportedAssets.has(asset.id)) return null;
+
+  if (slot === 'A' && res.stepperA && res.stepperAId === asset.id) return res.stepperA;
+  if (slot === 'A' && res.stepperB && res.stepperBId === asset.id) {
+    // Seamless hand-off right after a transition finishes: promote already-warmed stepperB -> stepperA!
+    res.stepperA?.dispose();
+    res.stepperA = res.stepperB;
+    res.stepperAId = res.stepperBId;
+    res.stepperB = null;
+    res.stepperBId = null;
+    return res.stepperA;
+  }
+  if (slot === 'B' && res.stepperB && res.stepperBId === asset.id) return res.stepperB;
+  if (slot === 'overlay' && res.overlayStepper && res.overlayStepperId === asset.id) {
+    return res.overlayStepper;
+  }
+
+  // Dispose previous asset's stepper in this slot before opening a new one
+  if (slot === 'A') {
+    res.stepperA?.dispose();
+    res.stepperA = null;
+    res.stepperAId = null;
+  } else if (slot === 'B') {
+    res.stepperB?.dispose();
+    res.stepperB = null;
+    res.stepperBId = null;
+  } else {
+    res.overlayStepper?.dispose();
+    res.overlayStepper = null;
+    res.overlayStepperId = null;
+  }
+
+  const created = await Mp4HardwareVideoStepper.create(asset.blob);
+  if (!created) {
+    res.stepperUnsupportedAssets.add(asset.id);
+    return null;
+  }
+
+  if (slot === 'A') {
+    res.stepperA = created;
+    res.stepperAId = asset.id;
+  } else if (slot === 'B') {
+    res.stepperB = created;
+    res.stepperBId = asset.id;
+  } else {
+    res.overlayStepper = created;
+    res.overlayStepperId = asset.id;
+  }
+  return created;
+}
+
+function invalidateSlotStepper(
+  res: ExportSceneResources,
+  slot: 'A' | 'B' | 'overlay',
+  assetId: string,
+) {
+  res.stepperUnsupportedAssets.add(assetId);
+  if (slot === 'A') {
+    res.stepperA?.dispose();
+    res.stepperA = null;
+    res.stepperAId = null;
+  } else if (slot === 'B') {
+    res.stepperB?.dispose();
+    res.stepperB = null;
+    res.stepperBId = null;
+  } else {
+    res.overlayStepper?.dispose();
+    res.overlayStepper = null;
+    res.overlayStepperId = null;
+  }
+}
+
+/**
+ * Fallback HTMLVideoElement seek with stuck-frame watchdog:
+ * if iOS AVPlayer hits its seek deadlock (`seeked` times out or `video.error` fires), destroys & recreates
+ * the `<video>` element cleanly and retries once so export NEVER freezes on one frame until the end!
+ */
+async function seekFallbackVideoWithWatchdog(
+  res: ExportSceneResources,
+  slot: 'A' | 'B' | 'overlay',
+  asset: MediaAsset,
+  sourceTime: number,
+): Promise<HTMLVideoElement> {
+  const getVideo = (): HTMLVideoElement => {
+    if (slot === 'A') {
+      if (!res.decoderA) res.decoderA = createExportDecoderVideo();
+      return res.decoderA;
+    }
+    if (slot === 'B') {
+      if (!res.decoderB) res.decoderB = createExportDecoderVideo();
+      return res.decoderB;
+    }
+    if (!res.overlayDecoder) res.overlayDecoder = createExportDecoderVideo();
+    return res.overlayDecoder;
+  };
+  const getLoadedRef = () =>
+    slot === 'A' ? res.loadedA : slot === 'B' ? res.loadedB : res.loadedOverlay;
+
+  const vid = getVideo();
+  const loadedRef = getLoadedRef();
+  await ensureDecoderVideoLoaded(vid, loadedRef, asset);
+  const ok = await seekVideoExact(vid, sourceTime);
+  if (ok) return vid;
+
+  // Watchdog triggered: AVPlayer seek timed out or errored -> recreate decoder element cleanly!
+  disposeExportDecoderVideo(vid);
+  loadedRef.current = null;
+  const fresh = createExportDecoderVideo();
+  if (slot === 'A') res.decoderA = fresh;
+  else if (slot === 'B') res.decoderB = fresh;
+  else res.overlayDecoder = fresh;
+
+  await ensureDecoderVideoLoaded(fresh, loadedRef, asset);
+  await seekVideoExact(fresh, sourceTime);
+  return fresh;
 }
 
 async function resolveClipParamsForExport(
@@ -651,6 +1043,7 @@ async function resolveClipParamsForExport(
   let source: TexImageSource;
   let sourceWidth: number;
   let sourceHeight: number;
+  let sourceRotation: 0 | 90 | 180 | 270 = 0;
 
   if (clip.isFreezeFrame || asset.kind === 'image') {
     let img = res.imageCache.get(asset.id);
@@ -663,21 +1056,32 @@ async function resolveClipParamsForExport(
     sourceWidth = img.naturalWidth;
     sourceHeight = img.naturalHeight;
   } else {
-    let vid: HTMLVideoElement;
-    let loadedRef: { current: string | null };
-    if (useSlotB) {
-      if (!res.decoderB) res.decoderB = createExportDecoderVideo();
-      vid = res.decoderB;
-      loadedRef = res.loadedB;
-    } else {
-      vid = res.decoderA;
-      loadedRef = res.loadedA;
+    const slot = useSlotB ? 'B' : 'A';
+    let decodedFrame: VideoFrame | null = null;
+    if (!clip.reversed) {
+      const stepper = await getOrCreateSlotStepper(res, slot, asset);
+      if (stepper) {
+        decodedFrame = await stepper.getFrameAt(sourceTime);
+        if (decodedFrame && decodedFrame.codedWidth > 0 && decodedFrame.codedHeight > 0) {
+          sourceRotation = stepper.track.displayRotationDeg;
+        } else {
+          decodedFrame = null;
+          invalidateSlotStepper(res, slot, asset.id);
+        }
+      }
     }
-    await ensureDecoderVideoLoaded(vid, loadedRef, asset);
-    await seekVideoExact(vid, sourceTime);
-    source = vid;
-    sourceWidth = vid.videoWidth || asset.width;
-    sourceHeight = vid.videoHeight || asset.height;
+
+    if (decodedFrame) {
+      source = decodedFrame;
+      sourceWidth = decodedFrame.displayWidth || decodedFrame.codedWidth;
+      sourceHeight = decodedFrame.displayHeight || decodedFrame.codedHeight;
+    } else {
+      const vid = await seekFallbackVideoWithWatchdog(res, slot, asset, sourceTime);
+      source = vid;
+      sourceWidth = vid.videoWidth || asset.width;
+      sourceHeight = vid.videoHeight || asset.height;
+      sourceRotation = 0;
+    }
   }
 
   const { adjustments, effectPreset, mask } = getEffectiveAdjustmentsAtTime(clip, project, t);
@@ -700,6 +1104,7 @@ async function resolveClipParamsForExport(
     source,
     sourceWidth,
     sourceHeight,
+    sourceRotation,
     adjustments,
     effectPreset,
     mask,
@@ -750,21 +1155,48 @@ async function resolveOverlaysForExport(
         mask: clip.mask,
       });
     } else {
-      if (!res.overlayDecoder) res.overlayDecoder = createExportDecoderVideo();
-      await ensureDecoderVideoLoaded(res.overlayDecoder, res.loadedOverlay, asset);
-      await seekVideoExact(res.overlayDecoder, sourceTime);
-      list.push({
-        source: res.overlayDecoder,
-        sourceWidth: res.overlayDecoder.videoWidth || asset.width,
-        sourceHeight: res.overlayDecoder.videoHeight || asset.height,
-        x: clip.x,
-        y: clip.y,
-        scale: clip.scale,
-        rotationDeg: clip.rotationDeg,
-        opacity: clip.opacity,
-        blendMode: clip.blendMode,
-        mask: clip.mask,
-      });
+      let decodedFrame: VideoFrame | null = null;
+      let extraRotDeg = 0;
+      const hasOverlayMask = Boolean(clip.mask && clip.mask.type !== 'none');
+      const stepper = await getOrCreateSlotStepper(res, 'overlay', asset);
+      if (stepper && (stepper.track.displayRotationDeg === 0 || !hasOverlayMask)) {
+        decodedFrame = await stepper.getFrameAt(sourceTime);
+        if (decodedFrame && decodedFrame.codedWidth > 0 && decodedFrame.codedHeight > 0) {
+          extraRotDeg = stepper.track.displayRotationDeg;
+        } else {
+          decodedFrame = null;
+          invalidateSlotStepper(res, 'overlay', asset.id);
+        }
+      }
+
+      if (decodedFrame) {
+        list.push({
+          source: decodedFrame,
+          sourceWidth: decodedFrame.displayWidth || decodedFrame.codedWidth,
+          sourceHeight: decodedFrame.displayHeight || decodedFrame.codedHeight,
+          x: clip.x,
+          y: clip.y,
+          scale: clip.scale,
+          rotationDeg: clip.rotationDeg + extraRotDeg,
+          opacity: clip.opacity,
+          blendMode: clip.blendMode,
+          mask: clip.mask,
+        });
+      } else {
+        const vid = await seekFallbackVideoWithWatchdog(res, 'overlay', asset, sourceTime);
+        list.push({
+          source: vid,
+          sourceWidth: vid.videoWidth || asset.width,
+          sourceHeight: vid.videoHeight || asset.height,
+          x: clip.x,
+          y: clip.y,
+          scale: clip.scale,
+          rotationDeg: clip.rotationDeg,
+          opacity: clip.opacity,
+          blendMode: clip.blendMode,
+          mask: clip.mask,
+        });
+      }
     }
   }
   return list;
@@ -872,114 +1304,124 @@ async function exportWithWebCodecs(opts: {
     fpsSpeed: 0,
     stage: 'audio',
   });
-  let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal);
-  const audioSupport = audioBuffer ? await selectSupportedAudioConfig() : null;
 
-  // Phase 1: Encode audio FIRST into compact compressed AAC chunks (~1.4 MB/min),
-  // then close AudioEncoder & release raw Float32 PCM BEFORE allocating GPU/Muxer resources!
-  // Also guarantees we only declare an MP4 audio track if AudioEncoder actually produced valid chunks.
-  interface EncodedAudioPacket {
-    data: Uint8Array;
-    type: 'key' | 'delta';
-    timestamp: number;
-    duration: number;
-    description?: Uint8Array;
-  }
-  const encodedAudioPackets: EncodedAudioPacket[] = [];
-  if (audioSupport && audioBuffer) {
-    let audioEncErr: Error | null = null;
-    let lastAudioTs = -1;
-    const audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => {
-        try {
-          const buf = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(buf);
-          let desc: Uint8Array | undefined;
-          if (meta?.decoderConfig?.description) {
-            const raw = meta.decoderConfig.description;
-            const u8 = ArrayBuffer.isView(raw)
-              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-              : new Uint8Array(raw);
-            if (u8.byteLength > 0) {
-              desc = new Uint8Array(u8.byteLength);
-              desc.set(u8);
+  // Check AudioEncoder availability FIRST:
+  // - Tier 1 (Chrome / Desktop / iOS 26+): full OfflineAudioContext mix + varispeed + AudioEncoder
+  // - Tier 2 (iOS 16–18 Safari / Chrome iOS where AudioEncoder is undefined!): SKIP OfflineAudioContext
+  //   completely (saves ~100MB RAM!) and remux original compressed AAC packets directly from MP4/MOV!
+  let preparedAudio: PreparedAudioTrack | null = null;
+  const audioSupport = await selectSupportedAudioConfig();
+
+  if (audioSupport) {
+    let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal);
+    if (audioBuffer) {
+      const encodedAudioPackets: EncodedAudioPacket[] = [];
+      let audioEncErr: Error | null = null;
+      let lastAudioTs = -1;
+      const audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => {
+          try {
+            const buf = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(buf);
+            let desc: Uint8Array | undefined;
+            if (meta?.decoderConfig?.description) {
+              const raw = meta.decoderConfig.description;
+              const u8 = ArrayBuffer.isView(raw)
+                ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                : new Uint8Array(raw);
+              if (u8.byteLength > 0) {
+                desc = new Uint8Array(u8.byteLength);
+                desc.set(u8);
+              }
             }
+            const rawTs = Math.max(0, Math.round(chunk.timestamp));
+            const safeTs = lastAudioTs >= 0 ? Math.max(lastAudioTs + 1, rawTs) : rawTs;
+            lastAudioTs = safeTs;
+            encodedAudioPackets.push({
+              data: buf,
+              type: chunk.type,
+              timestamp: safeTs,
+              duration: Math.max(1, Math.round(chunk.duration ?? (1024 / 48000) * 1_000_000)),
+              description: desc,
+            });
+          } catch (err) {
+            audioEncErr = err instanceof Error ? err : new Error(String(err));
           }
-          const rawTs = Math.max(0, Math.round(chunk.timestamp));
-          const safeTs = lastAudioTs >= 0 ? Math.max(lastAudioTs + 1, rawTs) : rawTs;
-          lastAudioTs = safeTs;
-          encodedAudioPackets.push({
-            data: buf,
-            type: chunk.type,
-            timestamp: safeTs,
-            duration: Math.max(1, Math.round(chunk.duration ?? (1024 / 48000) * 1_000_000)),
-            description: desc,
-          });
-        } catch (err) {
+        },
+        error: (err) => {
           audioEncErr = err instanceof Error ? err : new Error(String(err));
-        }
-      },
-      error: (err) => {
-        audioEncErr = err instanceof Error ? err : new Error(String(err));
-      },
-    });
+        },
+      });
 
-    try {
-      audioEncoder.configure(audioSupport.encoderConfig);
-      const ch0 = audioBuffer.getChannelData(0);
-      const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
-      const chunkFrames = 4096;
-      const totalSamples = audioBuffer.length;
+      try {
+        audioEncoder.configure(audioSupport.encoderConfig);
+        const ch0 = audioBuffer.getChannelData(0);
+        const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
+        const chunkFrames = 4096;
+        const totalSamples = audioBuffer.length;
 
-      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
-        if (signal?.aborted) {
-          throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
-        }
-        if (audioEncErr) break;
-        while (audioEncoder.encodeQueueSize > 4) {
-          await new Promise((r) => setTimeout(r, 4));
+        for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
           if (signal?.aborted) {
             throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
           }
-        }
-        const count = Math.min(chunkFrames, totalSamples - offset);
-        const planar = new Float32Array(count * 2);
-        planar.set(ch0.subarray(offset, offset + count), 0);
-        planar.set(ch1.subarray(offset, offset + count), count);
+          if (audioEncErr) break;
+          while (audioEncoder.encodeQueueSize > 4) {
+            await new Promise((r) => setTimeout(r, 4));
+            if (signal?.aborted) {
+              throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+            }
+          }
+          const count = Math.min(chunkFrames, totalSamples - offset);
+          const planar = new Float32Array(count * 2);
+          planar.set(ch0.subarray(offset, offset + count), 0);
+          planar.set(ch1.subarray(offset, offset + count), count);
 
-        const audioData = new AudioData({
-          format: 'f32-planar',
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: 48000,
+            numberOfFrames: count,
+            numberOfChannels: 2,
+            timestamp: Math.round((offset / 48000) * 1_000_000),
+            data: planar,
+          });
+          audioEncoder.encode(audioData);
+          audioData.close();
+        }
+        if (!audioEncErr) {
+          await audioEncoder.flush();
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        encodedAudioPackets.length = 0;
+      } finally {
+        try {
+          if (audioEncoder.state !== 'closed') audioEncoder.close();
+        } catch {
+          // ignore
+        }
+        // Immediately release raw Float32 PCM audio buffer before allocating GPU video resources!
+        audioBuffer = null;
+      }
+      if (!audioEncErr && encodedAudioPackets.length > 0) {
+        preparedAudio = {
+          muxerCodec: audioSupport.muxerCodec,
+          codecString: audioSupport.encoderConfig.codec,
           sampleRate: 48000,
-          numberOfFrames: count,
           numberOfChannels: 2,
-          timestamp: Math.round((offset / 48000) * 1_000_000),
-          data: planar,
-        });
-        audioEncoder.encode(audioData);
-        audioData.close();
+          packets: encodedAudioPackets,
+          usedPassThrough: false,
+        };
       }
-      if (!audioEncErr) {
-        await audioEncoder.flush();
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      // Non-fatal audio encode quirk on exotic mobile hardware: discard partial audio packets rather than failing video export
-      encodedAudioPackets.length = 0;
-    } finally {
-      try {
-        if (audioEncoder.state !== 'closed') audioEncoder.close();
-      } catch {
-        // ignore
-      }
-      // Immediately release raw Float32 PCM audio buffer before allocating GPU video resources!
-      audioBuffer = null;
-    }
-    if (audioEncErr) {
-      encodedAudioPackets.length = 0;
     }
   }
 
-  const hasValidAudio = Boolean(audioSupport && encodedAudioPackets.length > 0);
+  // Tier 2 Fallback (always used on iOS 16–18 without AudioEncoder, or if AudioEncoder yielded 0 packets):
+  // Direct lossless raw AAC packet remux from source MP4/MOV via zero-RAM blob.slice()!
+  if (!preparedAudio) {
+    preparedAudio = await buildPassThroughAacTimeline(project, mediaMap, totalDuration, signal);
+  }
+
+  const hasValidAudio = Boolean(preparedAudio && preparedAudio.packets.length > 0);
   // Stream MP4 directly to OPFS flash storage (or zero-doubling ChunkedBlob fallback) with fastStart: false
   // -> COMPLETELY eliminates ArrayBufferTarget's 3x-4x RAM spike at 98% finalize() on iPhone!
   const sink = await createMp4ExportSink();
@@ -987,12 +1429,12 @@ async function exportWithWebCodecs(opts: {
   const muxer = new Muxer({
     target: sink.target,
     video: { codec: 'avc', width, height },
-    ...(hasValidAudio && audioSupport
+    ...(hasValidAudio && preparedAudio
       ? {
           audio: {
-            codec: audioSupport.muxerCodec,
-            numberOfChannels: 2,
-            sampleRate: 48000,
+            codec: preparedAudio.muxerCodec,
+            numberOfChannels: preparedAudio.numberOfChannels,
+            sampleRate: preparedAudio.sampleRate,
           },
         }
       : {}),
@@ -1001,25 +1443,25 @@ async function exportWithWebCodecs(opts: {
   });
 
   // Pipe compressed audio packets directly to disk sink & immediately release them from RAM
-  if (hasValidAudio && audioSupport) {
+  if (hasValidAudio && preparedAudio) {
     let savedAudioDesc: Uint8Array | undefined;
-    for (let i = 0; i < encodedAudioPackets.length; i++) {
-      const pkt = encodedAudioPackets[i];
+    for (let i = 0; i < preparedAudio.packets.length; i++) {
+      const pkt = preparedAudio.packets[i];
       if (pkt.description) savedAudioDesc = pkt.description;
       const meta: EncodedAudioChunkMetadata | undefined =
         i === 0 && savedAudioDesc
           ? {
               decoderConfig: {
-                codec: audioSupport.encoderConfig.codec,
-                sampleRate: 48000,
-                numberOfChannels: 2,
+                codec: preparedAudio.codecString,
+                sampleRate: preparedAudio.sampleRate,
+                numberOfChannels: preparedAudio.numberOfChannels,
                 description: savedAudioDesc,
               },
             }
           : undefined;
       muxer.addAudioChunkRaw(pkt.data, pkt.type, pkt.timestamp, pkt.duration, meta);
     }
-    encodedAudioPackets.length = 0;
+    preparedAudio.packets.length = 0;
     await sink.waitForBackpressure();
   }
 
@@ -1065,29 +1507,14 @@ async function exportWithWebCodecs(opts: {
   }
   const frameSourceCanvas = compositeCanvas ?? webglCanvas;
 
-  // Allocate ONLY decoderA upfront; decoderB & overlayDecoder are created lazily only if transitions/overlays exist!
-  const res: ExportSceneResources = {
-    decoderA: createExportDecoderVideo(),
-    loadedA: { current: null },
-    decoderB: null,
-    loadedB: { current: null },
-    overlayDecoder: null,
-    loadedOverlay: { current: null },
-    imageCache: new Map(),
-  };
+  // Hardware VideoDecoder steppers & fallback <video> elements are allocated lazily on demand!
+  const res = createEmptyExportResources();
 
   let gpuReleased = false;
   const releaseGpuAndDecoders = () => {
     if (gpuReleased) return;
     gpuReleased = true;
-    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
-      if (!v) continue;
-      v.pause();
-      v.removeAttribute('src');
-      v.load();
-      v.remove();
-    }
-    res.imageCache.clear();
+    disposeExportResources(res);
     renderer.dispose();
     webglCanvas.width = 1;
     webglCanvas.height = 1;
@@ -1241,15 +1668,7 @@ async function exportWithMediaRecorder(opts: {
   compositeCanvas.height = height;
   const compositeCtx = compositeCanvas.getContext('2d');
 
-  const res: ExportSceneResources = {
-    decoderA: createExportDecoderVideo(),
-    loadedA: { current: null },
-    decoderB: null,
-    loadedB: { current: null },
-    overlayDecoder: null,
-    loadedOverlay: { current: null },
-    imageCache: new Map(),
-  };
+  const res = createEmptyExportResources();
 
   const mimeType = MediaRecorder.isTypeSupported('video/mp4')
     ? 'video/mp4'
@@ -1327,13 +1746,7 @@ async function exportWithMediaRecorder(opts: {
       usedFallback: true,
     };
   } finally {
-    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
-      if (!v) continue;
-      v.pause();
-      v.src = '';
-      v.load();
-      v.remove();
-    }
+    disposeExportResources(res);
     renderer.dispose();
   }
 }

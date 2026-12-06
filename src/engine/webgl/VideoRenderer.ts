@@ -154,6 +154,7 @@ export interface RenderFrameParams {
   source: TexImageSource;
   sourceWidth: number;
   sourceHeight: number;
+  sourceRotation?: 0 | 90 | 180 | 270;
   adjustments: ClipAdjustments;
   effectPreset?: EffectPresetId;
   mask?: MaskConfig;
@@ -406,6 +407,7 @@ export class VideoRenderer {
   private cacheUniformLocations() {
     const gl = this.gl;
     const p1Names = [
+      'u_sourceRotation',
       'u_videoTex',
       'u_curvesLut',
       'u_bypassAdjust',
@@ -600,6 +602,9 @@ export class VideoRenderer {
 
     const isVideoEl =
       typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
+    const isVideoFrame =
+      typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
+    const isVideoSource = isVideoEl || isVideoFrame;
 
     const allocW = slot === 'video' ? this.videoTexAllocW : this.overlayTexAllocW;
     const allocH = slot === 'video' ? this.videoTexAllocH : this.overlayTexAllocH;
@@ -626,7 +631,7 @@ export class VideoRenderer {
       setAlloc(elW, elH);
     };
 
-    if (isVideoEl && this.videoUploadMode === 'staging') {
+    if (isVideoSource && this.videoUploadMode === 'staging') {
       // Fallback staging path (only used if WebKit fails direct zero-copy GPU upload):
       // Keep live staging ultra-light (<=320p) so even fallback stays smooth!
       const { width: sw, height: sh } = this.isExport
@@ -634,16 +639,16 @@ export class VideoRenderer {
         : scaleSourceToBounds(w, h, 320, 568);
       const stage = this.ensureStagingCanvas(sw, sh);
       if (stage && this.stagingCtx) {
-        this.stagingCtx.drawImage(source, 0, 0, stage.width, stage.height);
+        this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, stage.width, stage.height);
         uploadCanvasOrImage(stage, stage.width, stage.height);
         return;
       }
     }
 
-    if (isVideoEl) {
+    if (isVideoSource) {
       // CRITICAL iOS WebKit / ANGLE-Metal optimization:
-      // ALWAYS use texImage2D (NEVER texSubImage2D!) for HTMLVideoElement so WebKit hits its
-      // zero-copy CVMetalTextureCache / IOSurface GPU fast-path instead of 33MB 4K CPU readback!
+      // ALWAYS use texImage2D (NEVER texSubImage2D!) for HTMLVideoElement / VideoFrame so WebKit hits
+      // its zero-copy CVMetalTextureCache / IOSurface GPU fast-path instead of 33MB 4K CPU readback!
       try {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
         setAlloc(0, 0);
@@ -655,7 +660,7 @@ export class VideoRenderer {
           : scaleSourceToBounds(w, h, 320, 568);
         const stage = this.ensureStagingCanvas(sw, sh);
         if (stage && this.stagingCtx) {
-          this.stagingCtx.drawImage(source, 0, 0, stage.width, stage.height);
+          this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, stage.width, stage.height);
           uploadCanvasOrImage(stage, stage.width, stage.height);
         }
         return;
@@ -693,6 +698,7 @@ export class VideoRenderer {
       source,
       sourceWidth,
       sourceHeight,
+      sourceRotation = 0,
       adjustments,
       effectPreset = 'none',
       mask,
@@ -710,15 +716,21 @@ export class VideoRenderer {
       timeSec,
     } = params;
 
+    const swappedSrc = sourceRotation === 90 || sourceRotation === 270;
+    const displayW = swappedSrc ? sourceHeight : sourceWidth;
+    const displayH = swappedSrc ? sourceWidth : sourceHeight;
+
     const { width: fboW, height: fboH } = scaleSourceToBounds(
-      sourceWidth,
-      sourceHeight,
+      displayW,
+      displayH,
       this.maxShortDim,
       this.maxLongDim,
     );
     this.ensurePass1FboSize(fboW, fboH);
 
-    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH, 'video');
+    const rawUploadW = swappedSrc ? fboH : fboW;
+    const rawUploadH = swappedSrc ? fboW : fboH;
+    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
 
     const skipPass1Grading = bypassAdjustments || !hasPass1ColorWork(adjustments, mask);
 
@@ -727,6 +739,9 @@ export class VideoRenderer {
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
 
+    const srcRotIdx =
+      sourceRotation === 90 ? 1 : sourceRotation === 180 ? 2 : sourceRotation === 270 ? 3 : 0;
+    gl.uniform1i(this.p1Locs.u_sourceRotation, srcRotIdx);
     gl.uniform1i(this.p1Locs.u_videoTex, 0);
     gl.uniform1i(this.p1Locs.u_bypassAdjust, skipPass1Grading ? 1 : 0);
 
@@ -783,11 +798,15 @@ export class VideoRenderer {
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // One-time WebKit/iOS zero-copy verification: confirms direct GPU texImage2D(video) rendered real pixels.
+    // One-time WebKit/iOS zero-copy verification: confirms direct GPU texImage2D(video/VideoFrame) rendered real pixels.
     // Runs at most once on the first non-black frame (0ms overhead on all subsequent frames!).
     const isVideoEl =
       typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
-    if (isVideoEl && this.videoUploadMode === 'probe' && source.readyState >= 2) {
+    const isVideoFrame =
+      typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
+    const isVideoSourceReady =
+      isVideoFrame || (isVideoEl && source.readyState >= 2);
+    if (isVideoSourceReady && this.videoUploadMode === 'probe') {
       gl.readPixels(fboW >> 1, fboH >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.probePixel);
       if (this.probePixel[0] + this.probePixel[1] + this.probePixel[2] > 2) {
         this.videoUploadMode = 'direct';
@@ -796,12 +815,12 @@ export class VideoRenderer {
         const stage = this.ensureStagingCanvas(16, 16);
         if (stage && this.stagingCtx) {
           try {
-            this.stagingCtx.drawImage(source, 0, 0, 16, 16);
+            this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, 16, 16);
             const sample = this.stagingCtx.getImageData(8, 8, 1, 1).data;
             if (sample[0] + sample[1] + sample[2] > 4) {
-              // Direct upload was black while 2D drawImage had real video pixels -> switch to fast 360p staging fallback
+              // Direct upload was black while 2D drawImage had real video pixels -> switch to staging fallback
               this.videoUploadMode = 'staging';
-              this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, fboW, fboH, 'video');
+              this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
             }
           } catch {
@@ -860,7 +879,7 @@ export class VideoRenderer {
     gl.uniform1f(this.p2Locs.u_bgImageAspect, bgImgAspect);
 
     gl.uniform1i(this.p2Locs.u_bypassAdjust, bypassAdjustments ? 1 : 0);
-    gl.uniform1f(this.p2Locs.u_videoAspect, sourceWidth / sourceHeight);
+    gl.uniform1f(this.p2Locs.u_videoAspect, displayW / displayH);
     gl.uniform1f(this.p2Locs.u_canvasAspect, this.canvas.width / this.canvas.height);
     const rotIdx = rotation === 90 ? 1 : rotation === 180 ? 2 : rotation === 270 ? 3 : 0;
     gl.uniform1i(this.p2Locs.u_rotation, rotIdx);

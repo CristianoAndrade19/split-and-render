@@ -4,11 +4,24 @@ precision highp float;
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_texCoord;
 
+uniform int u_sourceRotation; // 0=0, 1=90 CW, 2=180, 3=270 CW (tkhd orientation for VideoDecoder)
+
 out vec2 v_uv;
+out vec2 v_maskUv;
 
 void main() {
   // Flip Y in shader instead of UNPACK_FLIP_Y_WEBGL (avoids iOS Safari Metal black video bug)
-  v_uv = vec2(a_texCoord.x, 1.0 - a_texCoord.y);
+  vec2 upright = vec2(a_texCoord.x, 1.0 - a_texCoord.y);
+  v_maskUv = upright;
+  if (u_sourceRotation == 1) {
+    v_uv = vec2(upright.y, 1.0 - upright.x);
+  } else if (u_sourceRotation == 2) {
+    v_uv = vec2(1.0 - upright.x, 1.0 - upright.y);
+  } else if (u_sourceRotation == 3) {
+    v_uv = vec2(1.0 - upright.y, upright.x);
+  } else {
+    v_uv = upright;
+  }
   gl_Position = vec4(a_position, 0.0, 1.0);
 }
 `;
@@ -77,6 +90,7 @@ export const PASS1_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
+in vec2 v_maskUv;
 out vec4 outColor;
 
 uniform sampler2D u_videoTex;
@@ -333,7 +347,7 @@ void main() {
 
   // 12. Mascara estilo Lightroom (seletiva) ou Recorte Alpha
   float maskW = computeMaskWeight(
-    v_uv,
+    v_maskUv,
     u_maskType,
     u_maskCenter,
     u_maskSize,
@@ -364,6 +378,7 @@ export const PASS2_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
+in vec2 v_maskUv;
 out vec4 outColor;
 
 uniform sampler2D u_pass1Tex;
@@ -653,6 +668,7 @@ export const TRANSITION_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
+in vec2 v_maskUv;
 out vec4 outColor;
 
 uniform sampler2D u_texA;
@@ -774,6 +790,7 @@ export const OVERLAY_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 
 in vec2 v_uv;
+in vec2 v_maskUv;
 out vec4 outColor;
 
 uniform sampler2D u_baseTex;
