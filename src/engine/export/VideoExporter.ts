@@ -1,4 +1,4 @@
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { Muxer } from 'mp4-muxer';
 import type {
   AspectRatioOption,
   ExportBitratePreset,
@@ -36,6 +36,7 @@ import {
   type RenderFrameParams,
   type RenderOverlayParams,
 } from '../webgl/VideoRenderer';
+import { createMp4ExportSink } from './opfsExportSink';
 
 export interface ExportProgress {
   percent: number;
@@ -54,6 +55,7 @@ export interface ExportResult {
   fps: number;
   bitrateMbps: number;
   usedFallback: boolean;
+  cleanup?: () => void;
 }
 
 const SHORT_EDGE_MAP: Record<ExportResolution, number> = {
@@ -234,27 +236,92 @@ async function selectSupportedVideoConfig(
     'avc1.640028',
   ];
   const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  // Prefer `latencyMode: 'realtime'` first so Apple VideoToolbox disables B-frame reordering
+  // (guarantees strictly monotonic PTS === DTS so mp4-muxer never throws on out-of-order frames!)
+  const latencyModes: (LatencyMode | undefined)[] = ['realtime', undefined];
 
-  for (const hardwareAcceleration of hwModes) {
-    for (const codec of codecs) {
-      const cfg: VideoEncoderConfig = {
-        codec,
-        width,
-        height,
-        bitrate,
-        framerate: fps,
-        hardwareAcceleration,
-        avc: { format: 'avc' },
-      };
-      try {
-        const res = await VideoEncoder.isConfigSupported(cfg);
-        if (res.supported) return res.config || cfg;
-      } catch {
-        // try next
+  for (const latencyMode of latencyModes) {
+    for (const hardwareAcceleration of hwModes) {
+      for (const codec of codecs) {
+        const cfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration,
+          ...(latencyMode ? { latencyMode } : {}),
+          avc: { format: 'avc' },
+        };
+        try {
+          const res = await VideoEncoder.isConfigSupported(cfg);
+          if (res.supported) return { ...(res.config || cfg), avc: { format: 'avc' } };
+        } catch {
+          // try next
+        }
       }
     }
   }
   return null;
+}
+
+const VALID_COLOR_PRIMARIES = new Set(['bt709', 'bt470bg', 'smpte170m']);
+const VALID_COLOR_TRANSFERS = new Set(['bt709', 'smpte170m', 'iec61966-2-1']);
+const VALID_COLOR_MATRICES = new Set(['rgb', 'bt709', 'bt470bg', 'smpte170m']);
+
+/**
+ * Sanitizes WebCodecs chunk metadata before handing it to mp4-muxer:
+ * - Prevents Safari's later chunks (which may carry `{ description: undefined }`) from clobbering
+ *   the valid `avcC` / `esds` description via `Object.assign` inside mp4-muxer (which causes `finalize()` to throw!).
+ * - Strips unsupported `colorSpace` enum strings so `colr` box serialization never writes `undefined`.
+ */
+export function sanitizeVideoChunkMeta(
+  meta: EncodedVideoChunkMetadata | undefined,
+  savedDescRef: { current: Uint8Array | null },
+): EncodedVideoChunkMetadata | undefined {
+  if (!meta?.decoderConfig) return undefined;
+  const dc = meta.decoderConfig;
+  let desc: Uint8Array | undefined;
+  if (dc.description) {
+    const raw = ArrayBuffer.isView(dc.description)
+      ? new Uint8Array(dc.description.buffer, dc.description.byteOffset, dc.description.byteLength)
+      : new Uint8Array(dc.description);
+    if (raw.byteLength > 0) {
+      const cloned = new Uint8Array(raw.byteLength);
+      cloned.set(raw);
+      savedDescRef.current = cloned;
+      desc = cloned;
+    }
+  } else if (savedDescRef.current) {
+    desc = savedDescRef.current;
+  }
+
+  let safeColorSpace: VideoColorSpaceInit | undefined;
+  if (
+    dc.colorSpace &&
+    dc.colorSpace.primaries &&
+    dc.colorSpace.transfer &&
+    dc.colorSpace.matrix &&
+    VALID_COLOR_PRIMARIES.has(dc.colorSpace.primaries) &&
+    VALID_COLOR_TRANSFERS.has(dc.colorSpace.transfer) &&
+    VALID_COLOR_MATRICES.has(dc.colorSpace.matrix)
+  ) {
+    safeColorSpace = {
+      primaries: dc.colorSpace.primaries,
+      transfer: dc.colorSpace.transfer,
+      matrix: dc.colorSpace.matrix,
+      fullRange: Boolean(dc.colorSpace.fullRange),
+    };
+  }
+
+  if (!desc) return undefined;
+  return {
+    decoderConfig: {
+      codec: dc.codec,
+      description: desc,
+      ...(safeColorSpace ? { colorSpace: safeColorSpace } : {}),
+    },
+  };
 }
 
 async function selectSupportedAudioConfig(): Promise<{
@@ -808,34 +875,57 @@ async function exportWithWebCodecs(opts: {
   let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal);
   const audioSupport = audioBuffer ? await selectSupportedAudioConfig() : null;
 
-  const muxerTarget = new ArrayBufferTarget();
-  const muxer = new Muxer({
-    target: muxerTarget,
-    video: { codec: 'avc', width, height },
-    ...(audioSupport
-      ? {
-          audio: {
-            codec: audioSupport.muxerCodec,
-            numberOfChannels: 2,
-            sampleRate: 48000,
-          },
-        }
-      : {}),
-    fastStart: 'in-memory',
-  });
-
-  let encoderError: Error | null = null;
-
-  // Phase 1: Encode & flush audio BEFORE allocating 1080p WebGL2 FBOs & video decoders so RAM stays minimal on iOS!
+  // Phase 1: Encode audio FIRST into compact compressed AAC chunks (~1.4 MB/min),
+  // then close AudioEncoder & release raw Float32 PCM BEFORE allocating GPU/Muxer resources!
+  // Also guarantees we only declare an MP4 audio track if AudioEncoder actually produced valid chunks.
+  interface EncodedAudioPacket {
+    data: Uint8Array;
+    type: 'key' | 'delta';
+    timestamp: number;
+    duration: number;
+    description?: Uint8Array;
+  }
+  const encodedAudioPackets: EncodedAudioPacket[] = [];
   if (audioSupport && audioBuffer) {
+    let audioEncErr: Error | null = null;
+    let lastAudioTs = -1;
     const audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      output: (chunk, meta) => {
+        try {
+          const buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          let desc: Uint8Array | undefined;
+          if (meta?.decoderConfig?.description) {
+            const raw = meta.decoderConfig.description;
+            const u8 = ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : new Uint8Array(raw);
+            if (u8.byteLength > 0) {
+              desc = new Uint8Array(u8.byteLength);
+              desc.set(u8);
+            }
+          }
+          const rawTs = Math.max(0, Math.round(chunk.timestamp));
+          const safeTs = lastAudioTs >= 0 ? Math.max(lastAudioTs + 1, rawTs) : rawTs;
+          lastAudioTs = safeTs;
+          encodedAudioPackets.push({
+            data: buf,
+            type: chunk.type,
+            timestamp: safeTs,
+            duration: Math.max(1, Math.round(chunk.duration ?? (1024 / 48000) * 1_000_000)),
+            description: desc,
+          });
+        } catch (err) {
+          audioEncErr = err instanceof Error ? err : new Error(String(err));
+        }
+      },
       error: (err) => {
-        encoderError = err instanceof Error ? err : new Error(String(err));
+        audioEncErr = err instanceof Error ? err : new Error(String(err));
       },
     });
-    audioEncoder.configure(audioSupport.encoderConfig);
+
     try {
+      audioEncoder.configure(audioSupport.encoderConfig);
       const ch0 = audioBuffer.getChannelData(0);
       const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
       const chunkFrames = 4096;
@@ -845,7 +935,13 @@ async function exportWithWebCodecs(opts: {
         if (signal?.aborted) {
           throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
         }
-        if (encoderError) throw encoderError;
+        if (audioEncErr) break;
+        while (audioEncoder.encodeQueueSize > 4) {
+          await new Promise((r) => setTimeout(r, 4));
+          if (signal?.aborted) {
+            throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+          }
+        }
         const count = Math.min(chunkFrames, totalSamples - offset);
         const planar = new Float32Array(count * 2);
         planar.set(ch0.subarray(offset, offset + count), 0);
@@ -862,7 +958,13 @@ async function exportWithWebCodecs(opts: {
         audioEncoder.encode(audioData);
         audioData.close();
       }
-      await audioEncoder.flush();
+      if (!audioEncErr) {
+        await audioEncoder.flush();
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      // Non-fatal audio encode quirk on exotic mobile hardware: discard partial audio packets rather than failing video export
+      encodedAudioPackets.length = 0;
     } finally {
       try {
         if (audioEncoder.state !== 'closed') audioEncoder.close();
@@ -872,11 +974,75 @@ async function exportWithWebCodecs(opts: {
       // Immediately release raw Float32 PCM audio buffer before allocating GPU video resources!
       audioBuffer = null;
     }
-    if (encoderError) throw encoderError;
+    if (audioEncErr) {
+      encodedAudioPackets.length = 0;
+    }
   }
 
+  const hasValidAudio = Boolean(audioSupport && encodedAudioPackets.length > 0);
+  // Stream MP4 directly to OPFS flash storage (or zero-doubling ChunkedBlob fallback) with fastStart: false
+  // -> COMPLETELY eliminates ArrayBufferTarget's 3x-4x RAM spike at 98% finalize() on iPhone!
+  const sink = await createMp4ExportSink();
+
+  const muxer = new Muxer({
+    target: sink.target,
+    video: { codec: 'avc', width, height },
+    ...(hasValidAudio && audioSupport
+      ? {
+          audio: {
+            codec: audioSupport.muxerCodec,
+            numberOfChannels: 2,
+            sampleRate: 48000,
+          },
+        }
+      : {}),
+    fastStart: false,
+    firstTimestampBehavior: 'offset',
+  });
+
+  // Pipe compressed audio packets directly to disk sink & immediately release them from RAM
+  if (hasValidAudio && audioSupport) {
+    let savedAudioDesc: Uint8Array | undefined;
+    for (let i = 0; i < encodedAudioPackets.length; i++) {
+      const pkt = encodedAudioPackets[i];
+      if (pkt.description) savedAudioDesc = pkt.description;
+      const meta: EncodedAudioChunkMetadata | undefined =
+        i === 0 && savedAudioDesc
+          ? {
+              decoderConfig: {
+                codec: audioSupport.encoderConfig.codec,
+                sampleRate: 48000,
+                numberOfChannels: 2,
+                description: savedAudioDesc,
+              },
+            }
+          : undefined;
+      muxer.addAudioChunkRaw(pkt.data, pkt.type, pkt.timestamp, pkt.duration, meta);
+    }
+    encodedAudioPackets.length = 0;
+    await sink.waitForBackpressure();
+  }
+
+  let encoderError: Error | null = null;
+  const savedVideoDesc = { current: null as Uint8Array | null };
+  let lastVideoTs = -1;
+  const frameDurationUs = Math.round(1_000_000 / fps);
+
   const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      try {
+        const rawTs = Math.max(0, Math.round(chunk.timestamp));
+        const safeTs = lastVideoTs >= 0 ? Math.max(lastVideoTs + 1, rawTs) : rawTs;
+        lastVideoTs = safeTs;
+        const safeMeta = sanitizeVideoChunkMeta(meta, savedVideoDesc);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        const safeDur = Math.max(1, Math.round(chunk.duration ?? frameDurationUs));
+        muxer.addVideoChunkRaw(data, chunk.type, safeTs, safeDur, safeMeta);
+      } catch (err) {
+        encoderError = err instanceof Error ? err : new Error(String(err));
+      }
+    },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
     },
@@ -910,8 +1076,29 @@ async function exportWithWebCodecs(opts: {
     imageCache: new Map(),
   };
 
+  let gpuReleased = false;
+  const releaseGpuAndDecoders = () => {
+    if (gpuReleased) return;
+    gpuReleased = true;
+    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
+      if (!v) continue;
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+      v.remove();
+    }
+    res.imageCache.clear();
+    renderer.dispose();
+    webglCanvas.width = 1;
+    webglCanvas.height = 1;
+    if (compositeCanvas) {
+      compositeCanvas.width = 1;
+      compositeCanvas.height = 1;
+    }
+  };
+
   const startWall = performance.now();
-  const frameDurationUs = Math.round(1_000_000 / fps);
+  let sinkFinished = false;
 
   try {
     for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
@@ -939,6 +1126,7 @@ async function exportWithWebCodecs(opts: {
         if (signal?.aborted) {
           throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
         }
+        if (encoderError) throw encoderError;
       }
 
       const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
@@ -950,6 +1138,7 @@ async function exportWithWebCodecs(opts: {
       vf.close();
 
       if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
+        await sink.waitForBackpressure();
         const elapsedSec = Math.max(0.05, (performance.now() - startWall) / 1000);
         const videoProgress = (frameIdx + 1) / totalFrames;
         const percent = Math.min(97, Math.max(4, Math.round(4 + videoProgress * 93)));
@@ -976,8 +1165,12 @@ async function exportWithWebCodecs(opts: {
     videoEncoder.close();
     if (encoderError) throw encoderError;
 
+    // Release 1080p WebGL2 FBOs & 4K hardware decoders BEFORE finalizing MP4 so peak RAM stays minimal on iOS!
+    releaseGpuAndDecoders();
+
     muxer.finalize();
-    const blob = new Blob([muxerTarget.buffer], { type: 'video/mp4' });
+    const { blob, cleanup } = await sink.finish();
+    sinkFinished = true;
 
     onProgress({
       percent: 100,
@@ -996,6 +1189,7 @@ async function exportWithWebCodecs(opts: {
       fps,
       bitrateMbps,
       usedFallback: false,
+      cleanup,
     };
   } finally {
     try {
@@ -1003,14 +1197,10 @@ async function exportWithWebCodecs(opts: {
     } catch {
       // ignore
     }
-    for (const v of [res.decoderA, res.decoderB, res.overlayDecoder]) {
-      if (!v) continue;
-      v.pause();
-      v.src = '';
-      v.load();
-      v.remove();
+    releaseGpuAndDecoders();
+    if (!sinkFinished) {
+      await sink.abort();
     }
-    renderer.dispose();
   }
 }
 

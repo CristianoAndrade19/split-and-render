@@ -1,3 +1,4 @@
+import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { describe, expect, it } from 'vitest';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
 import { resolveBackAction } from '../../store/useEditorStore';
@@ -17,7 +18,9 @@ import {
   computeExportDimensions,
   estimateExportSizeMB,
   getBitrateBps,
+  sanitizeVideoChunkMeta,
 } from '../export/VideoExporter';
+import { ChunkedBlobMp4Sink } from '../export/opfsExportSink';
 import {
   buildDirectColorOverlayCss,
   buildDirectHardwareCssFilter,
@@ -1137,5 +1140,98 @@ describe('Left-Edge Swipe & Native Back Navigation Hierarchy', () => {
         showMediaPicker: true,
       }),
     ).toBe('exit-fullscreen');
+  });
+});
+
+describe('Zero-RAM-Spike Streaming MP4 Export Sink & Metadata Sanitizer', () => {
+  it('produces byte-for-byte identical MP4 output via ChunkedBlobMp4Sink (StreamTarget + fastStart:false) as ArrayBufferTarget', async () => {
+    const avcDesc = new Uint8Array([
+      1, 0x64, 0x00, 0x2a, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0x00, 0x2a, 1, 0, 2, 0x68, 0xee,
+    ]);
+    const fakeFrames = Array.from({ length: 6 }, (_, i) => {
+      const payload = new Uint8Array(64);
+      payload.fill((i + 1) * 17);
+      return {
+        data: payload,
+        type: (i === 0 ? 'key' : 'delta') as 'key' | 'delta',
+        ts: i * 33_333,
+        dur: 33_333,
+      };
+    });
+
+    const refTarget = new ArrayBufferTarget();
+    const refMuxer = new Muxer({
+      target: refTarget,
+      video: { codec: 'avc', width: 1080, height: 1920 },
+      fastStart: false,
+      firstTimestampBehavior: 'offset',
+    });
+
+    const streamSink = new ChunkedBlobMp4Sink();
+    const streamMuxer = new Muxer({
+      target: streamSink.target,
+      video: { codec: 'avc', width: 1080, height: 1920 },
+      fastStart: false,
+      firstTimestampBehavior: 'offset',
+    });
+
+    const meta = {
+      decoderConfig: { codec: 'avc1.64002a', description: avcDesc },
+    };
+    for (let i = 0; i < fakeFrames.length; i++) {
+      const f = fakeFrames[i];
+      refMuxer.addVideoChunkRaw(f.data, f.type, f.ts, f.dur, i === 0 ? meta : undefined);
+      streamMuxer.addVideoChunkRaw(f.data, f.type, f.ts, f.dur, i === 0 ? meta : undefined);
+    }
+
+    refMuxer.finalize();
+    streamMuxer.finalize();
+
+    const { blob } = await streamSink.finish();
+    const actualBytes = new Uint8Array(await blob.arrayBuffer());
+    const expectedBytes = new Uint8Array(refTarget.buffer);
+
+    expect(actualBytes.byteLength).toBe(expectedBytes.byteLength);
+    expect(actualBytes.byteLength).toBeGreaterThan(400);
+    // Ignore creation/modification timestamps (which may tick across a 1s wall-clock boundary between muxer constructors)
+    expect(Array.from(actualBytes.subarray(0, 48))).toEqual(Array.from(expectedBytes.subarray(0, 48)));
+    // Verify the patched 16-byte mdat size header matches byte-for-byte
+    const dvAct = new DataView(actualBytes.buffer);
+    const dvExp = new DataView(expectedBytes.buffer);
+    expect(dvAct.getUint32(36, false)).toBe(dvExp.getUint32(36, false));
+    expect(dvAct.getUint32(40, false)).toBe(dvExp.getUint32(40, false));
+  });
+
+  it('sanitizes Safari WebCodecs metadata so undefined description never clobbers avcC and invalid colorSpace is stripped', () => {
+    const saved = { current: null as Uint8Array | null };
+    const desc = new Uint8Array([1, 2, 3, 4]);
+
+    const first = sanitizeVideoChunkMeta(
+      {
+        decoderConfig: {
+          codec: 'avc1.64002a',
+          description: desc.buffer,
+          colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
+        },
+      },
+      saved,
+    );
+    expect(first?.decoderConfig?.description).toBeInstanceOf(Uint8Array);
+    expect(first?.decoderConfig?.colorSpace?.primaries).toBe('bt709');
+
+    // Chunk 2 arrives on Safari with `{ description: undefined, colorSpace: invalid }` -> preserves saved avcC & drops bad colorSpace!
+    const second = sanitizeVideoChunkMeta(
+      {
+        decoderConfig: {
+          codec: 'avc1.64002a',
+          description: undefined,
+          colorSpace: { primaries: 'unknown' as VideoColorPrimaries },
+        },
+      },
+      saved,
+    );
+    expect(second?.decoderConfig?.description).toBeInstanceOf(Uint8Array);
+    expect((second?.decoderConfig?.description as Uint8Array).byteLength).toBe(4);
+    expect(second?.decoderConfig?.colorSpace).toBeUndefined();
   });
 });

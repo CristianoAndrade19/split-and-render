@@ -17,6 +17,7 @@ interface ExportModalProps {
 export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const showExportModal = useEditorStore((s) => s.showExportModal);
   const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
+  const setExportSettings = useEditorStore((s) => s.setExportSettings);
   const project = useEditorStore(getActiveProjectFromStore);
   const mediaMap = useEditorStore((s) => s.mediaMap);
 
@@ -30,14 +31,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const [result, setResult] = useState<ExportResult | null>(null);
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
+  const resultCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!showExportModal || !project) return;
 
     const controller = new AbortController();
     abortRef.current = controller;
+    if (resultCleanupRef.current) {
+      resultCleanupRef.current();
+      resultCleanupRef.current = null;
+    }
     setResult(null);
+    setResultUrl(null);
     setErrorMsg(null);
     setProgress({
       percent: 0,
@@ -59,6 +67,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     )
       .then((res) => {
         createdUrl = URL.createObjectURL(res.blob);
+        resultCleanupRef.current = res.cleanup ?? null;
         setResult(res);
         setResultUrl(createdUrl);
       })
@@ -70,9 +79,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     return () => {
       controller.abort();
       if (createdUrl) URL.revokeObjectURL(createdUrl);
+      if (resultCleanupRef.current) {
+        resultCleanupRef.current();
+        resultCleanupRef.current = null;
+      }
       playback.resumeFromExport();
     };
-  }, [showExportModal, playback]);
+  }, [showExportModal, playback, retryNonce]);
 
   const canShareFiles = useMemo(() => {
     if (!result || typeof navigator === 'undefined') return false;
@@ -80,14 +93,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
       return false;
     }
     try {
-      const testFile = new File([result.blob], `video.${result.extension}`, {
+      // Probe capability using a 1-byte dummy File — NEVER copy the multi-hundred-MB exported Blob just to check!
+      const probeFile = new File([new Uint8Array([0])], `video.${result.extension}`, {
         type: result.mimeType,
       });
-      return navigator.canShare({ files: [testFile] });
+      return navigator.canShare({ files: [probeFile] });
     } catch {
       return false;
     }
-  }, [result]);
+  }, [result?.extension, result?.mimeType]);
 
   if (!showExportModal || !project) return null;
 
@@ -99,6 +113,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const handleClose = () => {
     abortRef.current?.abort();
     if (resultUrl) URL.revokeObjectURL(resultUrl);
+    if (resultCleanupRef.current) {
+      resultCleanupRef.current();
+      resultCleanupRef.current = null;
+    }
     setResultUrl(null);
     setShowExportModal(false);
   };
@@ -178,7 +196,38 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
             <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>
               Não foi possível exportar
             </div>
-            <div style={{ fontSize: 12, color: '#9ca3af', lineHeight: 1.4 }}>{errorMsg}</div>
+            <div style={{ fontSize: 12, color: '#9ca3af', lineHeight: 1.4, marginBottom: 16 }}>
+              {errorMsg}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                className="cc-btn-cyan"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                style={{ padding: '10px 16px', fontSize: 13 }}
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportSettings({ resolution: '720p', fps: 30, bitratePreset: 'recommended' });
+                  setRetryNonce((n) => n + 1);
+                }}
+                style={{
+                  background: '#1c1c21',
+                  color: '#ffffff',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 8,
+                  padding: '9px 14px',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Exportar em 720p 30fps (modo leve)
+              </button>
+            </div>
           </div>
         ) : result && resultUrl ? (
           <>
@@ -198,8 +247,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                 src={resultUrl}
                 controls
                 playsInline
-                autoPlay
-                loop
+                preload="metadata"
                 style={{ width: '100%', height: '100%', objectFit: 'contain' }}
               />
             </div>
