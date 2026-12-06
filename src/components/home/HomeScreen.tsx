@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Copy,
   Download,
@@ -15,6 +15,10 @@ import {
   User,
   Bell,
 } from 'lucide-react';
+import {
+  deleteOpfsExportFile,
+  findRecoverableOpfsExport,
+} from '../../engine/export/opfsExportSink';
 import { getMissingMediaRefs, getTotalTimelineDuration } from '../../engine/math/timelineOps';
 import { useEditorStore } from '../../store/useEditorStore';
 import { formatBytes, formatProjectDate, formatTimeShort } from '../../utils/format';
@@ -30,12 +34,47 @@ export const HomeScreen: React.FC = () => {
   const deleteProject = useEditorStore((s) => s.deleteProject);
   const exportProjectBackupJson = useEditorStore((s) => s.exportProjectBackupJson);
   const importProjectBackupJson = useEditorStore((s) => s.importProjectBackupJson);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const [menuProjectId, setMenuProjectId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const [recoveredExport, setRecoveredExport] = useState<{ fileName: string; file: File } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void findRecoverableOpfsExport().then((found) => {
+      if (!cancelled && found) {
+        setRecoveredExport(found);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleDownloadRecovered = () => {
+    if (!recoveredExport) return;
+    const url = URL.createObjectURL(recoveredExport.file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'CapCut_Video_Recuperado.mp4';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast('Download iniciado! Toque na seta ↓ do Safari → Salvar Vídeo');
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  const handleDiscardRecovered = async () => {
+    if (!recoveredExport) return;
+    await deleteOpfsExportFile(recoveredExport.fileName);
+    setRecoveredExport(null);
+  };
 
   const handleLoadDemo = async () => {
     if (loadingDemo) return;
@@ -246,6 +285,72 @@ export const HomeScreen: React.FC = () => {
             );
           })}
         </div>
+
+        {/* Recovered OPFS Export Card (shown if iOS Safari reloaded after rendering a large video) */}
+        {recoveredExport && (
+          <div
+            data-testid="recovered-export-card"
+            style={{
+              background: '#111618',
+              border: '1px solid rgba(0, 229, 223, 0.35)',
+              borderRadius: 14,
+              padding: '12px 14px',
+              marginBottom: 16,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#00E5DF' }}>
+                Vídeo renderizado recuperado ({formatBytes(recoveredExport.file.size)})
+              </div>
+              <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2, lineHeight: 1.35 }}>
+                Salvo automaticamente no armazenamento interno antes do Safari reiniciar.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="cc-btn-cyan"
+                onClick={handleDownloadRecovered}
+                style={{
+                  flex: 1,
+                  padding: '8px 12px',
+                  fontSize: 12,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                }}
+              >
+                <Download size={14} />
+                <span>Baixar .MP4</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDiscardRecovered()}
+                style={{
+                  background: '#1c1c21',
+                  color: '#9ca3af',
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  borderRadius: 8,
+                  padding: '8px 12px',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 5,
+                  cursor: 'pointer',
+                }}
+              >
+                <Trash2 size={13} />
+                <span>Descartar</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Projetos Section */}
         <div

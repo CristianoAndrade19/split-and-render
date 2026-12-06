@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, Share2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, Play, Share2, X } from 'lucide-react';
 import {
   exportProjectVideo,
   getBitrateBps,
@@ -10,6 +10,11 @@ import type { PlaybackController } from '../../engine/playback/PlaybackControlle
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatBytes } from '../../utils/format';
 
+export const IOS_SAFE_WEBSHARE_MAX_BYTES = 75 * 1024 * 1024;
+export function shouldPreferDirectDownloadForSize(sizeBytes: number): boolean {
+  return sizeBytes > IOS_SAFE_WEBSHARE_MAX_BYTES;
+}
+
 interface ExportModalProps {
   playback: PlaybackController;
 }
@@ -18,6 +23,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const showExportModal = useEditorStore((s) => s.showExportModal);
   const setShowExportModal = useEditorStore((s) => s.setShowExportModal);
   const setExportSettings = useEditorStore((s) => s.setExportSettings);
+  const showToast = useEditorStore((s) => s.showToast);
   const project = useEditorStore(getActiveProjectFromStore);
   const mediaMap = useEditorStore((s) => s.mediaMap);
 
@@ -32,8 +38,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [showLargePreview, setShowLargePreview] = useState(false);
+  const [isSharing, setIsSharing] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const resultCleanupRef = useRef<(() => void) | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const releasePreviewVideo = () => {
+    const v = previewVideoRef.current;
+    if (v) {
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch {
+        // ignore
+      }
+    }
+    setShowLargePreview(false);
+  };
 
   useEffect(() => {
     if (!showExportModal || !project) return;
@@ -47,6 +70,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     setResult(null);
     setResultUrl(null);
     setErrorMsg(null);
+    setShowLargePreview(false);
+    setIsSharing(false);
     setProgress({
       percent: 0,
       currentFrame: 0,
@@ -110,7 +135,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     project.thumbnailDataUrl ||
     (project.clips[0] ? mediaMap[project.clips[0].mediaId]?.thumbnails[0] : undefined);
 
+  const preferDirectDownload = Boolean(result && shouldPreferDirectDownloadForSize(result.blob.size));
+
   const handleClose = () => {
+    releasePreviewVideo();
     abortRef.current?.abort();
     if (resultUrl) URL.revokeObjectURL(resultUrl);
     if (resultCleanupRef.current) {
@@ -130,23 +158,37 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     document.body.appendChild(a);
     a.click();
     a.remove();
+    showToast('Download iniciado! Toque na seta ↓ do Safari → Compartilhar → Salvar Vídeo');
   };
 
   const handleShare = async () => {
-    if (!result) return;
-    const safeName = project.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'capcut_video';
-    const file = new File([result.blob], `${safeName}.${result.extension}`, {
-      type: result.mimeType,
-    });
-    if (navigator.share && navigator.canShare?.({ files: [file] })) {
-      try {
-        // Omit title/text so iOS Safari displays the native "Save Video" to Photos option
-        await navigator.share({ files: [file] });
-      } catch {
-        // user cancelled share
+    if (!result || isSharing) return;
+    setIsSharing(true);
+    try {
+      releasePreviewVideo();
+      await new Promise((r) => window.setTimeout(r, 120));
+
+      const safeName = project.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'capcut_video';
+      const targetName = `${safeName}.${result.extension}`;
+      const file =
+        result.blob instanceof File &&
+        result.blob.type === result.mimeType &&
+        result.blob.name === targetName
+          ? result.blob
+          : new File([result.blob], targetName, { type: result.mimeType });
+
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        try {
+          // Omit title/text so iOS Safari displays the native "Save Video" to Photos option
+          await navigator.share({ files: [file] });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+        }
+      } else {
+        handleDownload();
       }
-    } else {
-      handleDownload();
+    } finally {
+      setIsSharing(false);
     }
   };
 
@@ -241,15 +283,65 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                 border: '2px solid #00E5DF',
                 background: '#111',
                 boxShadow: '0 14px 40px rgba(0, 229, 223, 0.2)',
+                position: 'relative',
               }}
             >
-              <video
-                src={resultUrl}
-                controls
-                playsInline
-                preload="metadata"
-                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-              />
+              {!preferDirectDownload || showLargePreview ? (
+                <video
+                  ref={previewVideoRef}
+                  src={resultUrl}
+                  controls
+                  playsInline
+                  preload={preferDirectDownload ? 'none' : 'metadata'}
+                  poster={thumb}
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              ) : (
+                <div style={{ width: '100%', height: '100%', position: 'relative' }}>
+                  {thumb && (
+                    <img
+                      src={thumb}
+                      alt=""
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.55 }}
+                    />
+                  )}
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      padding: 12,
+                      background: 'rgba(0,0,0,0.35)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      data-testid="preview-large-video-btn"
+                      onClick={() => setShowLargePreview(true)}
+                      style={{
+                        background: 'rgba(20, 20, 24, 0.88)',
+                        color: '#ffffff',
+                        border: '1px solid rgba(0, 229, 223, 0.45)',
+                        borderRadius: 999,
+                        padding: '8px 14px',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Play size={13} fill="#00E5DF" color="#00E5DF" />
+                      <span>Pré-visualizar</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={{ textAlign: 'center' }}>
@@ -289,13 +381,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%', maxWidth: 290 }}>
-              {canShareFiles ? (
+              {canShareFiles && preferDirectDownload ? (
                 <>
                   <button
                     type="button"
-                    data-testid="share-save-photos-btn"
+                    data-testid="download-exported-btn"
                     className="cc-btn-cyan"
-                    onClick={handleShare}
+                    onClick={handleDownload}
                     style={{
                       padding: '12px 18px',
                       fontSize: 14,
@@ -305,8 +397,67 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                       gap: 8,
                     }}
                   >
+                    <Download size={17} />
+                    Baixar Vídeo no iPhone (.{result.extension.toUpperCase()})
+                  </button>
+
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: '#9ca3af',
+                      textAlign: 'center',
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    Qualidade máxima ({formatBytes(result.blob.size)}): baixe em Arquivos sem travar o Safari. Depois toque na seta ↓ (Downloads) → Compartilhar → Salvar Vídeo (Fotos).
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="share-save-photos-btn"
+                    disabled={isSharing}
+                    onClick={handleShare}
+                    style={{
+                      background: '#1c1c21',
+                      color: '#d1d5db',
+                      border: '1px solid rgba(255,255,255,0.12)',
+                      borderRadius: 8,
+                      padding: '10px 16px',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      cursor: isSharing ? 'wait' : 'pointer',
+                      opacity: isSharing ? 0.65 : 1,
+                    }}
+                  >
+                    <Share2 size={15} />
+                    {isSharing ? 'Preparando compartilhamento...' : 'Tentar Compartilhar direto (Fotos)'}
+                  </button>
+                </>
+              ) : canShareFiles ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="share-save-photos-btn"
+                    disabled={isSharing}
+                    className="cc-btn-cyan"
+                    onClick={handleShare}
+                    style={{
+                      padding: '12px 18px',
+                      fontSize: 14,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      opacity: isSharing ? 0.65 : 1,
+                      cursor: isSharing ? 'wait' : 'pointer',
+                    }}
+                  >
                     <Share2 size={17} />
-                    Salvar no iPhone / Compartilhar
+                    {isSharing ? 'Abrindo...' : 'Salvar no iPhone / Compartilhar'}
                   </button>
 
                   <button

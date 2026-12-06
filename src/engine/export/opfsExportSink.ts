@@ -186,6 +186,55 @@ async function removeOpfsFileSafe(fileName: string) {
   }
 }
 
+export async function deleteOpfsExportFile(fileName: string): Promise<void> {
+  await removeOpfsFileSafe(fileName);
+}
+
+/**
+ * Checks OPFS for a previously rendered MP4 that survived an unexpected iOS Safari tab reload/Jetsam kill,
+ * so the user can download it directly from flash storage without re-rendering (or discard it to free space).
+ */
+export async function findRecoverableOpfsExport(): Promise<{
+  fileName: string;
+  file: File;
+} | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+    const root = (await navigator.storage.getDirectory()) as FileSystemDirectoryHandle & {
+      keys?: () => AsyncIterableIterator<string>;
+    };
+    if (typeof root.keys !== 'function') return null;
+
+    const candidates: string[] = [];
+    for await (const key of root.keys()) {
+      if (key.startsWith('capcut_export_') && key.endsWith('.mp4')) {
+        candidates.push(key);
+      }
+    }
+    if (candidates.length === 0) return null;
+
+    // Pick newest export file by embedded timestamp, clean up older stale ones
+    candidates.sort().reverse();
+    let newest: { fileName: string; file: File } | null = null;
+    for (const name of candidates) {
+      try {
+        const fh = await root.getFileHandle(name);
+        const f = await fh.getFile();
+        if (!newest && f.size > 16 * 1024) {
+          newest = { fileName: name, file: f };
+          continue;
+        }
+      } catch {
+        // ignore broken handle
+      }
+      await root.removeEntry(name).catch(() => {});
+    }
+    return newest;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Cleans up any leftover temporary export files from previous interrupted sessions.
  */
@@ -377,10 +426,11 @@ export async function createMp4ExportSink(): Promise<Mp4ExportSink> {
           const root = await navigator.storage.getDirectory();
           const fh = await root.getFileHandle(fileName);
           const diskFile = await fh.getFile();
+          // Preserve direct disk-backed APFS File reference (zero-copy slice if MIME is empty)
           const typedBlob =
             diskFile.type === 'video/mp4'
               ? diskFile
-              : new Blob([diskFile], { type: 'video/mp4' });
+              : diskFile.slice(0, diskFile.size, 'video/mp4');
           return {
             blob: typedBlob,
             cleanup: () => {

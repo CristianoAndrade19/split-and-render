@@ -1,5 +1,9 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { describe, expect, it } from 'vitest';
+import {
+  IOS_SAFE_WEBSHARE_MAX_BYTES,
+  shouldPreferDirectDownloadForSize,
+} from '../../components/editor/ExportModal';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
 import { resolveBackAction } from '../../store/useEditorStore';
 import type { AudioTrackClip, Project, TimelineClip } from '../../types/editor';
@@ -1608,5 +1612,13 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
     expect(aTrack!.sampleRate).toBe(48000);
     expect(aTrack!.channelCount).toBe(2);
     expect(aTrack!.samples.length).toBeGreaterThanOrEqual(45);
+  });
+
+  it('prefers direct OPFS download over Web Share above IOS_SAFE_WEBSHARE_MAX_BYTES (75 MB) to avoid Safari Jetsam crash', () => {
+    expect(IOS_SAFE_WEBSHARE_MAX_BYTES).toBe(75 * 1024 * 1024);
+    expect(shouldPreferDirectDownloadForSize(10 * 1024 * 1024)).toBe(false);
+    expect(shouldPreferDirectDownloadForSize(IOS_SAFE_WEBSHARE_MAX_BYTES)).toBe(false);
+    expect(shouldPreferDirectDownloadForSize(80 * 1024 * 1024)).toBe(true);
+    expect(shouldPreferDirectDownloadForSize(450 * 1024 * 1024)).toBe(true);
   });
 });

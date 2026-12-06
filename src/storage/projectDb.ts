@@ -6,10 +6,10 @@ const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
 const STORE_MEDIA = 'mediaAssets';
 
-// For files <= 80 MB, read ArrayBuffer before IDB tx (iOS Safari File serialization fix).
-// For files > 180 MB (e.g. long 4K60 videos), stream directly from OS File without copying GBs into IndexedDB!
-const MAX_ARRAYBUFFER_BYTES = 80 * 1024 * 1024;
-export const MAX_PERSIST_MEDIA_BYTES = 180 * 1024 * 1024;
+// For files <= 64 MB, read ArrayBuffer before IDB tx (iOS Safari File serialization fix).
+// For files > 120 MB (e.g. long 4K60 videos), stream directly from OS File without copying GBs into IndexedDB!
+const MAX_ARRAYBUFFER_BYTES = 64 * 1024 * 1024;
+export const MAX_PERSIST_MEDIA_BYTES = 120 * 1024 * 1024;
 
 interface StoredMediaRecord {
   id: string;
@@ -130,7 +130,7 @@ export async function dbUpdateMediaThumbnails(mediaId: string, thumbnails: strin
   }
 }
 
-const MAX_BOOT_MEDIA_RAM_BYTES = 180 * 1024 * 1024;
+const MAX_BOOT_MEDIA_RAM_BYTES = 100 * 1024 * 1024;
 
 export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>> {
   const db = await openDb();
