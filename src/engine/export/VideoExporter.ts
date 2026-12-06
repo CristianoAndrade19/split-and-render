@@ -14,10 +14,12 @@ import {
   evaluateAudioClipGainAtTime,
 } from '../audio/audioDucking';
 import {
+  buildAudioSpecificConfig,
   buildSilentAacFrame,
   extractAudioRangeAsAdts,
   extractRawAudioPacketsInRange,
   parseMp4AudioTrackFromBlob,
+  sampleRateToFreqIndex,
   type Mp4AudioTrackInfo,
 } from '../audio/mp4AudioExtractor';
 import { buildVarispeedAudioBuffer } from '../audio/varispeedResampler';
@@ -58,6 +60,7 @@ export interface ExportResult {
   fps: number;
   bitrateMbps: number;
   usedFallback: boolean;
+  diagnostics?: string;
   cleanup?: () => void;
 }
 
@@ -254,17 +257,25 @@ async function selectSupportedVideoConfig(
   bitrate: number,
 ): Promise<VideoEncoderConfig | null> {
   if (typeof VideoEncoder === 'undefined') return null;
+  // Prefer Constrained Baseline / Baseline H.264 FIRST with `latencyMode: 'quality'`:
+  // 1. NEVER use `latencyMode: 'realtime'` for offline export! On Apple VideoToolbox, `'realtime'`
+  //    enables hardware frame-dropping whenever 1080p60 encoding takes >16.6ms wall-clock, turning
+  //    smooth 60fps into choppy 25-30fps!
+  // 2. Baseline H.264 (0x42) forbids B-frames by spec -> strictly monotonic PTS===DTS (no reordering
+  //    jitter, no mp4-muxer errors, and immune to iOS Safari's High-profile encoder stall bug!)
   const codecs = [
-    'avc1.640032',
-    'avc1.64002a',
-    'avc1.4d002a',
-    'avc1.42002a',
-    'avc1.640028',
+    'avc1.42e032', // Constrained Baseline Level 5.0 (1080p60+ up to 135 Mbps)
+    'avc1.420032', // Baseline Level 5.0
+    'avc1.42e02a', // Constrained Baseline Level 4.2 (1080p60 up to 50 Mbps)
+    'avc1.42002a', // Baseline Level 4.2
+    'avc1.4d0032', // Main Level 5.0
+    'avc1.640032', // High Level 5.0
+    'avc1.64002a', // High Level 4.2
+    'avc1.4d002a', // Main Level 4.2
+    'avc1.640028', // High Level 4.0
   ];
   const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
-  // Prefer `latencyMode: 'realtime'` first so Apple VideoToolbox disables B-frame reordering
-  // (guarantees strictly monotonic PTS === DTS so mp4-muxer never throws on out-of-order frames!)
-  const latencyModes: (LatencyMode | undefined)[] = ['realtime', undefined];
+  const latencyModes: (LatencyMode | undefined)[] = ['quality', undefined];
 
   for (const latencyMode of latencyModes) {
     for (const hardwareAcceleration of hwModes) {
@@ -351,37 +362,28 @@ export function sanitizeVideoChunkMeta(
 }
 
 async function selectSupportedAudioConfig(): Promise<{
-  muxerCodec: 'aac' | 'opus';
+  muxerCodec: 'aac';
   encoderConfig: AudioEncoderConfig;
 } | null> {
   if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return null;
 
-  const candidates: { muxerCodec: 'aac' | 'opus'; encoderConfig: AudioEncoderConfig }[] = [
-    {
-      muxerCodec: 'aac',
-      encoderConfig: {
-        codec: 'mp4a.40.2',
-        sampleRate: 48000,
-        numberOfChannels: 2,
-        bitrate: 192_000,
-      },
-    },
-    {
-      muxerCodec: 'opus',
-      encoderConfig: {
-        codec: 'opus',
-        sampleRate: 48000,
-        numberOfChannels: 2,
-        bitrate: 160_000,
-      },
-    },
+  // Strictly request AAC-LC (`mp4a.40.2`, raw 'aac' format — NEVER Opus inside MP4 because
+  // Apple iOS Photos / QuickTime / AVPlayer plays Opus-in-MP4 completely silent!).
+  // If AAC AudioEncoder is unavailable, we fall straight through to lossless Direct AAC Pass-Through!
+  const candidates: (AudioEncoderConfig & { aac?: { format: 'aac' | 'adts' } })[] = [
+    { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 192_000, aac: { format: 'aac' } },
+    { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000, aac: { format: 'aac' } },
+    { codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, bitrate: 128_000, aac: { format: 'aac' } },
+    { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 192_000 },
+    { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 },
+    { codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, bitrate: 128_000 },
   ];
 
-  for (const c of candidates) {
+  for (const cfg of candidates) {
     try {
-      const res = await AudioEncoder.isConfigSupported(c.encoderConfig);
+      const res = await AudioEncoder.isConfigSupported(cfg);
       if (res.supported) {
-        return { muxerCodec: c.muxerCodec, encoderConfig: res.config || c.encoderConfig };
+        return { muxerCodec: 'aac', encoderConfig: res.config || cfg };
       }
     } catch {
       // try next
@@ -397,13 +399,13 @@ async function renderMixedAudioBuffer(
   mediaMap: Record<string, MediaAsset>,
   totalDuration: number,
   signal?: AbortSignal,
+  sampleRate = 48000,
 ): Promise<AudioBuffer | null> {
   if (project.globalMuted) return null;
   const hasVideoAudio = project.clips.some((c) => !c.muted && !c.isFreezeFrame && c.volume > 0.001);
   const hasExternalAudio = (project.audioClips || []).some((c) => !c.muted && c.volume > 0.001);
   if (!hasVideoAudio && !hasExternalAudio) return null;
 
-  const sampleRate = 48000;
   const totalSamples = Math.max(1, Math.ceil(totalDuration * sampleRate));
   const OfflineCtx =
     window.OfflineAudioContext ||
@@ -623,8 +625,12 @@ export async function buildPassThroughAacTimeline(
   mediaMap: Record<string, MediaAsset>,
   totalDuration: number,
   signal?: AbortSignal,
+  diagOut?: { reason: string },
 ): Promise<PreparedAudioTrack | null> {
-  if (project.globalMuted || totalDuration <= 0) return null;
+  if (project.globalMuted || totalDuration <= 0) {
+    if (diagOut) diagOut.reason = 'projeto mudo';
+    return null;
+  }
 
   const trackCache = new Map<string, Mp4AudioTrackInfo | null>();
   const getTrack = async (asset: MediaAsset | undefined): Promise<Mp4AudioTrackInfo | null> => {
@@ -784,6 +790,12 @@ export async function buildPassThroughAacTimeline(
 
   const fromExternal = await buildFromSpans(extSpans);
   trackCache.clear();
+  if (!fromExternal && diagOut) {
+    const anyRemuxable = videoSpans.some((s) => s.canRemux) || extSpans.some((s) => s.canRemux);
+    diagOut.reason = anyRemuxable
+      ? 'sem trilha AAC/mp4a no arquivo'
+      : 'clipes mudos ou velocidade != 1x';
+  }
   return fromExternal;
 }
 
@@ -860,6 +872,9 @@ interface ExportSceneResources {
   overlayStepper: Mp4HardwareVideoStepper | null;
   overlayStepperId: string | null;
   stepperUnsupportedAssets: Set<string>;
+  vdFramesUsed: number;
+  fallbackFramesUsed: number;
+  lastStepperReason: string;
   imageCache: Map<string, HTMLImageElement | null>;
 }
 
@@ -878,6 +893,9 @@ function createEmptyExportResources(): ExportSceneResources {
     overlayStepper: null,
     overlayStepperId: null,
     stepperUnsupportedAssets: new Set<string>(),
+    vdFramesUsed: 0,
+    fallbackFramesUsed: 0,
+    lastStepperReason: '',
     imageCache: new Map(),
   };
 }
@@ -942,7 +960,9 @@ async function getOrCreateSlotStepper(
     res.overlayStepperId = null;
   }
 
-  const created = await Mp4HardwareVideoStepper.create(asset.blob);
+  const created = await Mp4HardwareVideoStepper.create(asset.blob, (reason) => {
+    res.lastStepperReason = reason;
+  });
   if (!created) {
     res.stepperUnsupportedAssets.add(asset.id);
     return null;
@@ -1072,10 +1092,12 @@ async function resolveClipParamsForExport(
     }
 
     if (decodedFrame) {
+      res.vdFramesUsed++;
       source = decodedFrame;
       sourceWidth = decodedFrame.displayWidth || decodedFrame.codedWidth;
       sourceHeight = decodedFrame.displayHeight || decodedFrame.codedHeight;
     } else {
+      res.fallbackFramesUsed++;
       const vid = await seekFallbackVideoWithWatchdog(res, slot, asset, sourceTime);
       source = vid;
       sourceWidth = vid.videoWidth || asset.width;
@@ -1306,14 +1328,17 @@ async function exportWithWebCodecs(opts: {
   });
 
   // Check AudioEncoder availability FIRST:
-  // - Tier 1 (Chrome / Desktop / iOS 26+): full OfflineAudioContext mix + varispeed + AudioEncoder
+  // - Tier 1 (Chrome / Desktop / iOS 26+): full OfflineAudioContext mix + varispeed + AAC AudioEncoder
   // - Tier 2 (iOS 16–18 Safari / Chrome iOS where AudioEncoder is undefined!): SKIP OfflineAudioContext
   //   completely (saves ~100MB RAM!) and remux original compressed AAC packets directly from MP4/MOV!
   let preparedAudio: PreparedAudioTrack | null = null;
   const audioSupport = await selectSupportedAudioConfig();
+  let audioDiag = '';
 
   if (audioSupport) {
-    let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal);
+    const targetSr = audioSupport.encoderConfig.sampleRate || 48000;
+    const targetCh = audioSupport.encoderConfig.numberOfChannels || 2;
+    let audioBuffer = await renderMixedAudioBuffer(project, mediaMap, totalDuration, signal, targetSr);
     if (audioBuffer) {
       const encodedAudioPackets: EncodedAudioPacket[] = [];
       let audioEncErr: Error | null = null;
@@ -1329,7 +1354,7 @@ async function exportWithWebCodecs(opts: {
               const u8 = ArrayBuffer.isView(raw)
                 ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
                 : new Uint8Array(raw);
-              if (u8.byteLength > 0) {
+              if (u8.byteLength >= 2 && u8.byteLength <= 16) {
                 desc = new Uint8Array(u8.byteLength);
                 desc.set(u8);
               }
@@ -1341,7 +1366,7 @@ async function exportWithWebCodecs(opts: {
               data: buf,
               type: chunk.type,
               timestamp: safeTs,
-              duration: Math.max(1, Math.round(chunk.duration ?? (1024 / 48000) * 1_000_000)),
+              duration: Math.max(1, Math.round(chunk.duration ?? (1024 / targetSr) * 1_000_000)),
               description: desc,
             });
           } catch (err) {
@@ -1372,16 +1397,18 @@ async function exportWithWebCodecs(opts: {
             }
           }
           const count = Math.min(chunkFrames, totalSamples - offset);
-          const planar = new Float32Array(count * 2);
+          const planar = new Float32Array(count * targetCh);
           planar.set(ch0.subarray(offset, offset + count), 0);
-          planar.set(ch1.subarray(offset, offset + count), count);
+          if (targetCh > 1) {
+            planar.set(ch1.subarray(offset, offset + count), count);
+          }
 
           const audioData = new AudioData({
             format: 'f32-planar',
-            sampleRate: 48000,
+            sampleRate: targetSr,
             numberOfFrames: count,
-            numberOfChannels: 2,
-            timestamp: Math.round((offset / 48000) * 1_000_000),
+            numberOfChannels: targetCh,
+            timestamp: Math.round((offset / targetSr) * 1_000_000),
             data: planar,
           });
           audioEncoder.encode(audioData);
@@ -1403,14 +1430,22 @@ async function exportWithWebCodecs(opts: {
         audioBuffer = null;
       }
       if (!audioEncErr && encodedAudioPackets.length > 0) {
+        if (!encodedAudioPackets[0].description) {
+          encodedAudioPackets[0].description = buildAudioSpecificConfig(
+            2,
+            sampleRateToFreqIndex(targetSr),
+            targetCh,
+          );
+        }
         preparedAudio = {
-          muxerCodec: audioSupport.muxerCodec,
-          codecString: audioSupport.encoderConfig.codec,
-          sampleRate: 48000,
-          numberOfChannels: 2,
+          muxerCodec: 'aac',
+          codecString: 'mp4a.40.2',
+          sampleRate: targetSr,
+          numberOfChannels: targetCh,
           packets: encodedAudioPackets,
           usedPassThrough: false,
         };
+        audioDiag = `AAC Enc ${(targetSr / 1000).toFixed(1)}kHz ${targetCh}ch (${encodedAudioPackets.length}p)`;
       }
     }
   }
@@ -1418,17 +1453,27 @@ async function exportWithWebCodecs(opts: {
   // Tier 2 Fallback (always used on iOS 16–18 without AudioEncoder, or if AudioEncoder yielded 0 packets):
   // Direct lossless raw AAC packet remux from source MP4/MOV via zero-RAM blob.slice()!
   if (!preparedAudio) {
-    preparedAudio = await buildPassThroughAacTimeline(project, mediaMap, totalDuration, signal);
+    const ptDiag = { reason: '' };
+    preparedAudio = await buildPassThroughAacTimeline(project, mediaMap, totalDuration, signal, ptDiag);
+    if (preparedAudio) {
+      audioDiag = `AAC Remux ${(preparedAudio.sampleRate / 1000).toFixed(1)}kHz ${preparedAudio.numberOfChannels}ch (${preparedAudio.packets.length}p)`;
+    } else {
+      audioDiag = `Sem áudio (${ptDiag.reason || 'n/a'})`;
+    }
   }
 
   const hasValidAudio = Boolean(preparedAudio && preparedAudio.packets.length > 0);
-  // Stream MP4 directly to OPFS flash storage (or zero-doubling ChunkedBlob fallback) with fastStart: false
-  // -> COMPLETELY eliminates ArrayBufferTarget's 3x-4x RAM spike at 98% finalize() on iPhone!
+  const totalAudioPackets = hasValidAudio && preparedAudio ? preparedAudio.packets.length : 0;
+
+  // Stream MP4 directly to OPFS flash storage (or zero-doubling ChunkedBlob fallback) with:
+  // - Reserved `+faststart` header (`moov` written right after `ftyp` with ZERO RAM spike -> instant iOS Photos/AVPlayer playback!)
+  // - Exact `frameRate: fps` CFR video timescale (true 60.000 fps without VFR jitter!)
+  // - True A/V interleaving inside `mdat` (alternating ~0.5s video/audio chunks required by Apple AVPlayer!)
   const sink = await createMp4ExportSink();
 
   const muxer = new Muxer({
     target: sink.target,
-    video: { codec: 'avc', width, height },
+    video: { codec: 'avc', width, height, frameRate: fps },
     ...(hasValidAudio && preparedAudio
       ? {
           audio: {
@@ -1438,18 +1483,27 @@ async function exportWithWebCodecs(opts: {
           },
         }
       : {}),
-    fastStart: false,
+    fastStart: {
+      expectedVideoChunks: totalFrames + 128,
+      ...(hasValidAudio && preparedAudio
+        ? { expectedAudioChunks: totalAudioPackets + 128 }
+        : {}),
+    },
     firstTimestampBehavior: 'offset',
   });
 
-  // Pipe compressed audio packets directly to disk sink & immediately release them from RAM
-  if (hasValidAudio && preparedAudio) {
-    let savedAudioDesc: Uint8Array | undefined;
-    for (let i = 0; i < preparedAudio.packets.length; i++) {
-      const pkt = preparedAudio.packets[i];
+  // Interleaved audio cursor: emits audio packets right alongside matching video frames inside `mdat`
+  // and immediately releases each packet from JS heap!
+  let nextAudioIdx = 0;
+  let savedAudioDesc: Uint8Array | undefined;
+  const flushInterleavedAudioUpTo = (limitUs: number) => {
+    if (!hasValidAudio || !preparedAudio) return;
+    while (nextAudioIdx < preparedAudio.packets.length) {
+      const pkt = preparedAudio.packets[nextAudioIdx];
+      if (!pkt || pkt.timestamp > limitUs) break;
       if (pkt.description) savedAudioDesc = pkt.description;
       const meta: EncodedAudioChunkMetadata | undefined =
-        i === 0 && savedAudioDesc
+        nextAudioIdx === 0 && savedAudioDesc
           ? {
               decoderConfig: {
                 codec: preparedAudio.codecString,
@@ -1460,14 +1514,16 @@ async function exportWithWebCodecs(opts: {
             }
           : undefined;
       muxer.addAudioChunkRaw(pkt.data, pkt.type, pkt.timestamp, pkt.duration, meta);
+      // Free packet reference immediately after streaming to disk sink
+      preparedAudio.packets[nextAudioIdx] = undefined as unknown as EncodedAudioPacket;
+      nextAudioIdx++;
     }
-    preparedAudio.packets.length = 0;
-    await sink.waitForBackpressure();
-  }
+  };
 
   let encoderError: Error | null = null;
   const savedVideoDesc = { current: null as Uint8Array | null };
   let lastVideoTs = -1;
+  let encodedVideoFrames = 0;
   const frameDurationUs = Math.round(1_000_000 / fps);
 
   const videoEncoder = new VideoEncoder({
@@ -1481,6 +1537,7 @@ async function exportWithWebCodecs(opts: {
         chunk.copyTo(data);
         const safeDur = Math.max(1, Math.round(chunk.duration ?? frameDurationUs));
         muxer.addVideoChunkRaw(data, chunk.type, safeTs, safeDur, safeMeta);
+        encodedVideoFrames++;
       } catch (err) {
         encoderError = err instanceof Error ? err : new Error(String(err));
       }
@@ -1563,6 +1620,8 @@ async function exportWithWebCodecs(opts: {
       });
       videoEncoder.encode(vf, { keyFrame: frameIdx % (fps * 2) === 0 });
       vf.close();
+      // Interleave matching audio packets right alongside video frames inside mdat!
+      flushInterleavedAudioUpTo(timestampUs);
 
       if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
         await sink.waitForBackpressure();
@@ -1592,6 +1651,18 @@ async function exportWithWebCodecs(opts: {
     videoEncoder.close();
     if (encoderError) throw encoderError;
 
+    // Emit any remaining tail audio packets before finalizing moov!
+    flushInterleavedAudioUpTo(Number.MAX_SAFE_INTEGER);
+    if (preparedAudio) preparedAudio.packets.length = 0;
+
+    const decDiag =
+      res.vdFramesUsed > 0 && res.fallbackFramesUsed === 0
+        ? `VideoDecoder (${res.vdFramesUsed}f)`
+        : res.vdFramesUsed > 0
+          ? `Híbrido (VD ${res.vdFramesUsed}f / FB ${res.fallbackFramesUsed}f)`
+          : `HTMLVideo (${res.lastStepperReason || 'fallback'})`;
+    const diagnostics = `${decDiag} · Enc ${encodedVideoFrames}/${totalFrames}f (${videoConfig.codec}) · ${audioDiag}`;
+
     // Release 1080p WebGL2 FBOs & 4K hardware decoders BEFORE finalizing MP4 so peak RAM stays minimal on iOS!
     releaseGpuAndDecoders();
 
@@ -1616,6 +1687,7 @@ async function exportWithWebCodecs(opts: {
       fps,
       bitrateMbps,
       usedFallback: false,
+      diagnostics,
       cleanup,
     };
   } finally {

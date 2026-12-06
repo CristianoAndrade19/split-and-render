@@ -75,19 +75,19 @@ export function buildHevcCodecStringFromHvcC(hvcC: Uint8Array): string {
   const dv = new DataView(hvcC.buffer, hvcC.byteOffset, hvcC.byteLength);
   const compatRaw = dv.getUint32(2, false);
   const compatRev = reverseBits32(compatRaw);
-  const compatHex = (compatRev >>> 0).toString(16).toUpperCase();
+  const compatHex = (compatRev >>> 0).toString(16);
 
   const tierChar = tierFlag ? 'H' : 'L';
   const levelIdc = hvcC[12];
 
-  // 6 constraint indicator bytes (hvcC[6..11]), trim trailing zeros
+  // 6 constraint indicator bytes (hvcC[6..11]), trim trailing zeros (lowercase hex matches Apple WebKit docs)
   let lastNonZero = 5;
   while (lastNonZero >= 0 && hvcC[6 + lastNonZero] === 0) {
     lastNonZero--;
   }
   let constraintPart = '';
   for (let i = 0; i <= lastNonZero; i++) {
-    constraintPart += `.${hvcC[6 + i].toString(16).toUpperCase()}`;
+    constraintPart += `.${hvcC[6 + i].toString(16)}`;
   }
 
   return `hvc1.${spacePrefix}${profileIdc}.${compatHex}.${tierChar}${levelIdc}${constraintPart}`;
@@ -161,15 +161,42 @@ function parseVideoStsd(
     // VisualSampleEntry fixed header is 86 bytes (8 box hdr + 78 visual fields)
     if (entrySize < 86 || entryEnd > end) break;
 
-    if (format === 'avc1' || format === 'avc3' || format === 'hvc1' || format === 'hev1') {
+    const isAvc = format === 'avc1' || format === 'avc3';
+    const isHevc = format === 'hvc1' || format === 'hev1' || format === 'dvh1' || format === 'dvhe';
+    if (isAvc || isHevc) {
       const codedWidth = dv.getUint16(pos + 32, false);
       const codedHeight = dv.getUint16(pos + 34, false);
       const children = iterChildBoxes(bytes, dv, pos + 86, entryEnd);
 
-      if (format === 'avc1' || format === 'avc3') {
-        const avcC = children.find((c) => c.type === 'avcC');
-        if (avcC && avcC.end > avcC.dataStart) {
-          const desc = bytes.slice(avcC.dataStart, avcC.end);
+      const findConfigPayload = (targetType: 'avcC' | 'hvcC'): Uint8Array | null => {
+        const direct = children.find((c) => c.type === targetType);
+        if (direct && direct.end > direct.dataStart) {
+          return bytes.slice(direct.dataStart, direct.end);
+        }
+        // Fallback bounded scan inside VisualSampleEntry in case QuickTime added extra padding
+        const c0 = targetType.charCodeAt(0);
+        const c1 = targetType.charCodeAt(1);
+        const c2 = targetType.charCodeAt(2);
+        const c3 = targetType.charCodeAt(3);
+        for (let scan = pos + 86; scan + 12 <= entryEnd; scan++) {
+          if (
+            bytes[scan + 4] === c0 &&
+            bytes[scan + 5] === c1 &&
+            bytes[scan + 6] === c2 &&
+            bytes[scan + 7] === c3
+          ) {
+            const bSize = dv.getUint32(scan, false);
+            if (bSize >= 12 && scan + bSize <= entryEnd) {
+              return bytes.slice(scan + 8, scan + bSize);
+            }
+          }
+        }
+        return null;
+      };
+
+      if (isAvc) {
+        const desc = findConfigPayload('avcC');
+        if (desc && desc.byteLength >= 4) {
           return {
             codec: buildAvcCodecStringFromAvcC(desc),
             description: desc,
@@ -178,9 +205,8 @@ function parseVideoStsd(
           };
         }
       } else {
-        const hvcC = children.find((c) => c.type === 'hvcC');
-        if (hvcC && hvcC.end > hvcC.dataStart) {
-          const desc = bytes.slice(hvcC.dataStart, hvcC.end);
+        const desc = findConfigPayload('hvcC');
+        if (desc && desc.byteLength >= 13) {
           return {
             codec: buildHevcCodecStringFromHvcC(desc),
             description: desc,
@@ -500,28 +526,52 @@ export class Mp4HardwareVideoStepper {
     this.initDecoder();
   }
 
-  public static async create(blob: Blob): Promise<Mp4HardwareVideoStepper | null> {
+  public static async create(
+    blob: Blob,
+    onDiag?: (reason: string) => void,
+  ): Promise<Mp4HardwareVideoStepper | null> {
     if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+      onDiag?.('sem VideoDecoder');
       return null;
     }
     const track = await parseMp4VideoTrackFromBlob(blob);
-    if (!track || track.samples.length === 0) return null;
+    if (!track || track.samples.length === 0) {
+      onDiag?.('moov/vide não encontrado');
+      return null;
+    }
 
-    const candidates: VideoDecoderConfig[] = [
-      {
-        codec: track.codec,
-        description: track.description,
-        codedWidth: track.codedWidth,
-        codedHeight: track.codedHeight,
-        hardwareAcceleration: 'prefer-hardware',
-      },
-      {
-        codec: track.codec,
-        description: track.description,
-        codedWidth: track.codedWidth,
-        codedHeight: track.codedHeight,
-      },
-    ];
+    const codecVariants = Array.from(
+      new Set([
+        track.codec,
+        track.codec.toUpperCase().replace(/^HVC1\./, 'hvc1.').replace(/^AVC1\./, 'avc1.'),
+        ...(track.codec.startsWith('hvc1.')
+          ? ['hvc1.2.4.L153.b0', 'hvc1.1.6.L153.b0', 'hvc1.1.6.L120.b0']
+          : []),
+      ]),
+    );
+
+    const candidates: VideoDecoderConfig[] = [];
+    for (const codec of codecVariants) {
+      candidates.push(
+        {
+          codec,
+          description: track.description,
+          codedWidth: track.codedWidth,
+          codedHeight: track.codedHeight,
+          hardwareAcceleration: 'prefer-hardware',
+        },
+        {
+          codec,
+          description: track.description,
+          codedWidth: track.codedWidth,
+          codedHeight: track.codedHeight,
+        },
+        {
+          codec,
+          description: track.description,
+        },
+      );
+    }
 
     for (const cfg of candidates) {
       try {
@@ -536,6 +586,7 @@ export class Mp4HardwareVideoStepper {
         // try next
       }
     }
+    onDiag?.(`codec não suportado (${track.codec})`);
     return null;
   }
 

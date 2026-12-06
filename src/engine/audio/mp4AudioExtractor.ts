@@ -131,7 +131,7 @@ function iterChildBoxes(bytes: Uint8Array, dv: DataView, start: number, end: num
   return out;
 }
 
-function sampleRateToFreqIndex(sr: number): number {
+export function sampleRateToFreqIndex(sr: number): number {
   let bestIdx = 3; // 48000 Hz default
   let bestDiff = Infinity;
   for (let i = 0; i < AAC_SAMPLE_RATES.length; i++) {
@@ -216,9 +216,10 @@ function parseEsdsAudioSpecificConfig(
           audioObjectType,
           samplingFreqIndex,
           channelConfig,
-          ascBytes: rawAsc.byteLength >= 2
-            ? rawAsc
-            : buildAudioSpecificConfig(audioObjectType, samplingFreqIndex, channelConfig),
+          ascBytes:
+            rawAsc.byteLength >= 2 && rawAsc.byteLength <= 16
+              ? rawAsc
+              : buildAudioSpecificConfig(audioObjectType, samplingFreqIndex, channelConfig),
         };
       }
       p = descEnd;

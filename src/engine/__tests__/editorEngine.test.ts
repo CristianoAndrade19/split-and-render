@@ -1276,11 +1276,11 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
   }
 
   it('builds ISO/IEC 14496-15 hvc1 & avc1 codec strings for iPhone 4K60 HEVC (Main & Main 10) and H.264', () => {
-    // iPhone 8-bit HEVC Main profile, compat=0x60000000 (rev=0x6), L153 (5.1), constraint 0xB0
+    // iPhone 8-bit HEVC Main profile, compat=0x60000000 (rev=0x6), L153 (5.1), constraint 0xb0
     const hvcCMain = new Uint8Array([
       1, 0x01, 0x60, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 153,
     ]);
-    expect(buildHevcCodecStringFromHvcC(hvcCMain)).toBe('hvc1.1.6.L153.B0');
+    expect(buildHevcCodecStringFromHvcC(hvcCMain)).toBe('hvc1.1.6.L153.b0');
 
     // iPhone 10-bit HDR HEVC Main 10 profile, compat=0x20000000 (rev=0x4), L153, constraint 0x90
     const hvcCMain10 = new Uint8Array([
@@ -1319,7 +1319,7 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
     const hvc1Dv = new DataView(hvc1Hdr.buffer);
     hvc1Dv.setUint16(24, 3840, false);
     hvc1Dv.setUint16(26, 2160, false);
-    const hvc1Entry = makeBox('hvc1', concatBytes(hvc1Hdr, hvcCBox));
+    const hvc1Entry = makeBox('dvh1', concatBytes(hvc1Hdr, hvcCBox));
     const stsdHdr = new Uint8Array(8);
     new DataView(stsdHdr.buffer).setUint32(4, 1, false);
     const stsd = makeBox('stsd', concatBytes(stsdHdr, hvc1Entry));
@@ -1392,7 +1392,7 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
 
     const track = await parseMp4VideoTrackFromBlob(blob);
     expect(track).not.toBeNull();
-    expect(track!.codec).toBe('hvc1.1.6.L153.B0');
+    expect(track!.codec).toBe('hvc1.1.6.L153.b0');
     expect(track!.codedWidth).toBe(3840);
     expect(track!.codedHeight).toBe(2160);
     expect(track!.displayRotationDeg).toBe(90);
@@ -1406,7 +1406,7 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
     const moovDirectBuf = new Uint8Array(new ArrayBuffer(moovPayload.byteLength));
     moovDirectBuf.set(moovPayload);
     const direct = parseMp4MoovVideoTrack(moovDirectBuf.buffer);
-    expect(direct?.codec).toBe('hvc1.1.6.L153.B0');
+    expect(direct?.codec).toBe('hvc1.1.6.L153.b0');
   });
 
   it('remuxes raw AAC packets across cuts & muted gaps with silent AAC-LC frames (QuickTime wave->mp4a->esds, 44.1kHz mono/stereo)', async () => {
@@ -1553,5 +1553,60 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
     const realCount = pkts.filter((p) => p.data.byteLength === 8).length;
     expect(silentCount).toBeGreaterThanOrEqual(18);
     expect(realCount).toBeGreaterThanOrEqual(38);
+  });
+
+  it('writes true +faststart (moov before mdat) with interleaved 60fps CFR video + AAC audio via zero-RAM ChunkedBlobMp4Sink', async () => {
+    const avcDesc = new Uint8Array([
+      1, 0x42, 0xe0, 0x32, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0xe0, 0x32, 1, 0, 2, 0x68, 0xce,
+    ]);
+    const ascDesc = buildAudioSpecificConfig(2, 3, 2); // 48kHz stereo
+    const silentAac = buildSilentAacFrame(2);
+
+    const sink = new ChunkedBlobMp4Sink();
+    const muxer = new Muxer({
+      target: sink.target,
+      video: { codec: 'avc', width: 1080, height: 1920, frameRate: 60 },
+      audio: { codec: 'aac', numberOfChannels: 2, sampleRate: 48000 },
+      fastStart: { expectedVideoChunks: 180, expectedAudioChunks: 120 },
+      firstTimestampBehavior: 'offset',
+    });
+
+    const vMeta = { decoderConfig: { codec: 'avc1.42e032', description: avcDesc } };
+    const aMeta = {
+      decoderConfig: { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, description: ascDesc },
+    };
+
+    let audioIdx = 0;
+    const aDurUs = Math.round((1024 / 48000) * 1_000_000);
+    for (let i = 0; i < 60; i++) {
+      const tsUs = Math.round((i * 1_000_000) / 60);
+      const frame = new Uint8Array(48);
+      frame.fill(i & 0xff);
+      muxer.addVideoChunkRaw(frame, i === 0 ? 'key' : 'delta', tsUs, 16667, i === 0 ? vMeta : undefined);
+      while (audioIdx * aDurUs <= tsUs) {
+        muxer.addAudioChunkRaw(silentAac, 'key', audioIdx * aDurUs, aDurUs, audioIdx === 0 ? aMeta : undefined);
+        audioIdx++;
+      }
+    }
+    muxer.finalize();
+
+    const { blob } = await sink.finish();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const text = new TextDecoder('latin1').decode(bytes);
+    const moovIdx = text.indexOf('moov');
+    const mdatIdx = text.indexOf('mdat');
+    expect(moovIdx).toBeGreaterThan(0);
+    expect(mdatIdx).toBeGreaterThan(moovIdx); // TRUE +faststart: moov sits BEFORE mdat!
+
+    // Our own demuxers parse both the 60fps CFR video track and the AAC audio track cleanly!
+    const vTrack = await parseMp4VideoTrackFromBlob(blob);
+    const aTrack = await parseMp4AudioTrackFromBlob(blob);
+    expect(vTrack).not.toBeNull();
+    expect(vTrack!.timescale).toBe(60);
+    expect(vTrack!.samples).toHaveLength(60);
+    expect(aTrack).not.toBeNull();
+    expect(aTrack!.sampleRate).toBe(48000);
+    expect(aTrack!.channelCount).toBe(2);
+    expect(aTrack!.samples.length).toBeGreaterThanOrEqual(45);
   });
 });

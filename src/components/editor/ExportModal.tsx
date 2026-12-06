@@ -270,6 +270,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                 {result.width}×{result.height} · {result.fps} fps · {result.bitrateMbps} Mbps ·{' '}
                 {formatBytes(result.blob.size)}
               </div>
+              {result.diagnostics && (
+                <div
+                  data-testid="export-diagnostics"
+                  className="tabular-nums"
+                  style={{
+                    fontSize: 10,
+                    color: '#6b7280',
+                    marginTop: 4,
+                    maxWidth: 310,
+                    lineHeight: 1.35,
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {result.diagnostics}
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%', maxWidth: 290 }}>
