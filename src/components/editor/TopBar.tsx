@@ -161,6 +161,12 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
           <span>{project.exportSettings.resolution.toUpperCase()}</span>
           <span style={{ color: '#6b7280', fontSize: 10 }}>·</span>
           <span style={{ color: '#00E5DF' }}>{project.exportSettings.fps}</span>
+          {project.exportSettings.frameInterpolation &&
+            project.exportSettings.frameInterpolation !== 'none' && (
+              <span style={{ color: '#00E5DF', fontSize: 10, fontWeight: 800 }}>
+                {project.exportSettings.frameInterpolation === 'optical-flow' ? '· FO' : '· MS'}
+              </span>
+            )}
           <ChevronDown size={13} color="#9ca3af" />
         </button>
 

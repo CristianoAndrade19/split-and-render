@@ -5,6 +5,7 @@ import type {
   ExportFps,
   ExportResolution,
   ExportSettings,
+  FrameInterpolationMode,
 } from '../../types/editor';
 
 interface ExportSettingsPopoverProps {
@@ -27,6 +28,12 @@ const BITRATE_PRESETS: { value: ExportBitratePreset; label: string }[] = [
   { value: 'recommended', label: 'Recomendada' },
   { value: 'high', label: 'Alta' },
   { value: 'ultra', label: 'Ultra' },
+];
+
+const INTERPOLATION_OPTIONS: { value: FrameInterpolationMode; label: string }[] = [
+  { value: 'none', label: 'Padrão' },
+  { value: 'blend', label: 'Mesclar' },
+  { value: 'optical-flow', label: 'Fluxo óptico' },
 ];
 
 export const ExportSettingsPopover: React.FC<ExportSettingsPopoverProps> = ({
@@ -168,6 +175,45 @@ export const ExportSettingsPopover: React.FC<ExportSettingsPopoverProps> = ({
               }
               style={{ flex: 1, accentColor: '#00E5DF' }}
             />
+          </div>
+        </div>
+
+        {/* Fluidez entre quadros (Mais suave - estilo CapCut) */}
+        <div data-testid="export-interpolation-control" style={{ marginBottom: 12 }}>
+          <div style={rowHeaderStyle}>
+            <span>Fluidez entre quadros</span>
+            <span style={{ color: '#00E5DF', fontWeight: 700, fontSize: 11 }}>
+              {(settings.frameInterpolation || 'none') === 'optical-flow'
+                ? 'Fluxo óptico'
+                : settings.frameInterpolation === 'blend'
+                  ? 'Mesclar'
+                  : 'Padrão'}
+            </span>
+          </div>
+          <div style={segmentedStyle}>
+            {INTERPOLATION_OPTIONS.map((opt) => {
+              const current = settings.frameInterpolation || 'none';
+              const active = current === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-testid={`export-interp-${opt.value}`}
+                  onClick={() => onChange({ frameInterpolation: opt.value })}
+                  style={{
+                    ...segmentBtnStyle,
+                    background: active ? '#2f2f37' : 'transparent',
+                    color: active ? '#00E5DF' : '#9ca3af',
+                    fontWeight: active ? 700 : 500,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 10, color: '#6b7280', marginTop: 5, lineHeight: 1.3 }}>
+            Cria quadros intermediários na GPU para câmera lenta e 30→60fps mais fluidos.
           </div>
         </div>
 

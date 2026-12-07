@@ -6,8 +6,14 @@ import {
 } from '../../engine/math/speedRamp';
 import { getClipDuration } from '../../engine/math/timelineOps';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
-import type { SpeedRampPoint } from '../../types/editor';
+import type { FrameInterpolationMode, SpeedRampPoint } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
+
+const CLIP_INTERP_OPTIONS: { value: FrameInterpolationMode; label: string }[] = [
+  { value: 'none', label: 'Desativado' },
+  { value: 'blend', label: 'Mesclar' },
+  { value: 'optical-flow', label: 'Fluxo óptico' },
+];
 
 const MIN_SPEED = 0.2;
 const MAX_SPEED = 5.0;
@@ -30,6 +36,10 @@ export const SpeedRampPanel: React.FC = () => {
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
   const setClipSpeed = useEditorStore((s) => s.setClipSpeed);
   const updateClipSpeedRamp = useEditorStore((s) => s.updateClipSpeedRamp);
+  const setClipFrameInterpolation = useEditorStore((s) => s.setClipFrameInterpolation);
+  const applyFrameInterpolationToAllClips = useEditorStore(
+    (s) => s.applyFrameInterpolationToAllClips,
+  );
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const selectedClip =
@@ -390,6 +400,84 @@ export const SpeedRampPanel: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Fluidez entre quadros (CapCut Mais suave: Mesclar / Fluxo óptico) */}
+      <div
+        data-testid="clip-interpolation-control"
+        style={{
+          borderTop: '1px solid rgba(255,255,255,0.08)',
+          paddingTop: 8,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 11, fontWeight: 700, color: '#e5e7eb' }}>
+            Fluidez entre quadros
+          </span>
+          {project.clips.length > 1 && (
+            <button
+              type="button"
+              onClick={() =>
+                applyFrameInterpolationToAllClips(selectedClip.frameInterpolation || 'none')
+              }
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#00E5DF',
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: 'pointer',
+                padding: '2px 4px',
+              }}
+            >
+              Aplicar a todos
+            </button>
+          )}
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            background: '#0b0b0e',
+            borderRadius: 8,
+            padding: 3,
+            gap: 3,
+            border: '1px solid rgba(255,255,255,0.06)',
+          }}
+        >
+          {CLIP_INTERP_OPTIONS.map((opt) => {
+            const current = selectedClip.frameInterpolation || 'none';
+            const active = current === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                data-testid={`clip-interp-${opt.value}`}
+                onClick={() => setClipFrameInterpolation(selectedClip.id, opt.value)}
+                style={{
+                  flex: 1,
+                  border: 'none',
+                  borderRadius: 6,
+                  padding: '6px 4px',
+                  fontSize: 11,
+                  fontWeight: active ? 700 : 500,
+                  background: active ? 'rgba(0, 229, 223, 0.18)' : 'transparent',
+                  color: active ? '#00E5DF' : '#9ca3af',
+                  cursor: 'pointer',
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.3 }}>
+          Suaviza câmera lenta e vídeos 30→60fps na renderização (GPU).
+        </div>
+      </div>
     </div>
   );
 };

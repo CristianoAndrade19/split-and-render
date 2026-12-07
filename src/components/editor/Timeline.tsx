@@ -14,11 +14,15 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  computeUniformTileDropIndex,
+  computeUniformTileShiftPx,
+  computeUniformTileStripLayout,
   getAudioClipDuration,
   getClipDuration,
   getOverlayClipDuration,
   getTotalProjectDuration,
   getTotalTimelineDuration,
+  reorderVideoClips,
 } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
@@ -27,6 +31,22 @@ import { formatTimeShort } from '../../utils/format';
 
 interface TimelineProps {
   playback: PlaybackController;
+}
+
+const REORDER_TILE_W = 64;
+const REORDER_TILE_H = 64;
+const REORDER_TILE_GAP = 10;
+const REORDER_TILE_PAD_X = 24;
+const LONG_PRESS_REORDER_MS = 320;
+const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
+
+interface UniformReorderState {
+  pointerId: number;
+  clipId: string;
+  fromIndex: number;
+  toIndex: number;
+  pointerLocalX: number;
+  scrollX: number;
 }
 
 type ActiveDragOp =
@@ -38,12 +58,6 @@ type ActiveDragOp =
       initTrimStart: number;
       initTrimEnd: number;
       beforeSnapshot: Project;
-    }
-  | {
-      kind: 'video-reorder';
-      clipId: string;
-      fromIndex: number;
-      startX: number;
     }
   | {
       kind: 'overlay-trim';
@@ -146,18 +160,24 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(390);
   const [rulerCenterSec, setRulerCenterSec] = useState(() => playback.getTime());
-  const [reorderDrag, setReorderDrag] = useState<{
-    clipId: string;
-    fromIndex: number;
-    toIndex: number;
-    deltaX: number;
-  } | null>(null);
+  const [uniformReorder, setUniformReorder] = useState<UniformReorderState | null>(null);
 
   // Direct GPU-composited refs for 60fps zero-re-render timeline scrolling during playback!
   const stripRefs = useRef<(HTMLDivElement | null)[]>([]);
   const centerOffsetRef = useRef(195);
   const pxPerSecRef = useRef(pxPerSec);
   const rulerBucketRef = useRef(rulerCenterSec);
+  const uniformReorderRef = useRef<UniformReorderState | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressCandidateRef = useRef<{
+    pointerId: number;
+    clipId: string;
+    clipIdx: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
   centerOffsetRef.current = containerWidth / 2;
   pxPerSecRef.current = pxPerSec;
 
@@ -194,7 +214,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
   useLayoutEffect(() => {
     applyTrackTransform(playback.getTime());
-  }, [containerWidth, pxPerSec, project?.id, playback]);
+  }, [containerWidth, pxPerSec, project?.id, playback, uniformReorder]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -204,6 +224,28 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressCandidateRef.current = null;
+  };
+
+  const stopAutoScroll = () => {
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearLongPress();
+      stopAutoScroll();
+    };
   }, []);
 
   const totalDuration = useMemo(
@@ -235,17 +277,138 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const centerOffsetPx = containerWidth / 2;
   const initialTrackTransform = `translate3d(${(centerOffsetPx - playback.getTime() * pxPerSec).toFixed(2)}px, 0, 0)`;
 
+  const enterUniformReorder = (
+    clipId: string,
+    clipIdx: number,
+    clientX: number,
+    pointerId: number,
+  ) => {
+    if (project.clips.length < 2) return;
+    const el = containerRef.current;
+    if (!el) return;
+    clearLongPress();
+    panStateRef.current = null;
+    pinchStartRef.current = null;
+    if (playback.getIsPlaying()) playback.pause();
+    selectClip(clipId);
+
+    const rect = el.getBoundingClientRect();
+    const w = rect.width || containerWidth || 390;
+    const pointerLocalX = Math.max(0, Math.min(w, clientX - rect.left));
+    const layout = computeUniformTileStripLayout(
+      project.clips.length,
+      w,
+      REORDER_TILE_W,
+      REORDER_TILE_GAP,
+      REORDER_TILE_PAD_X,
+    );
+    const idealScrollX =
+      layout.baseOffsetX + clipIdx * layout.stride + REORDER_TILE_W * 0.5 - pointerLocalX;
+    const initialScrollX = Math.max(0, Math.min(layout.maxScrollX, idealScrollX));
+
+    const nextState: UniformReorderState = {
+      pointerId,
+      clipId,
+      fromIndex: clipIdx,
+      toIndex: clipIdx,
+      pointerLocalX,
+      scrollX: initialScrollX,
+    };
+    uniformReorderRef.current = nextState;
+    setUniformReorder(nextState);
+    try {
+      navigator.vibrate?.(14);
+    } catch {
+      // ignore
+    }
+  };
+
+  const ensureEdgeAutoScroll = () => {
+    if (autoScrollRafRef.current !== null) return;
+    const tick = () => {
+      const cur = uniformReorderRef.current;
+      const el = containerRef.current;
+      if (!cur || !el) {
+        autoScrollRafRef.current = null;
+        return;
+      }
+      const w = el.clientWidth || containerWidth || 390;
+      const edgeZone = 52;
+      let deltaScroll = 0;
+      if (cur.pointerLocalX < edgeZone) {
+        deltaScroll = -Math.max(2, ((edgeZone - cur.pointerLocalX) / edgeZone) * 8);
+      } else if (cur.pointerLocalX > w - edgeZone) {
+        deltaScroll = Math.max(2, ((cur.pointerLocalX - (w - edgeZone)) / edgeZone) * 8);
+      }
+      if (deltaScroll === 0) {
+        autoScrollRafRef.current = null;
+        return;
+      }
+      const layout = computeUniformTileStripLayout(
+        project.clips.length,
+        w,
+        REORDER_TILE_W,
+        REORDER_TILE_GAP,
+        REORDER_TILE_PAD_X,
+      );
+      const nextScrollX = Math.max(0, Math.min(layout.maxScrollX, cur.scrollX + deltaScroll));
+      if (nextScrollX !== cur.scrollX) {
+        const nextTo = computeUniformTileDropIndex(
+          cur.pointerLocalX,
+          layout.baseOffsetX,
+          nextScrollX,
+          REORDER_TILE_W,
+          REORDER_TILE_GAP,
+          project.clips.length,
+        );
+        if (nextTo !== cur.toIndex) {
+          try {
+            navigator.vibrate?.(6);
+          } catch {
+            // ignore
+          }
+        }
+        const updated: UniformReorderState = {
+          ...cur,
+          scrollX: nextScrollX,
+          toIndex: nextTo,
+        };
+        uniformReorderRef.current = updated;
+        setUniformReorder(updated);
+      }
+      autoScrollRafRef.current = requestAnimationFrame(tick);
+    };
+    autoScrollRafRef.current = requestAnimationFrame(tick);
+  };
+
   const handleContainerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('[data-trim-handle="true"]')) return;
-    if ((e.target as HTMLElement).closest('[data-layer-drag="true"]')) return;
     if ((e.target as HTMLElement).closest('button')) return;
+
+    const gripEl = (e.target as HTMLElement).closest('[data-reorder-grip="true"]') as HTMLElement | null;
+    if ((e.target as HTMLElement).closest('[data-layer-drag="true"]') && !gripEl) return;
 
     const el = containerRef.current;
     if (!el) return;
-    el.setPointerCapture(e.pointerId);
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic or cancelled pointer ids
+    }
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+    if (gripEl && activePointersRef.current.size === 1 && project.clips.length > 1) {
+      const idxAttr = gripEl.getAttribute('data-grip-idx');
+      const idAttr = gripEl.getAttribute('data-grip-clip-id');
+      const idx = idxAttr !== null ? Number(idxAttr) : -1;
+      if (idAttr && idx >= 0 && idx < project.clips.length) {
+        enterUniformReorder(idAttr, idx, e.clientX, e.pointerId);
+        return;
+      }
+    }
+
     if (activePointersRef.current.size === 2) {
+      clearLongPress();
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       pinchStartRef.current = { dist: Math.max(10, dist), pxPerSec };
@@ -260,14 +423,97 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
         startTime: playback.getTime(),
         moved: false,
       };
+
+      const videoEl = (e.target as HTMLElement).closest('[data-video-clip-idx]') as HTMLElement | null;
+      if (videoEl && project.clips.length > 1) {
+        const idxAttr = videoEl.getAttribute('data-video-clip-idx');
+        const clipIdAttr = videoEl.getAttribute('data-video-clip-id');
+        const clipIdx = idxAttr !== null ? Number(idxAttr) : -1;
+        if (clipIdAttr && clipIdx >= 0 && clipIdx < project.clips.length) {
+          clearLongPress();
+          longPressCandidateRef.current = {
+            pointerId: e.pointerId,
+            clipId: clipIdAttr,
+            clipIdx,
+            startX: e.clientX,
+            startY: e.clientY,
+          };
+          const pid = e.pointerId;
+          const cx = e.clientX;
+          longPressTimerRef.current = window.setTimeout(() => {
+            const cand = longPressCandidateRef.current;
+            if (!cand || cand.pointerId !== pid) return;
+            if (activePointersRef.current.size !== 1) return;
+            enterUniformReorder(cand.clipId, cand.clipIdx, cx, pid);
+          }, LONG_PRESS_REORDER_MS);
+        }
+      }
     }
   };
 
   const handleContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const activeReorder = uniformReorderRef.current;
+    if (activeReorder && e.pointerId === activeReorder.pointerId) {
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const w = rect?.width || containerWidth || 390;
+      const pointerLocalX = Math.max(0, Math.min(w, e.clientX - (rect?.left ?? 0)));
+      const layout = computeUniformTileStripLayout(
+        project.clips.length,
+        w,
+        REORDER_TILE_W,
+        REORDER_TILE_GAP,
+        REORDER_TILE_PAD_X,
+      );
+      const nextTo = computeUniformTileDropIndex(
+        pointerLocalX,
+        layout.baseOffsetX,
+        activeReorder.scrollX,
+        REORDER_TILE_W,
+        REORDER_TILE_GAP,
+        project.clips.length,
+      );
+      if (nextTo !== activeReorder.toIndex) {
+        try {
+          navigator.vibrate?.(6);
+        } catch {
+          // ignore
+        }
+      }
+      const updated: UniformReorderState = {
+        ...activeReorder,
+        pointerLocalX,
+        toIndex: nextTo,
+      };
+      uniformReorderRef.current = updated;
+      setUniformReorder(updated);
+
+      if (pointerLocalX < 52 || pointerLocalX > w - 52) {
+        ensureEdgeAutoScroll();
+      } else {
+        stopAutoScroll();
+      }
+      return;
+    }
+
     if (!activePointersRef.current.has(e.pointerId)) return;
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+    if (
+      longPressCandidateRef.current &&
+      e.pointerId === longPressCandidateRef.current.pointerId
+    ) {
+      const dist = Math.hypot(
+        e.clientX - longPressCandidateRef.current.startX,
+        e.clientY - longPressCandidateRef.current.startY,
+      );
+      if (dist > LONG_PRESS_MOVE_TOLERANCE_PX) {
+        clearLongPress();
+      }
+    }
+
     if (activePointersRef.current.size === 2 && pinchStartRef.current) {
+      clearLongPress();
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       const ratio = dist / pinchStartRef.current.dist;
@@ -289,7 +535,31 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   };
 
   const handleContainerPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    clearLongPress();
+    stopAutoScroll();
     activePointersRef.current.delete(e.pointerId);
+
+    const activeReorder = uniformReorderRef.current;
+    if (activeReorder && e.pointerId === activeReorder.pointerId) {
+      uniformReorderRef.current = null;
+      setUniformReorder(null);
+      panStateRef.current = null;
+      suppressClickUntilRef.current = performance.now() + 260;
+      if (activeReorder.toIndex !== activeReorder.fromIndex) {
+        const previewReordered = reorderVideoClips(
+          project.clips,
+          activeReorder.fromIndex,
+          activeReorder.toIndex,
+        );
+        reorderClips(activeReorder.fromIndex, activeReorder.toIndex);
+        const moved = previewReordered[activeReorder.toIndex];
+        if (moved) {
+          playback.seek(moved.timelineStart + Math.min(0.15, getClipDuration(moved) * 0.25));
+        }
+      }
+      return;
+    }
+
     if (activePointersRef.current.size < 2) {
       pinchStartRef.current = null;
     }
@@ -318,7 +588,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   // Unified drag handlers for trim & move on all 4 layers
   const beginDragOp = (e: React.PointerEvent<HTMLElement>, op: ActiveDragOp) => {
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic or cancelled pointer ids
+    }
     if (playback.getIsPlaying()) playback.pause();
     dragOpRef.current = op;
   };
@@ -334,28 +608,6 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       case 'video-trim':
         trimClipAbsolute(op.clipId, op.edge, op.initTrimStart, op.initTrimEnd, totalDeltaSec);
         break;
-      case 'video-reorder': {
-        const clip = project.clips[op.fromIndex];
-        if (!clip) break;
-        const origCenterPx = (clip.timelineStart + getClipDuration(clip) * 0.5) * pxPerSec;
-        const draggedCenterPx = origCenterPx + totalDx;
-        let targetIdx = project.clips.length - 1;
-        for (let i = 0; i < project.clips.length; i++) {
-          const c = project.clips[i];
-          const mid = (c.timelineStart + getClipDuration(c) * 0.5) * pxPerSec;
-          if (draggedCenterPx < mid) {
-            targetIdx = i;
-            break;
-          }
-        }
-        setReorderDrag({
-          clipId: op.clipId,
-          fromIndex: op.fromIndex,
-          toIndex: targetIdx,
-          deltaX: totalDx,
-        });
-        break;
-      }
       case 'overlay-trim':
         trimOverlayClipAbsolute(
           op.clipId,
@@ -411,14 +663,6 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     const op = dragOpRef.current;
     if (!op) return;
     e.stopPropagation();
-    if (op.kind === 'video-reorder') {
-      if (reorderDrag && reorderDrag.toIndex !== reorderDrag.fromIndex) {
-        reorderClips(reorderDrag.fromIndex, reorderDrag.toIndex);
-      }
-      setReorderDrag(null);
-      dragOpRef.current = null;
-      return;
-    }
     if (
       op.kind === 'video-trim' ||
       op.kind === 'overlay-trim' ||
@@ -437,6 +681,16 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const audioClips = project.audioClips || [];
   const textClips = project.textClips || [];
 
+  const reorderLayout = uniformReorder
+    ? computeUniformTileStripLayout(
+        project.clips.length,
+        containerWidth,
+        REORDER_TILE_W,
+        REORDER_TILE_GAP,
+        REORDER_TILE_PAD_X,
+      )
+    : null;
+
   return (
     <div
       ref={containerRef}
@@ -448,10 +702,172 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       onPointerCancel={handleContainerPointerUp}
       onWheel={handleWheel}
     >
-      {/* Fixed Center White Playhead */}
-      <div className="cc-playhead-line">
-        <div className="cc-playhead-cap" />
-      </div>
+      {uniformReorder && reorderLayout ? (
+        <div data-testid="clip-reorder-stage" className="cc-reorder-stage">
+          {/* Focused Header */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '0 14px 10px',
+              fontSize: 11,
+              fontWeight: 700,
+              color: '#e5e7eb',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#00E5DF' }}>
+              <GripVertical size={13} />
+              <span>Reordenar clipes ({project.clips.length})</span>
+            </span>
+            <span className="tabular-nums" style={{ fontSize: 11, color: '#9ca3af', fontWeight: 600 }}>
+              {uniformReorder.fromIndex !== uniformReorder.toIndex ? (
+                <span style={{ color: '#00E5DF', fontWeight: 700 }}>
+                  #{uniformReorder.fromIndex + 1} → #{uniformReorder.toIndex + 1} · Solte para aplicar
+                </span>
+              ) : (
+                'Arraste esquerda/direita · Solte'
+              )}
+            </span>
+          </div>
+
+          {/* Uniform Equal-Width Tile Strip */}
+          <div style={{ position: 'relative', height: REORDER_TILE_H + 14, width: '100%' }}>
+            {/* Glowing cyan target slot placeholder */}
+            <div
+              className="cc-reorder-slot"
+              style={{
+                left:
+                  reorderLayout.baseOffsetX -
+                  uniformReorder.scrollX +
+                  uniformReorder.toIndex * reorderLayout.stride,
+                top: 6,
+              }}
+            />
+
+            {project.clips.map((clip, idx) => {
+              const dur = getClipDuration(clip);
+              const asset = mediaMap[clip.mediaId];
+              const thumbs = asset?.thumbnails ?? [];
+              const refDur = Math.max(0.1, asset?.duration || clip.sourceDuration || 1);
+              const midRatio = Math.max(
+                0,
+                Math.min(0.999, ((clip.trimStart + clip.trimEnd) * 0.5) / refDur),
+              );
+              const thumbSrc =
+                thumbs.length > 0
+                  ? thumbs[Math.min(thumbs.length - 1, Math.floor(midRatio * thumbs.length))]
+                  : undefined;
+
+              const isGrabbed = idx === uniformReorder.fromIndex;
+              const shiftPx = computeUniformTileShiftPx(
+                idx,
+                uniformReorder.fromIndex,
+                uniformReorder.toIndex,
+                reorderLayout.stride,
+              );
+              const baseLeft =
+                reorderLayout.baseOffsetX - uniformReorder.scrollX + idx * reorderLayout.stride;
+              const grabbedLeft = Math.max(
+                6,
+                Math.min(
+                  containerWidth - REORDER_TILE_W - 6,
+                  uniformReorder.pointerLocalX - REORDER_TILE_W * 0.5,
+                ),
+              );
+
+              return (
+                <div
+                  key={clip.id}
+                  data-testid={`reorder-tile-${clip.id}`}
+                  data-reorder-tile="true"
+                  className={`cc-reorder-tile ${isGrabbed ? 'grabbed' : ''}`}
+                  style={{
+                    top: 6,
+                    left: isGrabbed ? grabbedLeft : baseLeft,
+                    width: REORDER_TILE_W,
+                    height: REORDER_TILE_H,
+                    transform: isGrabbed
+                      ? 'translate3d(0, -8px, 0) scale(1.1)'
+                      : `translate3d(${shiftPx}px, 0, 0)`,
+                  }}
+                >
+                  {thumbSrc ? (
+                    <img
+                      src={thumbSrc}
+                      alt=""
+                      draggable={false}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'cover',
+                        display: 'block',
+                        pointerEvents: 'none',
+                      }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        background: 'linear-gradient(135deg, #1f242c, #14161a)',
+                      }}
+                    />
+                  )}
+
+                  {/* Clip Order Badge */}
+                  <span
+                    className="tabular-nums"
+                    style={{
+                      position: 'absolute',
+                      top: 4,
+                      left: 4,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: isGrabbed ? '#00E5DF' : 'rgba(0,0,0,0.78)',
+                      color: isGrabbed ? '#000000' : '#ffffff',
+                      fontSize: 9,
+                      fontWeight: 800,
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    #{idx + 1}
+                  </span>
+
+                  {/* Duration Pill */}
+                  <span
+                    className="tabular-nums"
+                    style={{
+                      position: 'absolute',
+                      bottom: 4,
+                      left: 4,
+                      right: 4,
+                      textAlign: 'center',
+                      padding: '1px 4px',
+                      borderRadius: 4,
+                      background: 'rgba(0,0,0,0.78)',
+                      color: '#f3f4f6',
+                      fontSize: 9,
+                      fontWeight: 700,
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {dur.toFixed(1)}s
+                    {clip.speed !== 1 ? ` · ${clip.speed}x` : ''}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Fixed Center White Playhead */}
+          <div className="cc-playhead-line">
+            <div className="cc-playhead-cap" />
+          </div>
 
       {/* Discrete Zoom Controls */}
       <div
@@ -616,7 +1032,6 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const width = Math.max(26, dur * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'video' && selectedLayer.id === clip.id;
-              const isDraggingThis = reorderDrag?.clipId === clip.id;
               const asset = mediaMap[clip.mediaId];
               const thumbs = asset?.thumbnails ?? [];
               const thumbCount = Math.max(1, Math.ceil(width / 42));
@@ -634,17 +1049,17 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 <div
                   key={clip.id}
                   data-clip-id={clip.id}
+                  data-video-clip-idx={clipIdx}
+                  data-video-clip-id={clip.id}
                   data-testid={`timeline-clip-${clip.id}`}
-                  className={`cc-clip-block ${isSelected ? 'selected' : ''} ${isDraggingThis ? 'dragging' : ''}`}
+                  className={`cc-clip-block ${isSelected ? 'selected' : ''}`}
                   style={{
                     left,
                     width,
-                    transform: isDraggingThis
-                      ? `translateX(${reorderDrag.deltaX}px) translateY(-3px)`
-                      : undefined,
                   }}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (performance.now() < suppressClickUntilRef.current) return;
                     selectClip(clip.id);
                   }}
                 >
@@ -771,6 +1186,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     {clip.reversed && (
                       <span style={{ color: '#fbbf24', fontWeight: 800 }}>REV</span>
                     )}
+                    {clip.frameInterpolation && clip.frameInterpolation !== 'none' && (
+                      <span style={{ color: '#00E5DF', fontWeight: 800 }}>
+                        {clip.frameInterpolation === 'optical-flow' ? 'FO' : 'MS'}
+                      </span>
+                    )}
                     {clip.mask?.type && clip.mask.type !== 'none' && (
                       <span
                         style={{
@@ -787,26 +1207,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   {/* Drag-to-Reorder Handle on selected video clip when 2+ clips exist */}
                   {isSelected && project.clips.length > 1 && (
                     <div
-                      data-layer-drag="true"
+                      data-reorder-grip="true"
+                      data-grip-idx={clipIdx}
+                      data-grip-clip-id={clip.id}
                       className="cc-reorder-grip"
-                      title="Arraste horizontalmente para reordenar o clipe"
-                      onPointerDown={(e) => {
-                        beginDragOp(e, {
-                          kind: 'video-reorder',
-                          clipId: clip.id,
-                          fromIndex: clipIdx,
-                          startX: e.clientX,
-                        });
-                        setReorderDrag({
-                          clipId: clip.id,
-                          fromIndex: clipIdx,
-                          toIndex: clipIdx,
-                          deltaX: 0,
-                        });
-                      }}
-                      onPointerMove={moveDragOp}
-                      onPointerUp={endDragOp}
-                      onPointerCancel={endDragOp}
+                      title="Segure qualquer clipe ou arraste para reordenar"
                     >
                       <GripVertical size={12} />
                     </div>
@@ -863,34 +1268,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               );
             })}
 
-            {/* Drop Indicator Line while dragging to reorder */}
-            {reorderDrag && reorderDrag.toIndex !== reorderDrag.fromIndex && (() => {
-              const targetClip = project.clips[reorderDrag.toIndex];
-              if (!targetClip) return null;
-              const dropX =
-                reorderDrag.toIndex > reorderDrag.fromIndex
-                  ? (targetClip.timelineStart + getClipDuration(targetClip)) * pxPerSec
-                  : targetClip.timelineStart * pxPerSec;
-              return (
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: dropX - 1.5,
-                    top: -4,
-                    height: 60,
-                    width: 3,
-                    borderRadius: 2,
-                    background: '#00E5DF',
-                    boxShadow: '0 0 12px rgba(0, 229, 223, 0.9)',
-                    zIndex: 45,
-                    pointerEvents: 'none',
-                  }}
-                />
-              );
-            })()}
-
             {/* Transition [|] Nodes between consecutive video clips */}
-            {!reorderDrag &&
+            {!uniformReorder &&
               project.clips.slice(0, -1).map((clip) => {
                 const boundaryX = (clip.timelineStart + getClipDuration(clip)) * pxPerSec;
                 const hasTransition =
@@ -1532,6 +1911,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

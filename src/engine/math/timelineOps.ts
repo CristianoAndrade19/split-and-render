@@ -10,6 +10,7 @@ import type {
   CropPreset,
   CurvePoint,
   EffectPresetId,
+  FrameInterpolationMode,
   HslChannelKey,
   KeyframeEasing,
   MaskConfig,
@@ -75,6 +76,72 @@ export function createDefaultAudioDucking(): AudioDuckingConfig {
   };
 }
 
+export function normalizeFrameInterpolationMode(v: unknown): FrameInterpolationMode {
+  if (v === 'blend' || v === 'optical-flow') return v;
+  return 'none';
+}
+
+export function resolveEffectiveFrameInterpolation(
+  clipMode?: FrameInterpolationMode,
+  exportMode?: FrameInterpolationMode,
+): FrameInterpolationMode {
+  if (exportMode === 'optical-flow' || clipMode === 'optical-flow') return 'optical-flow';
+  if (exportMode === 'blend' || clipMode === 'blend') return 'blend';
+  return 'none';
+}
+
+export function computeUniformTileStripLayout(
+  clipCount: number,
+  containerWidth: number,
+  tileWidth = 64,
+  gap = 10,
+  padX = 24,
+): { stride: number; contentWidth: number; baseOffsetX: number; maxScrollX: number } {
+  const stride = tileWidth + gap;
+  const contentWidth = clipCount > 0 ? clipCount * tileWidth + (clipCount - 1) * gap : 0;
+  if (contentWidth + padX * 2 <= containerWidth) {
+    return {
+      stride,
+      contentWidth,
+      baseOffsetX: (containerWidth - contentWidth) / 2,
+      maxScrollX: 0,
+    };
+  }
+  return {
+    stride,
+    contentWidth,
+    baseOffsetX: padX,
+    maxScrollX: Math.max(0, contentWidth + padX * 2 - containerWidth),
+  };
+}
+
+export function computeUniformTileDropIndex(
+  pointerLocalX: number,
+  baseOffsetX: number,
+  scrollX: number,
+  tileWidth: number,
+  gap: number,
+  clipCount: number,
+): number {
+  if (clipCount <= 1) return 0;
+  const stride = tileWidth + gap;
+  const relX = pointerLocalX - (baseOffsetX - scrollX);
+  const rawIdx = Math.floor((relX + gap * 0.5) / stride);
+  return Math.max(0, Math.min(clipCount - 1, rawIdx));
+}
+
+export function computeUniformTileShiftPx(
+  tileIdx: number,
+  fromIndex: number,
+  toIndex: number,
+  stridePx: number,
+): number {
+  if (tileIdx === fromIndex || fromIndex === toIndex) return 0;
+  if (fromIndex < toIndex && tileIdx > fromIndex && tileIdx <= toIndex) return -stridePx;
+  if (fromIndex > toIndex && tileIdx >= toIndex && tileIdx < fromIndex) return stridePx;
+  return 0;
+}
+
 export function normalizeClip(
   clip: Partial<TimelineClip> &
     Pick<
@@ -101,6 +168,7 @@ export function normalizeClip(
       outDuration: 0.5,
     },
     ...clip,
+    frameInterpolation: normalizeFrameInterpolationMode(clip.frameInterpolation),
     speedRamp: clip.speedRamp
       ? { ...createDefaultSpeedRamp(), ...clip.speedRamp }
       : createDefaultSpeedRamp(),
@@ -137,6 +205,13 @@ export function normalizeOverlayClip(ov: OverlayClip): OverlayClip {
 export function normalizeProject(project: Project): Project {
   return {
     ...project,
+    exportSettings: {
+      resolution: project.exportSettings?.resolution || '1080p',
+      fps: project.exportSettings?.fps || 60,
+      bitratePreset: project.exportSettings?.bitratePreset || 'high',
+      customBitrateMbps: project.exportSettings?.customBitrateMbps ?? 32,
+      frameInterpolation: normalizeFrameInterpolationMode(project.exportSettings?.frameInterpolation),
+    },
     canvasBackground: project.canvasBackground
       ? { ...createDefaultCanvasBackground(), ...project.canvasBackground }
       : createDefaultCanvasBackground(),

@@ -5,6 +5,7 @@ import type {
   ClipAdjustments,
   ClipCrop,
   EffectPresetId,
+  FrameInterpolationMode,
   MaskConfig,
   MaskShapeType,
   TransitionType,
@@ -152,6 +153,9 @@ function hexToRgbNorm(hex: string): [number, number, number] {
 
 export interface RenderFrameParams {
   source: TexImageSource;
+  sourceNext?: TexImageSource | null;
+  interpolationMode?: FrameInterpolationMode;
+  interpolationAlpha?: number;
   sourceWidth: number;
   sourceHeight: number;
   sourceRotation?: 0 | 90 | 180 | 270;
@@ -273,6 +277,7 @@ export class VideoRenderer {
   private overlayProgram: WebGLProgram;
 
   private videoTex: WebGLTexture;
+  private videoTexNext: WebGLTexture;
   private curvesLutTex: WebGLTexture;
   private bgImageTex: WebGLTexture;
   private overlayTex: WebGLTexture;
@@ -297,6 +302,8 @@ export class VideoRenderer {
 
   private videoTexAllocW = 0;
   private videoTexAllocH = 0;
+  private videoNextTexAllocW = 0;
+  private videoNextTexAllocH = 0;
   private overlayTexAllocW = 0;
   private overlayTexAllocH = 0;
 
@@ -371,6 +378,19 @@ export class VideoRenderer {
     gl.bindVertexArray(null);
 
     this.videoTex = this.createLinearTexture();
+    this.videoTexNext = this.createLinearTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.videoTexNext);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 255]),
+    );
     this.curvesLutTex = this.createLinearTexture();
     this.bgImageTex = this.createLinearTexture();
     this.overlayTex = this.createLinearTexture();
@@ -409,7 +429,11 @@ export class VideoRenderer {
     const p1Names = [
       'u_sourceRotation',
       'u_videoTex',
+      'u_videoTexNext',
       'u_curvesLut',
+      'u_interpMode',
+      'u_interpAlpha',
+      'u_srcTexelSize',
       'u_bypassAdjust',
       'u_hasCurves',
       'u_exposure',
@@ -593,7 +617,7 @@ export class VideoRenderer {
     source: TexImageSource,
     w: number,
     h: number,
-    slot: 'video' | 'overlay',
+    slot: 'video' | 'videoNext' | 'overlay',
   ) {
     const gl = this.gl;
     gl.activeTexture(textureUnit);
@@ -606,12 +630,25 @@ export class VideoRenderer {
       typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
     const isVideoSource = isVideoEl || isVideoFrame;
 
-    const allocW = slot === 'video' ? this.videoTexAllocW : this.overlayTexAllocW;
-    const allocH = slot === 'video' ? this.videoTexAllocH : this.overlayTexAllocH;
+    const allocW =
+      slot === 'video'
+        ? this.videoTexAllocW
+        : slot === 'videoNext'
+          ? this.videoNextTexAllocW
+          : this.overlayTexAllocW;
+    const allocH =
+      slot === 'video'
+        ? this.videoTexAllocH
+        : slot === 'videoNext'
+          ? this.videoNextTexAllocH
+          : this.overlayTexAllocH;
     const setAlloc = (nw: number, nh: number) => {
       if (slot === 'video') {
         this.videoTexAllocW = nw;
         this.videoTexAllocH = nh;
+      } else if (slot === 'videoNext') {
+        this.videoNextTexAllocW = nw;
+        this.videoNextTexAllocH = nh;
       } else {
         this.overlayTexAllocW = nw;
         this.overlayTexAllocH = nh;
@@ -732,9 +769,30 @@ export class VideoRenderer {
     const rawUploadH = swappedSrc ? fboW : fboH;
     this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
 
+    const interpMode = params.interpolationMode ?? 'none';
+    const interpAlpha = params.interpolationAlpha ?? 0;
+    const activeInterp =
+      interpMode !== 'none' &&
+      Boolean(params.sourceNext) &&
+      interpAlpha > 0.02 &&
+      interpAlpha < 0.98;
+    if (activeInterp && params.sourceNext) {
+      this.uploadTexSafe(
+        gl.TEXTURE3,
+        this.videoTexNext,
+        params.sourceNext,
+        rawUploadW,
+        rawUploadH,
+        'videoNext',
+      );
+    } else {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.videoTexNext);
+    }
+
     const skipPass1Grading = bypassAdjustments || !hasPass1ColorWork(adjustments, mask);
 
-    // ---- PASS 1: Color Grading + Lightroom Selective Mask (or fast passthrough when ungraded) ----
+    // ---- PASS 1: Color Grading + Lightroom Selective Mask + GPU Frame Interpolation ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
@@ -743,6 +801,17 @@ export class VideoRenderer {
       sourceRotation === 90 ? 1 : sourceRotation === 180 ? 2 : sourceRotation === 270 ? 3 : 0;
     gl.uniform1i(this.p1Locs.u_sourceRotation, srcRotIdx);
     gl.uniform1i(this.p1Locs.u_videoTex, 0);
+    gl.uniform1i(this.p1Locs.u_videoTexNext, 3);
+    gl.uniform1i(
+      this.p1Locs.u_interpMode,
+      activeInterp ? (interpMode === 'optical-flow' ? 2 : 1) : 0,
+    );
+    gl.uniform1f(this.p1Locs.u_interpAlpha, activeInterp ? interpAlpha : 0);
+    gl.uniform2f(
+      this.p1Locs.u_srcTexelSize,
+      1 / Math.max(2, rawUploadW),
+      1 / Math.max(2, rawUploadH),
+    );
     gl.uniform1i(this.p1Locs.u_bypassAdjust, skipPass1Grading ? 1 : 0);
 
     if (!skipPass1Grading) {
@@ -1084,6 +1153,7 @@ export class VideoRenderer {
     gl.deleteVertexArray(this.vao);
     gl.deleteBuffer(this.vbo);
     gl.deleteTexture(this.videoTex);
+    gl.deleteTexture(this.videoTexNext);
     gl.deleteTexture(this.curvesLutTex);
     gl.deleteTexture(this.bgImageTex);
     gl.deleteTexture(this.overlayTex);

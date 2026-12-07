@@ -4,6 +4,7 @@ import type {
   ExportBitratePreset,
   ExportResolution,
   ExportSettings,
+  FrameInterpolationMode,
   MediaAsset,
   Project,
   TimelineClip,
@@ -33,6 +34,7 @@ import {
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
   getTotalProjectDuration,
+  resolveEffectiveFrameInterpolation,
 } from '../math/timelineOps';
 import { drawTextOverlays } from '../render/textOverlayRenderer';
 import {
@@ -874,6 +876,11 @@ interface ExportSceneResources {
   stepperUnsupportedAssets: Set<string>;
   vdFramesUsed: number;
   fallbackFramesUsed: number;
+  uniqueSourcePtsCount: number;
+  interpolatedFramesCount: number;
+  interpModeLabel: string;
+  lastSlotAPtsUs: number;
+  lastSlotAMediaId: string | null;
   lastStepperReason: string;
   imageCache: Map<string, HTMLImageElement | null>;
 }
@@ -895,6 +902,11 @@ function createEmptyExportResources(): ExportSceneResources {
     stepperUnsupportedAssets: new Set<string>(),
     vdFramesUsed: 0,
     fallbackFramesUsed: 0,
+    uniqueSourcePtsCount: 0,
+    interpolatedFramesCount: 0,
+    interpModeLabel: '',
+    lastSlotAPtsUs: -1,
+    lastSlotAMediaId: null,
     lastStepperReason: '',
     imageCache: new Map(),
   };
@@ -1061,6 +1073,9 @@ async function resolveClipParamsForExport(
   if (!asset) return null;
 
   let source: TexImageSource;
+  let sourceNext: TexImageSource | null = null;
+  let interpolationMode: FrameInterpolationMode = 'none';
+  let interpolationAlpha = 0;
   let sourceWidth: number;
   let sourceHeight: number;
   let sourceRotation: 0 | 90 | 180 | 270 = 0;
@@ -1077,13 +1092,37 @@ async function resolveClipParamsForExport(
     sourceHeight = img.naturalHeight;
   } else {
     const slot = useSlotB ? 'B' : 'A';
+    const effectiveInterp = resolveEffectiveFrameInterpolation(
+      clip.frameInterpolation,
+      project.exportSettings.frameInterpolation,
+    );
     let decodedFrame: VideoFrame | null = null;
     if (!clip.reversed) {
       const stepper = await getOrCreateSlotStepper(res, slot, asset);
       if (stepper) {
-        decodedFrame = await stepper.getFrameAt(sourceTime);
-        if (decodedFrame && decodedFrame.codedWidth > 0 && decodedFrame.codedHeight > 0) {
+        const pair = await stepper.getFramePairAt(sourceTime, effectiveInterp !== 'none');
+        if (pair && pair.frameA.codedWidth > 0 && pair.frameA.codedHeight > 0) {
+          decodedFrame = pair.frameA;
           sourceRotation = stepper.track.displayRotationDeg;
+          if (!useSlotB) {
+            if (
+              pair.sourcePtsUs !== res.lastSlotAPtsUs ||
+              asset.id !== res.lastSlotAMediaId ||
+              Boolean(pair.frameB)
+            ) {
+              res.uniqueSourcePtsCount++;
+            }
+            res.lastSlotAPtsUs = pair.sourcePtsUs;
+            res.lastSlotAMediaId = asset.id;
+          }
+          if (pair.frameB && effectiveInterp !== 'none') {
+            sourceNext = pair.frameB;
+            interpolationMode = effectiveInterp;
+            interpolationAlpha = pair.alpha;
+            res.interpolatedFramesCount++;
+            res.interpModeLabel =
+              effectiveInterp === 'optical-flow' ? 'Fluxo óptico' : 'Mesclar';
+          }
         } else {
           decodedFrame = null;
           invalidateSlotStepper(res, slot, asset.id);
@@ -1124,6 +1163,9 @@ async function resolveClipParamsForExport(
 
   return {
     source,
+    sourceNext,
+    interpolationMode,
+    interpolationAlpha,
     sourceWidth,
     sourceHeight,
     sourceRotation,
@@ -1655,13 +1697,17 @@ async function exportWithWebCodecs(opts: {
     flushInterleavedAudioUpTo(Number.MAX_SAFE_INTEGER);
     if (preparedAudio) preparedAudio.packets.length = 0;
 
+    const interpDiag =
+      res.interpolatedFramesCount > 0
+        ? ` · ${res.interpModeLabel} (${res.interpolatedFramesCount}f)`
+        : '';
     const decDiag =
       res.vdFramesUsed > 0 && res.fallbackFramesUsed === 0
-        ? `VideoDecoder (${res.vdFramesUsed}f)`
+        ? `VideoDecoder (${res.vdFramesUsed}f · ${res.uniqueSourcePtsCount} únicos)`
         : res.vdFramesUsed > 0
           ? `Híbrido (VD ${res.vdFramesUsed}f / FB ${res.fallbackFramesUsed}f)`
           : `HTMLVideo (${res.lastStepperReason || 'fallback'})`;
-    const diagnostics = `${decDiag} · Enc ${encodedVideoFrames}/${totalFrames}f (${videoConfig.codec}) · ${audioDiag}`;
+    const diagnostics = `${decDiag}${interpDiag} · Enc ${encodedVideoFrames}/${totalFrames}f (${videoConfig.codec}) · ${audioDiag}`;
 
     // Release 1080p WebGL2 FBOs & 4K hardware decoders BEFORE finalizing MP4 so peak RAM stays minimal on iOS!
     releaseGpuAndDecoders();

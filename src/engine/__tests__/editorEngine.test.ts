@@ -33,6 +33,7 @@ import {
   buildHevcCodecStringFromHvcC,
   parseMp4MoovVideoTrack,
   parseMp4VideoTrackFromBlob,
+  resolveDecodedFrameSelection,
 } from '../export/mp4VideoDemuxer';
 import { ChunkedBlobMp4Sink } from '../export/opfsExportSink';
 import {
@@ -61,6 +62,9 @@ import {
 import {
   computeClipAnimationPose,
   computeCropForPreset,
+  computeUniformTileDropIndex,
+  computeUniformTileShiftPx,
+  computeUniformTileStripLayout,
   createDefaultAudioDucking,
   createDefaultCanvasBackground,
   createDefaultCrop,
@@ -74,9 +78,11 @@ import {
   getTotalTimelineDuration,
   matchFilesToMissingMedia,
   mergeAdjustments,
+  normalizeProject,
   recomputeTimelineStarts,
   reorderVideoClips,
   resolveClipSourceTime,
+  resolveEffectiveFrameInterpolation,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
   trimAudioClipFromSnapshot,
@@ -1679,5 +1685,110 @@ describe('MP4/MOV Video Demuxer (HEVC/H.264, tkhd Rotation, B-Frame ctts) & Dire
     expect(shouldPreferDirectDownloadForSize(IOS_SAFE_WEBSHARE_MAX_BYTES)).toBe(false);
     expect(shouldPreferDirectDownloadForSize(80 * 1024 * 1024)).toBe(true);
     expect(shouldPreferDirectDownloadForSize(450 * 1024 * 1024)).toBe(true);
+  });
+});
+
+describe('CapCut Uniform-Tile Clip Reorder Layout & Drop Math', () => {
+  it('centers short clip lists with zero scroll and computes overflow scroll cleanly for many clips', () => {
+    const shortLayout = computeUniformTileStripLayout(3, 390, 64, 10, 24);
+    // 3 * 64 + 2 * 10 = 212px < 342px -> centered at (390 - 212) / 2 = 89
+    expect(shortLayout.stride).toBe(74);
+    expect(shortLayout.contentWidth).toBe(212);
+    expect(shortLayout.baseOffsetX).toBe(89);
+    expect(shortLayout.maxScrollX).toBe(0);
+
+    const longLayout = computeUniformTileStripLayout(10, 390, 64, 10, 24);
+    // 10 * 64 + 9 * 10 = 730px; + 48 = 778px -> maxScrollX = 388
+    expect(longLayout.baseOffsetX).toBe(24);
+    expect(longLayout.maxScrollX).toBe(388);
+  });
+
+  it('computes exact target slot index and neighbor shifts when dragging forward or backward', () => {
+    const layout = computeUniformTileStripLayout(4, 390, 64, 10, 24);
+    // Tile 0 starts at baseOffsetX; center of tile 2 is at baseOffsetX + 2*74 + 32
+    const centerTile2 = layout.baseOffsetX + 2 * 74 + 32;
+    expect(computeUniformTileDropIndex(centerTile2, layout.baseOffsetX, 0, 64, 10, 4)).toBe(2);
+    expect(computeUniformTileDropIndex(-50, layout.baseOffsetX, 0, 64, 10, 4)).toBe(0);
+    expect(computeUniformTileDropIndex(900, layout.baseOffsetX, 0, 64, 10, 4)).toBe(3);
+
+    // Dragging clip #0 to #2 -> tiles 1 & 2 shift left (-74px); tile 3 stays 0
+    expect(computeUniformTileShiftPx(0, 0, 2, 74)).toBe(0);
+    expect(computeUniformTileShiftPx(1, 0, 2, 74)).toBe(-74);
+    expect(computeUniformTileShiftPx(2, 0, 2, 74)).toBe(-74);
+    expect(computeUniformTileShiftPx(3, 0, 2, 74)).toBe(0);
+
+    // Dragging clip #3 to #1 -> tiles 1 & 2 shift right (+74px)
+    expect(computeUniformTileShiftPx(0, 3, 1, 74)).toBe(0);
+    expect(computeUniformTileShiftPx(1, 3, 1, 74)).toBe(74);
+    expect(computeUniformTileShiftPx(2, 3, 1, 74)).toBe(74);
+  });
+});
+
+describe('60fps Exact Frame Stepping & Motion Interpolation Alpha', () => {
+  it('selects strictly nearest frame for 59.94/60fps without +4ms bias and computes exact sub-frame alpha', () => {
+    // 60.000fps source frame alignment
+    expect(resolveDecodedFrameSelection(0, 16_667, 0, false)).toEqual({
+      useNextAsPrimary: false,
+      interpolatePair: false,
+      alpha: 0,
+    });
+    expect(resolveDecodedFrameSelection(0, 16_667, 16_667, false)).toEqual({
+      useNextAsPrimary: true,
+      interpolatePair: false,
+      alpha: 0,
+    });
+
+    // 59.94fps iPhone .MOV (ptsA=0, ptsB=16683) sampled on 60.000fps grid (target=16667): strictly picks frame B!
+    expect(resolveDecodedFrameSelection(0, 16_683, 16_667, false).useNextAsPrimary).toBe(true);
+
+    // Midpoint on 30fps->60fps or 0.5x slow-mo: alpha = 0.5, crisp source snaps at <=0.03 & >=0.97
+    const mid = resolveDecodedFrameSelection(0, 33_333, 16_667, true);
+    expect(mid.interpolatePair).toBe(true);
+    expect(mid.alpha).toBeCloseTo(0.5, 2);
+
+    const exactHit = resolveDecodedFrameSelection(0, 33_333, 400, true);
+    expect(exactHit.interpolatePair).toBe(false);
+    expect(exactHit.useNextAsPrimary).toBe(false);
+
+    const nearNext = resolveDecodedFrameSelection(0, 33_333, 33_000, true);
+    expect(nearNext.interpolatePair).toBe(false);
+    expect(nearNext.useNextAsPrimary).toBe(true);
+  });
+
+  it('normalizes clip/export FrameInterpolationMode and resolves effective hierarchy cleanly', () => {
+    expect(resolveEffectiveFrameInterpolation('none', 'none')).toBe('none');
+    expect(resolveEffectiveFrameInterpolation('blend', 'none')).toBe('blend');
+    expect(resolveEffectiveFrameInterpolation('optical-flow', 'blend')).toBe('optical-flow');
+    expect(resolveEffectiveFrameInterpolation('none', 'optical-flow')).toBe('optical-flow');
+
+    const rawClip = makeClip('c1', 4);
+    rawClip.frameInterpolation = 'optical-flow';
+    const proj: Project = {
+      id: 'p_interp',
+      name: 'Interp',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [rawClip],
+      overlayClips: [],
+      adjustmentClips: [],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: {
+        resolution: '1080p',
+        fps: 60,
+        bitratePreset: 'high',
+        customBitrateMbps: 32,
+        frameInterpolation: 'blend',
+      },
+    };
+    const norm = normalizeProject(proj);
+    expect(norm.clips[0].frameInterpolation).toBe('optical-flow');
+    expect(norm.exportSettings.frameInterpolation).toBe('blend');
   });
 });

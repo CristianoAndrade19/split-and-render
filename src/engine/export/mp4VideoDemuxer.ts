@@ -28,9 +28,53 @@ export interface Mp4VideoTrackInfo {
   codedHeight: number;
   displayRotationDeg: 0 | 90 | 180 | 270;
   timescale: number;
+  avgFrameDurationUs: number;
   durationSec: number;
   samples: Mp4VideoSample[];
   keyframeIndices: number[]; // sorted sample indices where isKey === true
+}
+
+export interface DecodedFrameSelection {
+  useNextAsPrimary: boolean;
+  interpolatePair: boolean;
+  alpha: number;
+}
+
+export interface DecodedFramePair {
+  frameA: VideoFrame;
+  frameB: VideoFrame | null;
+  alpha: number;
+  sourcePtsUs: number;
+}
+
+/**
+ * Resolves exact frame selection between bracketed decoded frames `[ptsA, ptsB]`:
+ * - Without interpolation: picks the strictly nearest decoded PTS (zero +4ms bias so 60.000fps
+ *   renders 1:1 unique frames and 59.94fps stays phase-accurate).
+ * - With interpolation: computes sub-frame blend/optical-flow alpha in `(0.03, 0.97)`,
+ *   snapping to the crisp nearest source frame at boundaries (`<= 0.03` or `>= 0.97`).
+ */
+export function resolveDecodedFrameSelection(
+  ptsA: number,
+  ptsB: number | null,
+  targetUs: number,
+  wantInterpolation: boolean,
+): DecodedFrameSelection {
+  if (ptsB === null || ptsB <= ptsA) {
+    return { useNextAsPrimary: false, interpolatePair: false, alpha: 0 };
+  }
+  if (!wantInterpolation) {
+    const useNext = ptsB - targetUs < targetUs - ptsA;
+    return { useNextAsPrimary: useNext, interpolatePair: false, alpha: 0 };
+  }
+  const rawAlpha = Math.max(0, Math.min(1, (targetUs - ptsA) / (ptsB - ptsA)));
+  if (rawAlpha <= 0.03) {
+    return { useNextAsPrimary: false, interpolatePair: false, alpha: 0 };
+  }
+  if (rawAlpha >= 0.97) {
+    return { useNextAsPrimary: true, interpolatePair: false, alpha: 0 };
+  }
+  return { useNextAsPrimary: false, interpolatePair: true, alpha: rawAlpha };
 }
 
 function readFourCC(bytes: Uint8Array, offset: number): string {
@@ -436,6 +480,13 @@ export function parseMp4MoovVideoTrack(moovBuffer: ArrayBuffer): Mp4VideoTrackIn
       keyframeIndices.push(0);
     }
 
+    const durProbe = samples
+      .slice(0, Math.min(validCount, 30))
+      .map((s) => s.durationUs)
+      .sort((a, b) => a - b);
+    const avgFrameDurationUs =
+      durProbe.length > 0 ? durProbe[durProbe.length >> 1] : 16_667;
+
     return {
       codec: codecInfo.codec,
       description: codecInfo.description,
@@ -443,6 +494,7 @@ export function parseMp4MoovVideoTrack(moovBuffer: ArrayBuffer): Mp4VideoTrackIn
       codedHeight: codecInfo.codedHeight,
       displayRotationDeg,
       timescale,
+      avgFrameDurationUs,
       durationSec: maxEndUs / 1_000_000,
       samples,
       keyframeIndices,
@@ -666,19 +718,21 @@ export class Mp4HardwareVideoStepper {
     // Find latest keyframe whose PTS <= targetUs + 2ms (handles tiny float rounding on clip boundary)
     let lo = 0;
     let hi = keyframeIndices.length - 1;
-    let best = keyframeIndices[0] ?? 0;
+    let bestKeyPos = 0;
     while (lo <= hi) {
       const mid = (lo + hi) >>> 1;
       const sampleIdx = keyframeIndices[mid];
       if (samples[sampleIdx].ptsUs <= targetUs + 2000) {
-        best = sampleIdx;
+        bestKeyPos = mid;
         lo = mid + 1;
       } else {
         hi = mid - 1;
       }
     }
-    // Step back one GOP if the keyframe's PTS is slightly ahead of a preceding B-frame before targetUs
-    return best;
+    if (bestKeyPos > 0 && samples[keyframeIndices[bestKeyPos]].ptsUs > targetUs + 500) {
+      bestKeyPos--;
+    }
+    return keyframeIndices[bestKeyPos] ?? 0;
   }
 
   private resetToKeyframeFor(targetUs: number) {
@@ -712,9 +766,14 @@ export class Mp4HardwareVideoStepper {
   }
 
   /**
-   * Returns the exact hardware-decoded `VideoFrame` at `sourceTimeSec` (owned by this stepper — caller MUST NOT close it!).
+   * Returns a bracketed hardware-decoded `(frameA, frameB, alpha)` pair around `sourceTimeSec`
+   * using ZERO extra decoding (reuses `currentFrame` + already-buffered `frameQueue[0]`).
+   * Caller MUST NOT close either frame — ownership stays with this stepper.
    */
-  public async getFrameAt(sourceTimeSec: number): Promise<VideoFrame | null> {
+  public async getFramePairAt(
+    sourceTimeSec: number,
+    wantInterpolation: boolean,
+  ): Promise<DecodedFramePair | null> {
     if (this.decoderError || !this.decoder || this.decoder.state === 'closed') {
       this.resetToKeyframeFor(Math.max(0, Math.round(sourceTimeSec * 1_000_000)));
     }
@@ -722,15 +781,38 @@ export class Mp4HardwareVideoStepper {
     const { samples } = this.track;
     const targetUs = Math.max(0, Math.round(sourceTimeSec * 1_000_000));
 
-    // Check if currentFrame ALREADY covers targetUs cleanly (e.g. slow-motion holding a frame for 2 output ticks!)
+    // Fast path when currentFrame & queued next frame already bracket targetUs strictly!
     if (
       this.currentFrame &&
       this.currentPtsUs >= 0 &&
-      targetUs >= this.currentPtsUs - 2000 &&
+      targetUs >= this.currentPtsUs - 500 &&
       this.frameQueue.length > 0 &&
-      this.frameQueue[0].timestamp > targetUs + 4000
+      this.frameQueue[0].timestamp > targetUs + 500
     ) {
-      return this.currentFrame;
+      const nextF = this.frameQueue[0];
+      const sel = resolveDecodedFrameSelection(
+        this.currentPtsUs,
+        nextF.timestamp,
+        targetUs,
+        wantInterpolation,
+      );
+      if (sel.useNextAsPrimary) {
+        return { frameA: nextF, frameB: null, alpha: 0, sourcePtsUs: nextF.timestamp };
+      }
+      if (sel.interpolatePair) {
+        return {
+          frameA: this.currentFrame,
+          frameB: nextF,
+          alpha: sel.alpha,
+          sourcePtsUs: this.currentPtsUs,
+        };
+      }
+      return {
+        frameA: this.currentFrame,
+        frameB: null,
+        alpha: 0,
+        sourcePtsUs: this.currentPtsUs,
+      };
     }
 
     // Decide whether we need a keyframe seek (backward jump OR large forward jump > 1.5s)
@@ -747,10 +829,11 @@ export class Mp4HardwareVideoStepper {
     // so Chrome & iOS VideoToolbox hardware CVPixelBuffer pools NEVER stall waiting for frames to close!
     const REORDER_LOOKAHEAD_US = 85_000;
     const MAX_QUEUED_FUTURE_FRAMES = 4;
+    const frameStepUs = Math.max(12_000, this.track.avgFrameDurationUs || 16_667);
 
     const drainObsoleteFrames = () => {
-      // Immediately close & discard frames strictly before targetUs while keeping the latest frame <= targetUs + 4ms
-      while (this.frameQueue.length > 0 && this.frameQueue[0].timestamp <= targetUs + 4000) {
+      // Strictly keep latest decoded frame with PTS <= targetUs + 0.5ms (zero artificial +4ms bias!)
+      while (this.frameQueue.length > 0 && this.frameQueue[0].timestamp <= targetUs + 500) {
         const next = this.frameQueue.shift()!;
         if (this.currentFrame) {
           try {
@@ -779,12 +862,22 @@ export class Mp4HardwareVideoStepper {
           : this.currentPtsUs;
 
       const haveAnyFrame = Boolean(this.currentFrame || this.frameQueue.length > 0);
+      const hasCurrentCoveringTarget = Boolean(
+        this.currentFrame && this.currentPtsUs >= targetUs - frameStepUs * 1.15,
+      );
+      const hasFutureFrame =
+        this.frameQueue.length > 0 && this.frameQueue[0].timestamp >= targetUs;
+      const interpReady =
+        !wantInterpolation || this.frameQueue.length > 0 || this.nextSampleIdx >= samples.length;
       const reachedEofInput = this.nextSampleIdx >= samples.length;
+
       // Wait until frameQueue drains to 0 before calling decoder.flush() at EOF so we NEVER exceed
       // Chrome / iOS VideoToolbox's hardware VideoFrame buffer pool limit during flush!
       if (
         this.flushedEof ||
         (haveAnyFrame &&
+          (hasCurrentCoveringTarget || hasFutureFrame) &&
+          interpReady &&
           (lastQueuedTs >= targetUs + REORDER_LOOKAHEAD_US ||
             this.frameQueue.length >= MAX_QUEUED_FUTURE_FRAMES ||
             (reachedEofInput && this.frameQueue.length > 0)))
@@ -829,8 +922,17 @@ export class Mp4HardwareVideoStepper {
         await this.waitForNextOutput(seqBefore);
         if (this.outputSeq === seqBefore) {
           consecutiveIdleWaits++;
-          if (haveAnyFrame && consecutiveIdleWaits >= 3) break;
-          if (consecutiveIdleWaits >= 40) break;
+          const decoderIdle = this.decoder.decodeQueueSize === 0;
+          if (
+            haveAnyFrame &&
+            (hasCurrentCoveringTarget || hasFutureFrame) &&
+            interpReady &&
+            decoderIdle &&
+            consecutiveIdleWaits >= 4
+          ) {
+            break;
+          }
+          if (consecutiveIdleWaits >= 60) break;
         } else {
           consecutiveIdleWaits = 0;
         }
@@ -847,7 +949,45 @@ export class Mp4HardwareVideoStepper {
       this.currentPtsUs = first.timestamp;
     }
 
-    return this.currentFrame;
+    if (!this.currentFrame) return null;
+
+    const nextQueued = this.frameQueue[0] ?? null;
+    const sel = resolveDecodedFrameSelection(
+      this.currentPtsUs,
+      nextQueued ? nextQueued.timestamp : null,
+      targetUs,
+      wantInterpolation,
+    );
+    if (sel.useNextAsPrimary && nextQueued) {
+      return {
+        frameA: nextQueued,
+        frameB: null,
+        alpha: 0,
+        sourcePtsUs: nextQueued.timestamp,
+      };
+    }
+    if (sel.interpolatePair && nextQueued) {
+      return {
+        frameA: this.currentFrame,
+        frameB: nextQueued,
+        alpha: sel.alpha,
+        sourcePtsUs: this.currentPtsUs,
+      };
+    }
+    return {
+      frameA: this.currentFrame,
+      frameB: null,
+      alpha: 0,
+      sourcePtsUs: this.currentPtsUs,
+    };
+  }
+
+  /**
+   * Returns the exact hardware-decoded `VideoFrame` at `sourceTimeSec` (owned by this stepper — caller MUST NOT close it!).
+   */
+  public async getFrameAt(sourceTimeSec: number): Promise<VideoFrame | null> {
+    const pair = await this.getFramePairAt(sourceTimeSec, false);
+    return pair ? pair.frameA : null;
   }
 
   public dispose() {

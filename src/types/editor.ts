@@ -352,6 +352,8 @@ export interface MediaReferenceMeta {
   thumbnail?: string;
 }
 
+export type FrameInterpolationMode = 'none' | 'blend' | 'optical-flow';
+
 export interface TimelineClip {
   id: string;
   mediaId: string;
@@ -362,6 +364,7 @@ export interface TimelineClip {
   timelineStart: number;
   speed: number;
   speedRamp: SpeedRampConfig;
+  frameInterpolation?: FrameInterpolationMode;
   reversed: boolean;
   isFreezeFrame: boolean;
   volume: number; // 0..2 (1 = 100%)
@@ -389,6 +392,7 @@ export interface ExportSettings {
   fps: ExportFps;
   bitratePreset: ExportBitratePreset;
   customBitrateMbps: number;
+  frameInterpolation?: FrameInterpolationMode;
 }
 
 export interface Project {

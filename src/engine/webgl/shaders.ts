@@ -94,7 +94,12 @@ in vec2 v_maskUv;
 out vec4 outColor;
 
 uniform sampler2D u_videoTex;
+uniform sampler2D u_videoTexNext;
 uniform sampler2D u_curvesLut;
+
+uniform int u_interpMode; // 0=off, 1=blend, 2=optical-flow
+uniform float u_interpAlpha;
+uniform vec2 u_srcTexelSize;
 
 uniform int u_bypassAdjust;
 uniform int u_hasCurves;
@@ -207,8 +212,84 @@ vec3 wheelOffsetRgb(vec2 xy) {
   return (dir - avg) * mag;
 }
 
+const vec2 FLOW_DIRS[8] = vec2[8](
+  vec2( 1.0,  0.0),
+  vec2(-1.0,  0.0),
+  vec2( 0.0,  1.0),
+  vec2( 0.0, -1.0),
+  vec2( 0.7071,  0.7071),
+  vec2(-0.7071,  0.7071),
+  vec2( 0.7071, -0.7071),
+  vec2(-0.7071, -0.7071)
+);
+
+float interpRgbDiff(vec3 a, vec3 b) {
+  return dot(abs(a - b), vec3(0.299, 0.587, 0.114));
+}
+
+float evalFlowCost(vec2 uv, float a, vec2 v, vec2 texel) {
+  vec2 p1A = clamp(uv - a * v, vec2(0.001), vec2(0.999));
+  vec2 p1B = clamp(uv + (1.0 - a) * v, vec2(0.001), vec2(0.999));
+  float d1 = interpRgbDiff(texture(u_videoTex, p1A).rgb, texture(u_videoTexNext, p1B).rgb);
+
+  vec2 off = texel * 2.0;
+  vec2 p2A = clamp(uv + off - a * v, vec2(0.001), vec2(0.999));
+  vec2 p2B = clamp(uv + off + (1.0 - a) * v, vec2(0.001), vec2(0.999));
+  float d2 = interpRgbDiff(texture(u_videoTex, p2A).rgb, texture(u_videoTexNext, p2B).rgb);
+
+  float lenNorm = length(v / max(texel * 16.0, vec2(1e-4)));
+  return (d1 + d2) * 0.5 + 0.003 * lenNorm;
+}
+
+vec4 sampleInterpolatedFrame(vec2 uv) {
+  vec4 cA0 = texture(u_videoTex, uv);
+  if (u_interpMode == 0) {
+    return cA0;
+  }
+  float a = clamp(u_interpAlpha, 0.0, 1.0);
+  vec4 cB0 = texture(u_videoTexNext, uv);
+  vec3 blended = mix(cA0.rgb, cB0.rgb, a);
+  if (u_interpMode == 1) {
+    return vec4(blended, 1.0);
+  }
+
+  float baseCost = interpRgbDiff(cA0.rgb, cB0.rgb);
+  if (baseCost < 0.008) {
+    return vec4(blended, 1.0);
+  }
+
+  vec2 texel = max(u_srcTexelSize, vec2(1e-5));
+  vec2 bestV = vec2(0.0);
+  float bestCost = baseCost + 0.004;
+
+  float radii[4] = float[4](10.0, 5.0, 2.5, 1.25);
+  for (int lvl = 0; lvl < 4; lvl++) {
+    vec2 stepUv = texel * radii[lvl];
+    vec2 nextBestV = bestV;
+    int dirCount = lvl >= 1 ? 8 : 4;
+    for (int k = 0; k < 8; k++) {
+      if (k >= dirCount) break;
+      vec2 cand = bestV + FLOW_DIRS[k] * stepUv;
+      float cost = evalFlowCost(uv, a, cand, texel);
+      if (cost < bestCost) {
+        bestCost = cost;
+        nextBestV = cand;
+      }
+    }
+    bestV = nextBestV;
+  }
+
+  vec3 warpA = texture(u_videoTex, clamp(uv - a * bestV, vec2(0.001), vec2(0.999))).rgb;
+  vec3 warpB = texture(u_videoTexNext, clamp(uv + (1.0 - a) * bestV, vec2(0.001), vec2(0.999))).rgb;
+  float matchErr = interpRgbDiff(warpA, warpB);
+  float lowE = baseCost * 0.25;
+  float highE = max(lowE + 0.004, baseCost * 1.05);
+  float conf = 1.0 - smoothstep(lowE, highE, matchErr);
+  return vec4(mix(blended, mix(warpA, warpB, a), conf), 1.0);
+}
+
 void main() {
-  vec4 src = texture(u_videoTex, v_uv);
+  vec4 src = sampleInterpolatedFrame(v_uv);
   if (u_bypassAdjust == 1) {
     outColor = src;
     return;

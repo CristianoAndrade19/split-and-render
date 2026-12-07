@@ -56,6 +56,7 @@ import type {
   ClipTransition,
   EffectPresetId,
   ExportSettings,
+  FrameInterpolationMode,
   MaskConfig,
   MediaAsset,
   MediaReferenceMeta,
@@ -99,6 +100,7 @@ function createEmptyProject(name: string): Project {
       fps: 60,
       bitratePreset: 'high',
       customBitrateMbps: 32,
+      frameInterpolation: 'none',
     },
     mediaCatalog: {},
   };
@@ -218,6 +220,8 @@ interface EditorState {
   deleteClipKeyframe: (clipId: string, kfId: string) => void;
   setClipSpeed: (clipId: string, speed: number, commit?: boolean) => void;
   updateClipSpeedRamp: (clipId: string, patch: Partial<SpeedRampConfig>, commit?: boolean) => void;
+  setClipFrameInterpolation: (clipId: string, mode: FrameInterpolationMode) => void;
+  applyFrameInterpolationToAllClips: (mode: FrameInterpolationMode) => void;
   toggleClipReversed: (clipId: string) => void;
   insertFreezeFrameAt: (
     playheadSec: number,
@@ -593,6 +597,7 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
     timelineStart: 0,
     speed: 1,
     speedRamp: createDefaultSpeedRamp(),
+    frameInterpolation: 'none',
     reversed: false,
     isFreezeFrame: asset.kind === 'image',
     volume: 1,
@@ -1643,6 +1648,46 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const updated: Project = { ...project, clips: nextClips };
       set(replaceActiveProject(state, updated, commit ? project : undefined));
       scheduleAutoSave(updated, set);
+    },
+
+    setClipFrameInterpolation: (clipId, mode) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId ? { ...c, frameInterpolation: mode } : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        mode === 'optical-flow'
+          ? 'Fluxo óptico ativado no clipe'
+          : mode === 'blend'
+            ? 'Mesclar quadros ativado no clipe'
+            : 'Fluidez desativada no clipe',
+      );
+    },
+
+    applyFrameInterpolationToAllClips: (mode) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || project.clips.length === 0) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => ({ ...c, frameInterpolation: mode })),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        mode === 'optical-flow'
+          ? 'Fluxo óptico aplicado a todos os clipes'
+          : mode === 'blend'
+            ? 'Mesclagem aplicada a todos os clipes'
+            : 'Fluidez desativada em todos os clipes',
+      );
     },
 
     toggleClipReversed: (clipId) => {
