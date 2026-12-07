@@ -139,11 +139,11 @@ export function computePrerollStageTime(
     return { stageTime: Math.max(0.001, targetStart), prerollWindowSec: 0, hasLongLead: false };
   }
   const rate = Math.max(0.25, Math.min(4, nextSpeed || 1));
-  const desiredLead = 0.45 * rate;
-  if (targetStart >= desiredLead + 0.05) {
+  const desiredLead = 0.75 * rate;
+  if (targetStart >= 0.8 * rate) {
     return {
       stageTime: Math.max(0.001, targetStart - desiredLead),
-      prerollWindowSec: 0.55,
+      prerollWindowSec: 0.9,
       hasLongLead: true,
     };
   }
@@ -151,7 +151,7 @@ export function computePrerollStageTime(
     const shortLead = Math.min(desiredLead, targetStart * 0.85);
     return {
       stageTime: Math.max(0.001, targetStart - shortLead),
-      prerollWindowSec: Math.min(0.5, shortLead / rate + 0.08),
+      prerollWindowSec: Math.min(0.85, shortLead / rate + 0.12),
       hasLongLead: true,
     };
   }
@@ -253,21 +253,46 @@ export function canUseDirectHardwareVideo(opts: {
 
   if (hasActiveTransition || hasActiveOverlays) return false;
   if (project.canvasBackground?.mode === 'blur') return false;
+
+  // During active live playback: ALWAYS stay on the zero-copy native hardware <video> layer for all
+  // color, lighting, detail & preset effects (never drop to slow WebGL2 GPU readback during playback!),
+  // EXCEPT cutout masks which truly punch alpha holes.
+  if (isPlaying) {
+    if (mask && mask.type !== 'none' && mask.mode === 'cutout') return false;
+    return true;
+  }
+
   if (bypassAdjustments) return true;
   if (hasWebGlOnlyAdjustments(adjustments, effectPreset, mask)) return false;
 
   // While paused with color adjustments or edge crop active, show 100% pixel-exact WebGL2;
-  // while playing live, fly at locked 60fps on native hardware <video> with GPU CSS filter + vignette + clip-path!
+  // while playing live, fly at locked 60fps on native hardware <video> with GPU CSS filter + pure-alpha color overlay!
   const hasEdgeCrop =
     clip.crop &&
     (clip.crop.left > 0.001 ||
       clip.crop.right > 0.001 ||
       clip.crop.top > 0.001 ||
       clip.crop.bottom > 0.001);
-  if (!isPlaying && (hasAnyAdjustment(adjustments) || hasEdgeCrop || clip.rotation === 90 || clip.rotation === 270)) {
+  if (hasAnyAdjustment(adjustments) || hasEdgeCrop || clip.rotation === 90 || clip.rotation === 270) {
     return false;
   }
   return true;
+}
+
+function sampleCurveAt(points: { x: number; y: number }[] | undefined, x: number): number {
+  if (!points || points.length === 0) return x;
+  const sorted = [...points].sort((a, b) => a.x - b.x);
+  if (x <= sorted[0].x) return sorted[0].y;
+  if (x >= sorted[sorted.length - 1].x) return sorted[sorted.length - 1].y;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const p0 = sorted[i];
+    const p1 = sorted[i + 1];
+    if (x >= p0.x && x <= p1.x) {
+      const span = Math.max(0.0001, p1.x - p0.x);
+      return p0.y + ((x - p0.x) / span) * (p1.y - p0.y);
+    }
+  }
+  return x;
 }
 
 export function buildDirectHardwareCssFilter(
@@ -275,20 +300,79 @@ export function buildDirectHardwareCssFilter(
   bypass: boolean,
   blurAmount = 0,
   effectPreset: EffectPresetId = 'none',
+  opts?: { lightMode?: boolean; allowBlur?: boolean },
 ): string {
+  if (opts?.lightMode) {
+    return 'none';
+  }
   const parts: string[] = [];
   if (!bypass) {
-    // Combine exposure, brightness, brilliance, highlights & shadows into smooth GPU brightness/contrast
+    let curveLumaShift = 0;
+    let curveContrastShift = 0;
+    if (isCurvesModified(adj.curves)) {
+      const y25 = sampleCurveAt(adj.curves.master, 0.25);
+      const y50 = sampleCurveAt(adj.curves.master, 0.5);
+      const y75 = sampleCurveAt(adj.curves.master, 0.75);
+      curveLumaShift = (y50 - 0.5) * 1.15;
+      curveContrastShift = ((y75 - y25) - 0.5) * 1.1;
+    }
+
+    const cw = adj.colorWheels;
+    const wheelLumaShift =
+      (cw.global.luma * 0.45 +
+        cw.midtones.luma * 0.25 +
+        cw.highlights.luma * 0.15 +
+        cw.shadows.luma * 0.15) /
+      90;
+
+    let hslSatSum = 0;
+    let hslLumSum = 0;
+    for (let i = 0; i < HSL_CHANNELS.length; i++) {
+      const ch = adj.hsl[HSL_CHANNELS[i].key];
+      hslSatSum += ch.saturation;
+      hslLumSum += ch.luminance;
+    }
+    const hslSatAvg = hslSatSum / HSL_CHANNELS.length;
+    const hslLumShift = hslLumSum / (HSL_CHANNELS.length * 160);
+
+    let presetBright = 0;
+    let presetContrast = 0;
+    let presetSat = 0;
+    if (effectPreset === 'cinema-glow') {
+      presetBright = 0.08;
+      presetContrast = 0.1;
+      presetSat = 0.12;
+    } else if (effectPreset === 'retro-vhs') {
+      presetContrast = 0.08;
+      presetSat = -0.15;
+    } else if (effectPreset === 'rgb-glitch') {
+      presetContrast = 0.12;
+      presetSat = 0.25;
+    } else if (effectPreset === 'blur-dream') {
+      presetBright = 0.05;
+    }
+
+    // Combine exposure, brightness, brilliance, highlights, shadows, curves, colorWheels & HSL into single hardware filter
     const lumShift =
       adj.brightness / 100 +
       adj.brilliance / 140 +
       adj.shadows / 180 +
-      adj.highlights / 220;
+      adj.highlights / 220 +
+      curveLumaShift +
+      wheelLumaShift +
+      hslLumShift +
+      presetBright;
     if (Math.abs(lumShift) > 0.002 || adj.exposure !== 0) {
       const b = Math.max(0.15, (1 + lumShift) * Math.pow(2, adj.exposure / 70));
       parts.push(`brightness(${b.toFixed(3)})`);
     }
-    const contrastNet = adj.contrast / 65 - adj.fade / 260;
+    const contrastNet =
+      adj.contrast / 65 -
+      adj.fade / 260 +
+      adj.clarity / 180 +
+      adj.sharpen / 280 +
+      curveContrastShift +
+      presetContrast;
     if (Math.abs(contrastNet) > 0.002) {
       const c = Math.max(0.2, 1 + contrastNet);
       parts.push(`contrast(${c.toFixed(3)})`);
@@ -296,18 +380,23 @@ export function buildDirectHardwareCssFilter(
     if (effectPreset === 'noir-grain') {
       parts.push('grayscale(1)');
       parts.push('contrast(1.22)');
-    } else if (adj.saturation !== 0) {
-      const s = Math.max(0, 1 + adj.saturation / 50);
-      parts.push(`saturate(${s.toFixed(3)})`);
+    } else {
+      const netSat = 1 + adj.saturation / 50 + hslSatAvg / 85 + presetSat;
+      if (Math.abs(netSat - 1) > 0.01) {
+        parts.push(`saturate(${Math.max(0, netSat).toFixed(3)})`);
+      }
     }
-    if (adj.temp > 2) {
+    if (effectPreset === 'retro-vhs') {
+      parts.push('sepia(0.12)');
+    } else if (adj.temp > 2) {
       parts.push(`sepia(${Math.min(0.45, (adj.temp / 50) * 0.32).toFixed(3)})`);
     }
     if (Math.abs(adj.tint) > 2) {
       parts.push(`hue-rotate(${(-adj.tint * 0.35).toFixed(1)}deg)`);
     }
   }
-  const effBlur = Math.max(blurAmount, !bypass && effectPreset === 'blur-dream' ? 0.35 : 0);
+  const allowBlur = opts?.allowBlur !== false;
+  const effBlur = allowBlur ? Math.max(blurAmount, !bypass && effectPreset === 'blur-dream' ? 0.35 : 0) : 0;
   if (effBlur > 0.005) {
     parts.push(`blur(${(effBlur * 12).toFixed(1)}px)`);
   }
@@ -317,30 +406,121 @@ export function buildDirectHardwareCssFilter(
 export function buildDirectColorOverlayCss(
   adj: ClipAdjustments,
   bypass: boolean,
+  effectPreset: EffectPresetId = 'none',
+  lightMode = false,
 ): { background: string; mixBlendMode: string; opacity: number } {
   if (bypass) return { background: 'transparent', mixBlendMode: 'normal', opacity: 0 };
+
+  let rAcc = 0;
+  let gAcc = 0;
+  let bAcc = 0;
+  let weightAcc = 0;
+
   if (adj.temp < -2) {
-    return {
-      background: 'rgb(50, 145, 255)',
-      mixBlendMode: 'soft-light',
-      opacity: Math.min(0.42, (-adj.temp / 50) * 0.36),
-    };
+    const w = Math.min(0.32, (-adj.temp / 50) * 0.28);
+    rAcc += 50 * w;
+    gAcc += 145 * w;
+    bAcc += 255 * w;
+    weightAcc += w;
+  } else if (adj.temp > 2) {
+    const w = Math.min(0.28, (adj.temp / 50) * 0.24);
+    rAcc += 255 * w;
+    gAcc += 165 * w;
+    bAcc += 65 * w;
+    weightAcc += w;
   }
-  if (adj.temp > 2) {
-    return {
-      background: 'rgb(255, 165, 65)',
-      mixBlendMode: 'soft-light',
-      opacity: Math.min(0.35, (adj.temp / 50) * 0.28),
-    };
+
+  if (adj.tint < -2) {
+    const w = Math.min(0.22, (-adj.tint / 50) * 0.18);
+    rAcc += 70 * w;
+    gAcc += 225 * w;
+    bAcc += 140 * w;
+    weightAcc += w;
+  } else if (adj.tint > 2) {
+    const w = Math.min(0.22, (adj.tint / 50) * 0.18);
+    rAcc += 225 * w;
+    gAcc += 85 * w;
+    bAcc += 185 * w;
+    weightAcc += w;
   }
+
   if (adj.fade > 2) {
-    return {
-      background: 'rgb(36, 38, 44)',
-      mixBlendMode: 'lighten',
-      opacity: Math.min(0.45, (adj.fade / 100) * 0.42),
-    };
+    const w = Math.min(0.36, (adj.fade / 100) * 0.34);
+    rAcc += 42 * w;
+    gAcc += 44 * w;
+    bAcc += 52 * w;
+    weightAcc += w;
   }
-  return { background: 'transparent', mixBlendMode: 'normal', opacity: 0 };
+
+  const cw = adj.colorWheels;
+  const wheelX = (cw.global.x + cw.midtones.x + cw.highlights.x * 0.6 + cw.shadows.x * 0.6) / 2.2;
+  const wheelY = (cw.global.y + cw.midtones.y + cw.highlights.y * 0.6 + cw.shadows.y * 0.6) / 2.2;
+  const wheelMag = Math.hypot(wheelX, wheelY);
+  if (wheelMag > 0.03) {
+    const w = Math.min(0.26, wheelMag * 0.24);
+    const angle = Math.atan2(wheelY, wheelX);
+    const r = Math.round(128 + 127 * Math.cos(angle));
+    const g = Math.round(128 + 127 * Math.cos(angle - 2.0943951));
+    const b = Math.round(128 + 127 * Math.cos(angle - 4.1887902));
+    rAcc += r * w;
+    gAcc += g * w;
+    bAcc += b * w;
+    weightAcc += w;
+  }
+
+  if (isCurvesModified(adj.curves)) {
+    const rDelta = sampleCurveAt(adj.curves.red, 0.5) - 0.5;
+    const gDelta = sampleCurveAt(adj.curves.green, 0.5) - 0.5;
+    const bDelta = sampleCurveAt(adj.curves.blue, 0.5) - 0.5;
+    const maxDelta = Math.max(Math.abs(rDelta), Math.abs(gDelta), Math.abs(bDelta));
+    if (maxDelta > 0.02) {
+      const w = Math.min(0.24, maxDelta * 0.55);
+      rAcc += Math.max(0, Math.min(255, Math.round(128 + rDelta * 255))) * w;
+      gAcc += Math.max(0, Math.min(255, Math.round(128 + gDelta * 255))) * w;
+      bAcc += Math.max(0, Math.min(255, Math.round(128 + bDelta * 255))) * w;
+      weightAcc += w;
+    }
+  }
+
+  if (effectPreset === 'cinema-glow') {
+    const w = 0.14;
+    rAcc += 255 * w;
+    gAcc += 196 * w;
+    bAcc += 110 * w;
+    weightAcc += w;
+  } else if (effectPreset === 'retro-vhs') {
+    const w = 0.14;
+    rAcc += 190 * w;
+    gAcc += 110 * w;
+    bAcc += 215 * w;
+    weightAcc += w;
+  }
+
+  if (lightMode) {
+    const lShift = adj.brightness / 100 + adj.exposure / 90 + adj.brilliance / 150;
+    if (lShift > 0.03) {
+      const w = Math.min(0.28, lShift * 0.35);
+      rAcc += 255 * w;
+      gAcc += 255 * w;
+      bAcc += 255 * w;
+      weightAcc += w;
+    } else if (lShift < -0.03) {
+      const w = Math.min(0.36, -lShift * 0.45);
+      weightAcc += w;
+    }
+  }
+
+  if (weightAcc <= 0.002) {
+    return { background: 'transparent', mixBlendMode: 'normal', opacity: 0 };
+  }
+  const r = Math.max(0, Math.min(255, Math.round(rAcc / weightAcc)));
+  const g = Math.max(0, Math.min(255, Math.round(gAcc / weightAcc)));
+  const b = Math.max(0, Math.min(255, Math.round(bAcc / weightAcc)));
+  return {
+    background: `rgb(${r}, ${g}, ${b})`,
+    mixBlendMode: 'normal',
+    opacity: Math.min(0.48, weightAcc),
+  };
 }
 
 export function buildDirectVignetteCss(
@@ -381,8 +561,17 @@ export class PlaybackController {
   private duckingGainCache = new Map<string, Float32Array | null>();
   private lastSpeechSig = '';
 
-  // Live Web Audio Varispeed Engine (exact continuous pitch curves on Speed Ramps, <0.5x slow-mo, & reverse!)
+  // Live Web Audio Varispeed Engine + Dual-Deck GainNode Mixer (0ms unmute switching on iOS!)
   private liveAudioCtx: AudioContext | null = null;
+  private videoSourceA: MediaElementAudioSourceNode | null = null;
+  private videoGainA: GainNode | null = null;
+  private videoSourceB: MediaElementAudioSourceNode | null = null;
+  private videoGainB: GainNode | null = null;
+  private useWebAudioDeckMix = false;
+  private cutClockOffsetSec = 0;
+  private pendingPauseVideo: HTMLVideoElement | null = null;
+  private pendingPauseDeadline = 0;
+  private visibilityHandler: (() => void) | null = null;
   private decodedVideoAudio = new Map<string, AudioBuffer | null>();
   private decodingVideoAudio = new Set<string>();
   private varispeedBufferCache = new Map<string, AudioBuffer>();
@@ -409,6 +598,10 @@ export class PlaybackController {
   private turboMode = false;
   private avgWebGlMs = 4;
   private lastWebGlDrawPerf = 0;
+  private avgLiveRafMs = 16.6;
+  private slowFilterFrameStreak = 0;
+  private autoLightFilterMode = false;
+  private lastFilterWatchPerf = 0;
   private lastDirectStyleSig = '';
   private modeListeners = new Set<(mode: 'hardware' | 'webgl', turbo: boolean) => void>();
 
@@ -531,6 +724,9 @@ export class PlaybackController {
   public setTurboMode(enabled: boolean) {
     if (this.turboMode === enabled) return;
     this.turboMode = enabled;
+    this.autoLightFilterMode = false;
+    this.slowFilterFrameStreak = 0;
+    this.avgLiveRafMs = 16.6;
     this.visualDirty = true;
     this.lastDirectStyleSig = '';
     for (const cb of this.modeListeners) cb(this.renderMode, this.turboMode);
@@ -660,6 +856,7 @@ export class PlaybackController {
   }
 
   public updateScene(project: Project | null, mediaMap: Record<string, MediaAsset>) {
+    const switchedProject = project?.id !== this.project?.id;
     this.project = project;
     this.mediaMap = mediaMap;
     this.visualDirty = true;
@@ -667,6 +864,11 @@ export class PlaybackController {
     this.lastPreloadedForClipId = null;
     this.preloadedTargetClipId = null;
     this.prerollingClipId = null;
+    if (switchedProject) {
+      this.autoLightFilterMode = false;
+      this.slowFilterFrameStreak = 0;
+      this.avgLiveRafMs = 16.6;
+    }
     if (!project) {
       this.pause();
       this.renderer?.clearBlack();
@@ -829,6 +1031,88 @@ export class PlaybackController {
       return this.liveAudioCtx;
     } catch {
       return null;
+    }
+  }
+
+  private ensureWebAudioDeckGraph(): boolean {
+    configurePlaybackAudioSession();
+    const ctx = this.ensureLiveAudioCtx();
+    if (!ctx || typeof ctx.createMediaElementSource !== 'function') return false;
+
+    if (this.useWebAudioDeckMix) {
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return true;
+    }
+
+    try {
+      if (!this.videoSourceA) {
+        this.videoSourceA = ctx.createMediaElementSource(this.videoA);
+        this.videoGainA = ctx.createGain();
+        this.videoGainA.gain.setValueAtTime(1, ctx.currentTime);
+        this.videoSourceA.connect(this.videoGainA);
+        this.videoGainA.connect(ctx.destination);
+      }
+      if (!this.videoSourceB) {
+        this.videoSourceB = ctx.createMediaElementSource(this.videoB);
+        this.videoGainB = ctx.createGain();
+        this.videoGainB.gain.setValueAtTime(0, ctx.currentTime);
+        this.videoSourceB.connect(this.videoGainB);
+        this.videoGainB.connect(ctx.destination);
+      }
+      this.videoA.muted = false;
+      this.videoB.muted = false;
+      this.videoA.volume = 1;
+      this.videoB.volume = 1;
+      this.useWebAudioDeckMix = true;
+
+      if (!this.visibilityHandler && typeof document !== 'undefined') {
+        this.visibilityHandler = () => {
+          if (document.visibilityState === 'visible') {
+            this.liveAudioCtx?.resume().catch(() => {});
+          }
+        };
+        document.addEventListener('visibilitychange', this.visibilityHandler);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private setSlotDeckAudio(slot: 'A' | 'B', gainValue: number, shouldMute: boolean) {
+    const video = slot === 'A' ? this.videoA : this.videoB;
+    const gain = slot === 'A' ? this.videoGainA : this.videoGainB;
+    if (this.useWebAudioDeckMix && this.liveAudioCtx && gain) {
+      if (video.muted) video.muted = false;
+      const target = shouldMute ? 0 : Math.max(0, Math.min(2, gainValue));
+      gain.gain.setTargetAtTime(target, this.liveAudioCtx.currentTime, 0.004);
+      return;
+    }
+    if (IS_APPLE_MOBILE) {
+      if (video.muted !== shouldMute) video.muted = shouldMute;
+    } else if (shouldMute) {
+      if (!video.muted && this.prerollingClipId === null) video.muted = true;
+      if (video.volume > 0.001) video.volume = 0;
+    } else {
+      if (video.muted) video.muted = false;
+      const clamped = Math.max(0, Math.min(1, gainValue));
+      if (Math.abs(video.volume - clamped) > 0.008) video.volume = clamped;
+    }
+  }
+
+  private flushPendingPauseVideo(force = false) {
+    if (!this.pendingPauseVideo) return;
+    const active = this.getActiveVideo();
+    if (force || active.readyState >= 2 || performance.now() >= this.pendingPauseDeadline) {
+      try {
+        this.pendingPauseVideo.pause();
+      } catch {
+        // ignore
+      }
+      this.pendingPauseVideo = null;
+      this.pendingPauseDeadline = 0;
     }
   }
 
@@ -1113,9 +1397,11 @@ export class PlaybackController {
     }
 
     // Keep standby completely silent until the exact cut millisecond:
-    // - On Desktop/Android: volume = 0 with muted = false avoids ANY audio-session rebuild on cut!
-    // - On iOS (read-only volume): muted = true during pre-roll (already whitelisted unmuted on Play tap).
-    if (IS_APPLE_MOBILE) {
+    // - With Dual-Deck Web Audio Graph: gain transitions to 0 via GainNode while video.muted stays false (0ms CoreAudio handover!)
+    // - Fallback without Graph: volume = 0 on Desktop/Android or muted = true on iOS
+    if (this.useWebAudioDeckMix) {
+      this.setSlotDeckAudio(standbySlot, 0, true);
+    } else if (IS_APPLE_MOBILE) {
       if (!standbyVideo.muted) standbyVideo.muted = true;
     } else {
       if (standbyVideo.muted) standbyVideo.muted = false;
@@ -1125,7 +1411,7 @@ export class PlaybackController {
     if (this.prerollingClipId === nextClip.id && !standbyVideo.paused) return;
 
     this.prerollingClipId = nextClip.id;
-    this.safePlayVideo(standbySlot, standbyVideo, true);
+    this.safePlayVideo(standbySlot, standbyVideo, !this.useWebAudioDeckMix);
   }
 
   /**
@@ -1138,7 +1424,13 @@ export class PlaybackController {
     if (alreadyUnlocked) return;
     const standbyVideo = this.getStandbyVideo();
     if (!standbyVideo.src) return;
-    standbyVideo.muted = true;
+    const prevStageTime = standbyVideo.currentTime;
+    if (this.useWebAudioDeckMix) {
+      standbyVideo.muted = false;
+      this.setSlotDeckAudio(standbySlot, 0, true);
+    } else {
+      standbyVideo.muted = true;
+    }
     const p = standbyVideo.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
@@ -1148,9 +1440,15 @@ export class PlaybackController {
           standbyVideo.pause();
           // Whitelist unmuted audio permission on standbyVideo for future cuts on iOS Safari!
           standbyVideo.muted = false;
-          if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
-          // Re-align standbyVideo to exact stageTime after the brief gesture unlock
-          this.lastPreloadedForClipId = null;
+          if (this.useWebAudioDeckMix) {
+            this.setSlotDeckAudio(standbySlot, 0, true);
+          } else if (!IS_APPLE_MOBILE) {
+            standbyVideo.volume = 0;
+          }
+          // Only re-align standbyVideo if brief gesture unlock drifted past 0.25s from stageTime
+          if (Math.abs(standbyVideo.currentTime - prevStageTime) > 0.25) {
+            this.lastPreloadedForClipId = null;
+          }
         }
       }).catch(() => {});
     }
@@ -1165,9 +1463,12 @@ export class PlaybackController {
     }
 
     configurePlaybackAudioSession();
+    this.ensureWebAudioDeckGraph();
     this.isPlaying = true;
     this.visualDirty = true;
     this.prerollingClipId = null;
+    this.cutClockOffsetSec = 0;
+    this.flushPendingPauseVideo(true);
     this.renderer?.setLivePlaying(true);
     this.lastPerfNow = performance.now();
     // Unlock Web Audio inside user gesture (required on iOS Safari) & kick off varispeed audio decode if needed
@@ -1176,6 +1477,10 @@ export class PlaybackController {
       this.prewarmVarispeedAudioIfNeeded(this.project);
     }
     this.syncActiveClipForPlayback(true);
+    if (this.useWebAudioDeckMix) {
+      const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
+      this.setSlotDeckAudio(standbySlot, 0, true);
+    }
     this.unlockStandbySlotInUserGesture();
     this.syncOverlayVideosPlayback(true);
     this.syncExternalAudioClips(true);
@@ -1189,6 +1494,8 @@ export class PlaybackController {
     if (!this.isPlaying && this.rafId === null) return;
     this.isPlaying = false;
     this.prerollingClipId = null;
+    this.cutClockOffsetSec = 0;
+    this.flushPendingPauseVideo(true);
     this.renderer?.setLivePlaying(false);
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -1219,6 +1526,8 @@ export class PlaybackController {
     this.prerollingClipId = null;
     this.preloadedTargetClipId = null;
     this.lastPreloadedForClipId = null;
+    this.cutClockOffsetSec = 0;
+    this.flushPendingPauseVideo(true);
     const standby = this.getStandbyVideo();
     if (!standby.paused) standby.pause();
     this.visualDirty = true;
@@ -1446,10 +1755,17 @@ export class PlaybackController {
           this.ensureSlotMedia(this.activeSlot, clip.mediaId);
         }
 
-        // Pause outgoing video AFTER flipping activeSlot so new slot takes over with zero gap
+        // Cut outgoing video audio immediately (0ms GainNode mute), defer .pause() until incoming slot is readyState >= 2!
         if (this.activeSlot !== prevSlot) {
-          prevVideo.muted = true;
-          prevVideo.pause();
+          this.setSlotDeckAudio(prevSlot, 0, true);
+          const incomingReady = this.getActiveVideo().readyState >= 2;
+          if (incomingReady) {
+            prevVideo.pause();
+          } else {
+            this.flushPendingPauseVideo(true);
+            this.pendingPauseVideo = prevVideo;
+            this.pendingPauseDeadline = performance.now() + 140;
+          }
         }
 
         this.currentClipId = clip.id;
@@ -1463,11 +1779,9 @@ export class PlaybackController {
       this.ensureSlotMedia(this.activeSlot, clip.mediaId);
     }
 
-    // Defer background standby seek/load by ~220ms after a fresh cut so iOS VideoToolbox dedicates 100%
-    // of hardware decode bandwidth to the cut frame (on initial Play tap `forceSeek=true`, preload immediately
-    // so `unlockStandbySlotInUserGesture()` can unlock standbyVideo inside the user's tap gesture!).
+    // Start preloading next non-contiguous jump almost immediately after a cut (~60ms settle window)
     const clipDur = getClipDuration(clip);
-    const settleDelay = Math.min(0.22, clipDur * 0.25);
+    const settleDelay = Math.min(0.06, clipDur * 0.15);
     if (forceSeek || (!switchedClip && localTime >= settleDelay)) {
       this.preloadNextClip(index, clip.id);
     }
@@ -1489,7 +1803,7 @@ export class PlaybackController {
     // Reversed clips cannot use negative playbackRate in HTML5; step smoothly via seeking while Web Audio plays reversed audio!
     if (clip.reversed) {
       if (!video.paused) video.pause();
-      if (!video.muted) video.muted = true;
+      this.setSlotDeckAudio(this.activeSlot, 0, true);
       const now = performance.now();
       if (
         video.readyState >= 1 &&
@@ -1517,25 +1831,18 @@ export class PlaybackController {
     }
 
     const muteVideoEl = shouldMute || drivenByWebAudio;
-    if (video.muted !== muteVideoEl) {
-      video.muted = muteVideoEl;
-    }
-    if (!muteVideoEl) {
-      const clampedElVol = Math.max(0, Math.min(1, targetVol));
-      if (Math.abs(video.volume - clampedElVol) > 0.008) {
-        video.volume = clampedElVol;
-      }
-    }
+    this.setSlotDeckAudio(this.activeSlot, targetVol, muteVideoEl);
 
     // Keep video synced without triggering expensive 4K GOP-flush seeks on already-aligned/prerolled cuts!
-    const maxSafeTol = Math.max(0.1, clipDur * 0.42 * targetRate);
+    const maxSafeTol = Math.max(0.18, clipDur * 0.45 * targetRate);
     const isRollingPreroll = wasPrerolledHit && !video.paused && video.readyState >= 2;
     const seekTolerance = isRollingPreroll
-      ? Math.min(0.45, maxSafeTol)
+      ? Math.min(0.65, maxSafeTol)
       : wasPrerolledHit
-        ? Math.min(0.28, maxSafeTol)
+        ? Math.min(0.32, maxSafeTol)
         : 0.12;
     const driftLimit = clip.speedRamp?.enabled ? 0.22 : seekTolerance;
+    let didSeekOnCut = false;
     if (
       !wasSeamlessContiguous &&
       video.readyState >= 1 &&
@@ -1545,6 +1852,7 @@ export class PlaybackController {
         (clip.speedRamp?.enabled && Math.abs(video.currentTime - sourceTime) > driftLimit))
     ) {
       if (Math.abs(video.currentTime - sourceTime) > seekTolerance) {
+        didSeekOnCut = true;
         try {
           video.currentTime = sourceTime;
         } catch {
@@ -1553,8 +1861,14 @@ export class PlaybackController {
       }
     }
 
+    if (forceSeek || didSeekOnCut) {
+      this.cutClockOffsetSec = 0;
+    } else if (switchedClip && isRollingPreroll) {
+      this.cutClockOffsetSec = sourceTime - video.currentTime;
+    }
+
     if (video.paused) {
-      this.safePlayVideo(this.activeSlot, video, true);
+      this.safePlayVideo(this.activeSlot, video, !this.useWebAudioDeckMix);
     }
     if (this.activeSlot === 'A') this.unlockedSlotA = true;
     else this.unlockedSlotB = true;
@@ -1664,6 +1978,7 @@ export class PlaybackController {
 
     const hit = findClipAtTime(this.project.clips, this.currentTime);
     const video = this.getActiveVideo();
+    this.flushPendingPauseVideo(false);
 
     if (
       hit &&
@@ -1686,13 +2001,20 @@ export class PlaybackController {
       const clipEnd = hit.clip.timelineStart + getClipDuration(hit.clip);
       if (video.ended || (video.readyState >= 2 && video.currentTime >= hit.clip.trimEnd - 0.008)) {
         // Clean cut to next clip without stalling
+        this.cutClockOffsetSec = 0;
         this.currentTime = clipEnd + 0.001;
       } else if (!video.paused && !video.seeking && video.readyState >= 2) {
-        // Master A/V Clock Lock: derive timeline time directly from hardware <video> audio clock (ZERO desync!)
+        // Master A/V Clock Lock with smooth decay of any tiny pre-roll phase delta (no playhead stall at cuts!)
+        const adjustedVideoTime = video.currentTime + this.cutClockOffsetSec;
+        this.cutClockOffsetSec =
+          Math.abs(this.cutClockOffsetSec) < 0.002 ? 0 : this.cutClockOffsetSec * 0.88;
         const videoDerivedTime =
-          hit.clip.timelineStart + (video.currentTime - hit.clip.trimStart) / hit.clip.speed;
-        if (Number.isFinite(videoDerivedTime) && videoDerivedTime >= hit.clip.timelineStart - 0.45) {
-          this.currentTime = Math.max(hit.clip.timelineStart, Math.min(clipEnd + 0.05, videoDerivedTime));
+          hit.clip.timelineStart + (adjustedVideoTime - hit.clip.trimStart) / hit.clip.speed;
+        if (Number.isFinite(videoDerivedTime) && videoDerivedTime >= hit.clip.timelineStart - 0.65) {
+          this.currentTime = Math.max(
+            this.currentTime,
+            Math.min(clipEnd + 0.05, Math.max(hit.clip.timelineStart, videoDerivedTime)),
+          );
         } else {
           this.currentTime += dt;
         }
@@ -2040,20 +2362,62 @@ export class PlaybackController {
       const scaleY =
         totalScale * (hit.clip.mirrorV ? -1 : 1) * (hit.clip.rotation === 180 ? -1 : 1);
       const fit = hit.clip.scaleMode === 'fill' ? 'cover' : 'contain';
+      const useLightFilter = IS_APPLE_MOBILE && (this.turboMode || this.autoLightFilterMode);
       const cssFilter = buildDirectHardwareCssFilter(
         adjustments,
         this.bypassAdjustments,
         pose.blur,
         effectPreset,
+        { lightMode: useLightFilter, allowBlur: !IS_APPLE_MOBILE },
       );
+
+      // Watchdog on iOS Safari: if CSS filter drops playback below ~42fps (<24ms interval), switch cleanly to pure-alpha light overlay!
+      const nowWatch = performance.now();
+      if (this.isPlaying && IS_APPLE_MOBILE && !this.autoLightFilterMode && !this.turboMode && cssFilter !== 'none') {
+        if (this.lastFilterWatchPerf > 0) {
+          const rafGap = nowWatch - this.lastFilterWatchPerf;
+          if (rafGap > 4 && rafGap < 120) {
+            this.avgLiveRafMs = this.avgLiveRafMs * 0.85 + rafGap * 0.15;
+            if (this.avgLiveRafMs > 24) {
+              this.slowFilterFrameStreak++;
+              if (this.slowFilterFrameStreak >= 20) {
+                this.autoLightFilterMode = true;
+                this.lastDirectStyleSig = '';
+              }
+            } else {
+              this.slowFilterFrameStreak = Math.max(0, this.slowFilterFrameStreak - 1);
+            }
+          }
+        }
+        this.lastFilterWatchPerf = nowWatch;
+      } else {
+        this.lastFilterWatchPerf = 0;
+      }
+
+      const effLightFilter = IS_APPLE_MOBILE && (this.turboMode || this.autoLightFilterMode);
+      const finalCssFilter =
+        effLightFilter !== useLightFilter
+          ? buildDirectHardwareCssFilter(
+              adjustments,
+              this.bypassAdjustments,
+              pose.blur,
+              effectPreset,
+              { lightMode: true, allowBlur: false },
+            )
+          : cssFilter;
       const clipPathCss =
         crop && (crop.left > 0.001 || crop.right > 0.001 || crop.top > 0.001 || crop.bottom > 0.001)
           ? `inset(${(crop.top * 100).toFixed(1)}% ${(crop.right * 100).toFixed(1)}% ${(crop.bottom * 100).toFixed(1)}% ${(crop.left * 100).toFixed(1)}%)`
           : 'none';
-      const colOv = buildDirectColorOverlayCss(adjustments, this.bypassAdjustments);
+      const colOv = buildDirectColorOverlayCss(
+        adjustments,
+        this.bypassAdjustments,
+        effectPreset,
+        effLightFilter,
+      );
       const vigOv = buildDirectVignetteCss(adjustments, this.bypassAdjustments);
 
-      const styleSig = `${this.activeSlot}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${cssFilter}|${clipPathCss}|${colOv.background}:${colOv.opacity.toFixed(2)}|${vigOv.background}:${vigOv.opacity}|${pose.flashAlpha.toFixed(2)}`;
+      const styleSig = `${this.activeSlot}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${finalCssFilter}|${clipPathCss}|${colOv.background}:${colOv.opacity.toFixed(2)}|${vigOv.background}:${vigOv.opacity}|${pose.flashAlpha.toFixed(2)}`;
       if (styleSig !== this.lastDirectStyleSig) {
         this.lastDirectStyleSig = styleSig;
         this.parkVideoElement(standbyVideo);
@@ -2067,10 +2431,11 @@ export class PlaybackController {
         activeVideo.style.opacity = pose.opacity.toFixed(3);
         activeVideo.style.transform = `translate3d(${txPct.toFixed(2)}%, ${tyPct.toFixed(2)}%, 0) rotate(${totalRotDeg.toFixed(2)}deg) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
         activeVideo.style.clipPath = clipPathCss;
-        activeVideo.style.filter = cssFilter;
+        activeVideo.style.filter = finalCssFilter;
         activeVideo.style.zIndex = '2';
         activeVideo.style.pointerEvents = 'none';
-        activeVideo.style.willChange = 'transform';
+        activeVideo.style.willChange = 'transform, opacity';
+        activeVideo.style.backfaceVisibility = 'hidden';
 
         if (this.colorOverlayEl) {
           this.colorOverlayEl.style.backgroundColor = colOv.background;
@@ -2310,7 +2675,12 @@ export class PlaybackController {
    */
   public suspendForExport() {
     this.pause();
+    this.flushPendingPauseVideo(true);
     this.stopLiveVarispeedAudio();
+    if (this.liveAudioCtx && this.liveAudioCtx.state === 'running') {
+      // Suspend ONLY (never close!) so MediaElementAudioSourceNode remains wired after resuming!
+      this.liveAudioCtx.suspend().catch(() => {});
+    }
     this.decodedVideoAudio.clear();
     this.varispeedBufferCache.clear();
     this.videoA.removeAttribute('src');
@@ -2361,7 +2731,25 @@ export class PlaybackController {
 
   public dispose() {
     this.pause();
+    this.flushPendingPauseVideo(true);
     this.stopLiveVarispeedAudio();
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    try {
+      this.videoSourceA?.disconnect();
+      this.videoGainA?.disconnect();
+      this.videoSourceB?.disconnect();
+      this.videoGainB?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.videoSourceA = null;
+    this.videoGainA = null;
+    this.videoSourceB = null;
+    this.videoGainB = null;
+    this.useWebAudioDeckMix = false;
     if (this.liveAudioCtx) {
       this.liveAudioCtx.close().catch(() => {});
       this.liveAudioCtx = null;

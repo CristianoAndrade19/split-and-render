@@ -773,15 +773,74 @@ describe('Direct Hardware 60fps Video Routing', () => {
       }),
     ).toBe(true);
 
-    // Lightroom Mask or Blur BG -> WebGL2 in Auto mode, OR forced Direct Hardware 60fps in Turbo mode!
-    const radialMask = { ...createDefaultMask('adjustment'), type: 'radial' as const };
+    // Heavy color/lighting adjustments (sharpen, clarity, hsl, curves, colorWheels, effectPreset, adjustment mask)
+    // STAY on zero-copy Direct Hardware 60fps during live playback, while paused editing renders pixel-exact WebGL2!
+    const heavyColorAdj = createDefaultAdjustments();
+    heavyColorAdj.sharpen = 35;
+    heavyColorAdj.clarity = 28;
+    heavyColorAdj.hsl.green.saturation = 45;
+    heavyColorAdj.hsl.blue.luminance = -20;
+    heavyColorAdj.curves.master = [
+      { x: 0, y: 0 },
+      { x: 0.25, y: 0.18 },
+      { x: 0.75, y: 0.85 },
+      { x: 1, y: 1 },
+    ];
+    heavyColorAdj.colorWheels.midtones = { x: 0.35, y: 0.15, luma: 12 };
+    const adjMask = { ...createDefaultMask('adjustment'), type: 'radial' as const };
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: heavyColorAdj,
+        effectPreset: 'cinema-glow',
+        mask: adjMask,
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+        turboMode: false,
+      }),
+    ).toBe(true);
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: heavyColorAdj,
+        effectPreset: 'cinema-glow',
+        mask: adjMask,
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: false,
+        turboMode: false,
+      }),
+    ).toBe(false);
+
+    const fullCss = buildDirectHardwareCssFilter(heavyColorAdj, false, 0, 'cinema-glow');
+    expect(fullCss).toContain('brightness(');
+    expect(fullCss).toContain('contrast(');
+    expect(fullCss).toContain('saturate(');
+    expect(
+      buildDirectHardwareCssFilter(heavyColorAdj, false, 0, 'cinema-glow', { lightMode: true }),
+    ).toBe('none');
+
+    // Pure-alpha normal compositing overlay (NO slow soft-light/lighten off-screen CoreAnimation readback!)
+    const ovCss = buildDirectColorOverlayCss(heavyColorAdj, false, 'cinema-glow', true);
+    expect(ovCss.mixBlendMode).toBe('normal');
+    expect(ovCss.opacity).toBeGreaterThan(0);
+
+    // Cutout Mask or Blur BG -> WebGL2 in Auto mode, OR forced Direct Hardware 60fps in Turbo mode!
+    const cutoutMask = { ...createDefaultMask('cutout'), type: 'radial' as const };
     expect(
       canUseDirectHardwareVideo({
         clip,
         project,
         adjustments: defAdj,
         effectPreset: 'none',
-        mask: radialMask,
+        mask: cutoutMask,
         pose: neutralPose,
         hasActiveTransition: false,
         hasActiveOverlays: false,
@@ -797,7 +856,7 @@ describe('Direct Hardware 60fps Video Routing', () => {
         project,
         adjustments: defAdj,
         effectPreset: 'none',
-        mask: radialMask,
+        mask: cutoutMask,
         pose: neutralPose,
         hasActiveTransition: false,
         hasActiveOverlays: false,
@@ -884,16 +943,16 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     expect(findNextJumpClip([c1, c2, c3], 0)).toBeNull();
   });
 
-  it('pre-stages jump cuts 450ms early with a 550ms pre-roll runway and steers standby rate via PLL without seeking', () => {
-    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.45s early (44.55s) with 0.55s pre-roll window
+  it('pre-stages jump cuts 750ms early with a 900ms pre-roll runway and steers standby rate via PLL without seeking', () => {
+    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.75s early (44.25s) with 0.90s pre-roll window
     const stage1x = computePrerollStageTime(45.0, 1.0, false, 55.0);
-    expect(stage1x.stageTime).toBeCloseTo(44.55, 2);
-    expect(stage1x.prerollWindowSec).toBeCloseTo(0.55, 2);
+    expect(stage1x.stageTime).toBeCloseTo(44.25, 2);
+    expect(stage1x.prerollWindowSec).toBeCloseTo(0.9, 2);
     expect(stage1x.hasLongLead).toBe(true);
 
-    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.225s -> 44.775s)
+    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.375s -> 44.625s)
     const stageHalf = computePrerollStageTime(45.0, 0.5, false, 55.0);
-    expect(stageHalf.stageTime).toBeCloseTo(44.775, 3);
+    expect(stageHalf.stageTime).toBeCloseTo(44.625, 3);
     expect(stageHalf.hasLongLead).toBe(true);
 
     // Jump to a clip starting at 0:00 -> stages at 0.001s with short 85ms wake-up window

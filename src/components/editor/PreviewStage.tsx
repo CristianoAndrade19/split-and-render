@@ -699,6 +699,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             <span>DIRETO</span>
             <span style={{ color: '#34d399' }}>60fps</span>
           </>
+        ) : !playback.getIsPlaying() ? (
+          <>
+            <span>GPU</span>
+            <span style={{ color: '#00E5DF' }}>EXATO</span>
+          </>
         ) : (
           <>
             <span>GPU</span>
