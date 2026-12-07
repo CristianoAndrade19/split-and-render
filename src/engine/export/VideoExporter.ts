@@ -18,6 +18,7 @@ import {
   buildAudioSpecificConfig,
   buildSilentAacFrame,
   extractAudioRangeAsAdts,
+  extractAudioRangeAsMp4,
   extractRawAudioPacketsInRange,
   parseMp4AudioTrackFromBlob,
   sampleRateToFreqIndex,
@@ -460,9 +461,19 @@ async function renderMixedAudioBuffer(
 
     try {
       const extracted = await extractAudioRangeAsAdts(asset.blob, track, trimStart, trimEnd);
-      if (!extracted) return null;
-      const decoded = await offlineCtx.decodeAudioData(extracted.adtsBuffer);
-      return { buffer: decoded, bufferOffsetSec: extracted.actualStartSec };
+      if (extracted) {
+        try {
+          const decoded = await offlineCtx.decodeAudioData(extracted.adtsBuffer);
+          return { buffer: decoded, bufferOffsetSec: extracted.actualStartSec };
+        } catch {
+          const mp4 = await extractAudioRangeAsMp4(asset.blob, track, trimStart, trimEnd);
+          if (mp4) {
+            const decoded = await offlineCtx.decodeAudioData(mp4.mp4Buffer);
+            return { buffer: decoded, bufferOffsetSec: mp4.actualStartSec };
+          }
+        }
+      }
+      return null;
     } catch {
       return null;
     }

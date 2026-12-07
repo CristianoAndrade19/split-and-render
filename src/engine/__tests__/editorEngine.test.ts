@@ -16,11 +16,16 @@ import {
   buildAudioSpecificConfig,
   buildSilentAacFrame,
   extractAudioRangeAsAdts,
+  extractAudioRangeAsMp4,
   extractRawAudioPacketsInRange,
   parseMp4AudioTrackFromBlob,
   parseMp4MoovAudioTrack,
 } from '../audio/mp4AudioExtractor';
-import { resamplePcmVarispeed } from '../audio/varispeedResampler';
+import {
+  buildSilentWavBlob,
+  encodePcmToWavBlob,
+  resamplePcmVarispeed,
+} from '../audio/varispeedResampler';
 import {
   buildPassThroughAacTimeline,
   computeExportDimensions,
@@ -665,7 +670,7 @@ describe('Varispeed Audio Pitch Shifting & Speed Ramp Pitch Curve', () => {
     expect(fastHz).toBeLessThan(888);
   });
 
-  it('produces a continuous pitch curve matching a Speed Ramp (0.5x grave -> 2.0x agudo) and supports reverse', () => {
+  it('produces a continuous pitch curve matching a Speed Ramp (0.5x grave -> 2.0x agudo) and supports reverse', async () => {
     const sr = 48000;
     const dur = 2.0;
     const src = new Float32Array(sr * dur);
@@ -717,6 +722,44 @@ describe('Varispeed Audio Pitch Shifting & Speed Ramp Pitch Curve', () => {
     });
     expect(revRes.channels[0][10]).toBeGreaterThan(0.95);
     expect(revRes.channels[0][revRes.channels[0].length - 10]).toBeLessThan(0.05);
+
+    // Verify decelerating Speed Ramp (2.0x -> 0.25x): pitch & speed drop smoothly from ~880Hz down to ~110Hz!
+    const decelRamp = {
+      enabled: true,
+      preset: 'custom' as const,
+      points: [
+        { t: 0, speed: 2.0 },
+        { t: 1, speed: 0.25 },
+      ],
+    };
+    const decelRes = resamplePcmVarispeed({
+      srcChannels: [src],
+      srcSampleRate: sr,
+      outSampleRate: sr,
+      trimStart: 0,
+      trimEnd: dur,
+      speed: 1,
+      speedRamp: decelRamp,
+    });
+    const decelDur = computeSpeedRampDuration(dur, 1, decelRamp);
+    expect(decelRes.duration).toBeCloseTo(decelDur, 2);
+    const dStartHz = measureFreqHz(decelRes.channels[0], sr, 0.04, 0.24);
+    const dMidHz = measureFreqHz(decelRes.channels[0], sr, decelDur * 0.4, decelDur * 0.6);
+    const dEndHz = measureFreqHz(decelRes.channels[0], sr, decelDur - 0.35, decelDur - 0.05);
+    expect(dStartHz).toBeGreaterThan(680);
+    expect(dMidHz).toBeLessThan(dStartHz - 180);
+    expect(dEndHz).toBeLessThan(175);
+
+    // Verify encodePcmToWavBlob & buildSilentWavBlob produce valid RIFF/WAVE PCM16 headers & exact byte sizes
+    const wavBlob = encodePcmToWavBlob(decelRes.channels, sr);
+    expect(wavBlob.type).toBe('audio/wav');
+    expect(wavBlob.size).toBe(44 + decelRes.channels[0].length * 2);
+    const wavBytes = new Uint8Array(await wavBlob.arrayBuffer());
+    expect(String.fromCharCode(...wavBytes.subarray(0, 4))).toBe('RIFF');
+    expect(String.fromCharCode(...wavBytes.subarray(8, 12))).toBe('WAVE');
+    expect(String.fromCharCode(...wavBytes.subarray(12, 16))).toBe('fmt ');
+    expect(String.fromCharCode(...wavBytes.subarray(36, 40))).toBe('data');
+    expect(buildSilentWavBlob(0.05, 22050).size).toBeGreaterThan(1000);
   });
 });
 
@@ -1290,6 +1333,15 @@ describe('Zero-RAM MP4 & Apple QuickTime .MOV Audio Extractor', () => {
     expect(adts[0]).toBe(0xff);
     expect(adts[1]).toBe(0xf1);
     expect(Array.from(adts.subarray(7))).toEqual(Array.from(aacPayloads[2]));
+
+    // Also verify audio-only MP4 slice extraction produces valid ftyp + moov container
+    const mp4Slice = await extractAudioRangeAsMp4(blob, track!, 2.2, 2.8);
+    expect(mp4Slice).not.toBeNull();
+    expect(mp4Slice!.actualStartSec).toBeCloseTo(2.0, 3);
+    const mp4Bytes = new Uint8Array(mp4Slice!.mp4Buffer);
+    expect(String.fromCharCode(...mp4Bytes.subarray(4, 8))).toBe('ftyp');
+    const mp4Text = String.fromCharCode(...mp4Bytes);
+    expect(mp4Text.includes('moov')).toBe(true);
   });
 });
 

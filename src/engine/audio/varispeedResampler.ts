@@ -190,3 +190,58 @@ export function buildVarispeedAudioBuffer(
   }
   return outBuf;
 }
+
+/**
+ * Encodes multi-channel Float32 PCM buffers into a standard 16-bit little-endian WAV Blob
+ * so native HTMLAudioElement can play sample-accurate speed curves on iOS Safari (even under mute switch).
+ */
+export function encodePcmToWavBlob(channels: Float32Array[], sampleRate: number): Blob {
+  const numChannels = Math.max(1, Math.min(2, channels.length));
+  const numFrames = channels[0]?.length ?? 0;
+  const sr = Math.max(8000, Math.round(sampleRate));
+  const bytesPerSample = 2;
+  const dataBytes = numFrames * numChannels * bytesPerSample;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      view.setUint8(offset + i, s.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sr, true);
+  view.setUint32(28, sr * numChannels * bytesPerSample, true);
+  view.setUint16(32, numChannels * bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let pos = 44;
+  for (let i = 0; i < numFrames; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const sample = channels[ch][i] ?? 0;
+      const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+      const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      view.setInt16(pos, int16, true);
+      pos += 2;
+    }
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Generates a tiny silent WAV Blob (~2 KB) used to unlock the varispeed HTMLAudioElement inside user gesture.
+ */
+export function buildSilentWavBlob(durationSec = 0.05, sampleRate = 22050): Blob {
+  const frames = Math.max(64, Math.round(durationSec * sampleRate));
+  return encodePcmToWavBlob([new Float32Array(frames)], sampleRate);
+}

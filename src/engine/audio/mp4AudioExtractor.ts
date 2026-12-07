@@ -15,6 +15,8 @@
  *    so Web Audio `decodeAudioData()` decodes them natively in ~15 MB RAM on iOS Safari & Chrome.
  */
 
+import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+
 const MAX_MOOV_BYTES = 48 * 1024 * 1024;
 const MAX_COALESCE_GAP_BYTES = 64 * 1024;
 const MAX_BATCH_READ_BYTES = 4 * 1024 * 1024;
@@ -769,4 +771,111 @@ export async function extractRawAudioPacketsInRange(
   }
 
   return packets;
+}
+
+/**
+ * Wraps only the extracted AAC packets for `[startSec, endSec]` inside a tiny audio-only MP4 buffer.
+ * Used as an automatic CoreAudio fallback whenever raw ADTS `decodeAudioData` rejects on iOS Safari.
+ */
+export async function extractAudioRangeAsMp4(
+  blob: Blob,
+  track: Mp4AudioTrackInfo,
+  startSec: number,
+  endSec: number,
+): Promise<{ mp4Buffer: ArrayBuffer; actualStartSec: number } | null> {
+  const padStart = Math.max(0, startSec - 0.08);
+  const padEnd = Math.min(track.durationSec + 0.1, endSec + 0.08);
+  const packets = await extractRawAudioPacketsInRange(blob, track, padStart, padEnd);
+  if (packets.length === 0) return null;
+
+  const actualStartSec = packets[0].startSec;
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    audio: {
+      codec: 'aac',
+      numberOfChannels: Math.max(1, track.channelCount),
+      sampleRate: track.sampleRate,
+    },
+    fastStart: 'in-memory',
+  });
+
+  let tsUs = 0;
+  for (let i = 0; i < packets.length; i++) {
+    const pkt = packets[i];
+    const durUs = Math.max(1, Math.round(pkt.durationSec * 1_000_000));
+    const meta: EncodedAudioChunkMetadata | undefined =
+      i === 0 && track.ascBytes.length > 0
+        ? {
+            decoderConfig: {
+              codec: 'mp4a.40.2',
+              sampleRate: track.sampleRate,
+              numberOfChannels: Math.max(1, track.channelCount),
+              description: track.ascBytes,
+            },
+          }
+        : undefined;
+    muxer.addAudioChunkRaw(pkt.data, 'key', tsUs, durUs, meta);
+    tsUs += durUs;
+  }
+  muxer.finalize();
+  return {
+    mp4Buffer: target.buffer,
+    actualStartSec,
+  };
+}
+
+/**
+ * Shared zero-RAM audio window decoder for multi-GB MP4/MOV clips:
+ * 1) Tries ADTS slice decode first, 2) falls back to audio-only MP4 container slice,
+ * 3) falls back to full arrayBuffer only for non-MP4 blobs <= `maxFullFallbackBytes`.
+ */
+export async function decodeClipAudioRangeFromBlob(
+  blob: Blob,
+  sizeBytes: number,
+  trimStart: number,
+  trimEnd: number,
+  decodeAudioData: (buf: ArrayBuffer) => Promise<AudioBuffer>,
+  trackCache: Map<string, Mp4AudioTrackInfo | null>,
+  mediaId: string,
+  maxFullFallbackBytes = 120 * 1024 * 1024,
+): Promise<{ buffer: AudioBuffer; bufferOffsetSec: number } | null> {
+  let track = trackCache.get(mediaId);
+  if (track === undefined) {
+    track = await parseMp4AudioTrackFromBlob(blob);
+    trackCache.set(mediaId, track);
+  }
+
+  if (track) {
+    try {
+      const adts = await extractAudioRangeAsAdts(blob, track, trimStart, trimEnd);
+      if (adts) {
+        const buffer = await decodeAudioData(adts.adtsBuffer);
+        return { buffer, bufferOffsetSec: adts.actualStartSec };
+      }
+    } catch {
+      // Fallback to wrapped audio-only MP4 below
+    }
+    try {
+      const mp4 = await extractAudioRangeAsMp4(blob, track, trimStart, trimEnd);
+      if (mp4) {
+        const buffer = await decodeAudioData(mp4.mp4Buffer);
+        return { buffer, bufferOffsetSec: mp4.actualStartSec };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  if (sizeBytes <= maxFullFallbackBytes) {
+    try {
+      const arrBuf = await blob.arrayBuffer();
+      const buffer = await decodeAudioData(arrBuf);
+      return { buffer, bufferOffsetSec: 0 };
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
