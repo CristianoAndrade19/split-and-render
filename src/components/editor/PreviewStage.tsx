@@ -42,6 +42,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const [comparing, setComparing] = useState(false);
   const [renderMode, setRenderMode] = useState<'hardware' | 'webgl'>(playback.getRenderMode());
   const [turboMode, setTurboMode] = useState(playback.getTurboMode());
+  const [isPlaying, setIsPlaying] = useState(playback.getIsPlaying());
   const [canvasCssSize, setCanvasCssSize] = useState({ w: 200, h: 356 });
 
   const cropDragRef = useRef<{
@@ -96,8 +97,12 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
       setRenderMode(mode);
       setTurboMode(turbo);
     });
+    const unsubTime = playback.subscribe((_, playing) => {
+      setIsPlaying(playing);
+    });
 
     return () => {
+      unsubTime();
       unsubMode();
       playback.attachVideoStage(null, null, null, null, null, null);
       playback.attachRenderer(null, null);
@@ -399,7 +404,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           }}
         />
 
-        {/* GPU CSS Color Grade, Effects & Vignette Overlays for Direct Hardware 60fps Mode */}
+        {/* GPU CSS Color Grade, Effects & Vignette Overlays for Direct Hardware / Turbo 60fps Mode */}
         <div
           ref={colorOverlayRef}
           data-testid="color-overlay-layer"
@@ -408,7 +413,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             opacity: 0,
             pointerEvents: 'none',
-            zIndex: 2,
+            zIndex: 3,
+            transform: 'translateZ(0)',
           }}
         />
         <div
@@ -419,7 +425,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             opacity: 0,
             pointerEvents: 'none',
-            zIndex: 2,
+            zIndex: 3,
+            transform: 'translateZ(0)',
           }}
         />
         <div
@@ -429,7 +436,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             opacity: 0,
             pointerEvents: 'none',
-            zIndex: 2,
+            zIndex: 3,
+            transform: 'translateZ(0)',
           }}
         />
 
@@ -439,7 +447,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           data-testid="preview-canvas"
           style={{
             position: 'relative',
-            zIndex: 3,
+            zIndex: 4,
             display: 'block',
             borderRadius: 4,
             background: '#000000',
@@ -455,7 +463,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             opacity: 0,
             pointerEvents: 'none',
-            zIndex: 4,
+            zIndex: 5,
+            transform: 'translateZ(0)',
           }}
         />
 
@@ -467,7 +476,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             inset: 0,
             pointerEvents: 'none',
             borderRadius: 4,
-            zIndex: 5,
+            zIndex: 6,
           }}
         />
 
@@ -720,7 +729,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
             <span>DIRETO</span>
             <span style={{ color: '#34d399' }}>60fps</span>
           </>
-        ) : !playback.getIsPlaying() ? (
+        ) : !isPlaying ? (
           <>
             <span>GPU</span>
             <span style={{ color: '#00E5DF' }}>EXATO</span>
@@ -728,7 +737,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         ) : (
           <>
             <span>GPU</span>
-            <span style={{ color: '#00E5DF' }}>360p</span>
+            <span style={{ color: '#00E5DF' }}>AO VIVO</span>
             <span style={{ color: '#9ca3af', fontWeight: 600 }}>· ⚡Turbo</span>
           </>
         )}

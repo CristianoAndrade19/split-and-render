@@ -765,7 +765,8 @@ describe('Direct Hardware 60fps Video Routing', () => {
       }),
     ).toBe(true);
 
-    // Basic brightness/contrast/temp/vignette/fade/crop while playing -> Direct Hardware 60fps via GPU CSS!
+    // Basic brightness/contrast/temp/vignette/fade adjustments -> real-time WebGL2 when Auto (so effects show on iOS!)
+    // or Direct Hardware 60fps when Turbo Mode / Bypass is enabled
     const basicAdj = createDefaultAdjustments();
     basicAdj.brightness = 15;
     basicAdj.contrast = 20;
@@ -787,11 +788,26 @@ describe('Direct Hardware 60fps Video Routing', () => {
         hasActiveOverlays: false,
         bypassAdjustments: false,
         isPlaying: true,
+        turboMode: false,
+      }),
+    ).toBe(false);
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: basicAdj,
+        effectPreset: 'none',
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+        turboMode: true,
       }),
     ).toBe(true);
 
-    // Heavy color/lighting adjustments (sharpen, clarity, hsl, curves, colorWheels, effectPreset, adjustment mask)
-    // STAY on zero-copy Direct Hardware 60fps during live playback, while paused editing renders pixel-exact WebGL2!
+    // Effects, Color/Lighting adjustments, Curves, HSL, Color Wheels & Masks render in real-time WebGL2
+    // during BOTH playback and pause (Turbo Mode or Bypass lets user force Direct Hardware 60fps)
     const heavyColorAdj = createDefaultAdjustments();
     heavyColorAdj.sharpen = 35;
     heavyColorAdj.clarity = 28;
@@ -819,7 +835,37 @@ describe('Direct Hardware 60fps Video Routing', () => {
         isPlaying: true,
         turboMode: false,
       }),
+    ).toBe(false);
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: heavyColorAdj,
+        effectPreset: 'cinema-glow',
+        mask: adjMask,
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: true,
+        isPlaying: true,
+        turboMode: false,
+      }),
     ).toBe(true);
+    expect(
+      canUseDirectHardwareVideo({
+        clip,
+        project,
+        adjustments: defAdj,
+        effectPreset: 'none',
+        effectPresets: ['retro-vhs'],
+        pose: neutralPose,
+        hasActiveTransition: false,
+        hasActiveOverlays: false,
+        bypassAdjustments: false,
+        isPlaying: true,
+        turboMode: false,
+      }),
+    ).toBe(false);
     expect(
       canUseDirectHardwareVideo({
         clip,
@@ -989,6 +1035,12 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     const brakeRate = computePrerollPlaybackRate(44.85, 45.0, 0.25, 1.0);
     expect(brakeRate).toBeLessThan(0.85);
     expect(brakeRate).toBeGreaterThanOrEqual(0.55);
+
+    // On iOS/WebKit (`skipLead = true`), pre-stages paused directly at trimStart with no muted pre-roll window!
+    const stageIosDirect = computePrerollStageTime(5.0, 1.0, false, 10.0, true);
+    expect(stageIosDirect.stageTime).toBe(5.0);
+    expect(stageIosDirect.prerollWindowSec).toBe(0);
+    expect(stageIosDirect.hasLongLead).toBe(false);
 
     // Inside final 40ms before the cut -> locks cleanly onto exact targetRate!
     expect(computePrerollPlaybackRate(44.95, 45.0, 0.03, 1.0)).toBe(1.0);

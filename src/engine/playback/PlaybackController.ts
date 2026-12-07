@@ -17,11 +17,6 @@ import {
 } from '../audio/audioDucking';
 import { resamplePcmVarispeed } from '../audio/varispeedResampler';
 import {
-  extractAudioRangeAsAdts,
-  parseMp4AudioTrackFromBlob,
-  type Mp4AudioTrackInfo,
-} from '../audio/mp4AudioExtractor';
-import {
   computeClipAnimationPose,
   evaluateClipKeyframes,
   findActiveTransitionAtTime,
@@ -40,9 +35,6 @@ import type { RenderFrameParams, RenderOverlayParams, VideoRenderer } from '../w
 type TimeListener = (timeSec: number, isPlaying: boolean) => void;
 
 const MAX_VARISPEED_DECODE_BYTES = 120 * 1024 * 1024;
-const MAX_DECOUPLED_CLIP_AUDIO_SEC = 45;
-const MAX_DECOUPLED_AUDIO_CACHE = 6;
-const MAX_DECOUPLED_FALLBACK_BYTES = 25 * 1024 * 1024;
 
 const IS_APPLE_MOBILE =
   typeof navigator !== 'undefined' &&
@@ -133,17 +125,18 @@ export function findNextJumpClip(
 
 /**
  * Computes where to pre-stage standbyVideo before a non-contiguous jump cut and how early to begin
- * silent hardware pre-roll. Uses a 450ms–550ms lead so iOS 4K60 HEVC AVPlayer has ample runway to
- * decode the preceding IDR GOP and lock onto 60fps BEFORE the cut millisecond arrives!
+ * silent hardware pre-roll. On iOS/WebKit (`skipLead = true`), stages directly at `trimStart`
+ * with `muted = false` paused so cuts never depend on unmuting after a muted pre-roll!
  */
 export function computePrerollStageTime(
   trimStart: number,
   nextSpeed: number,
   reversed: boolean,
   trimEnd: number,
+  skipLead = false,
 ): { stageTime: number; prerollWindowSec: number; hasLongLead: boolean } {
   const targetStart = reversed ? trimEnd : trimStart;
-  if (reversed) {
+  if (reversed || skipLead) {
     return { stageTime: Math.max(0.001, targetStart), prerollWindowSec: 0, hasLongLead: false };
   }
   const rate = Math.max(0.25, Math.min(4, nextSpeed || 1));
@@ -233,6 +226,7 @@ export function canUseDirectHardwareVideo(opts: {
   project: Project;
   adjustments: ClipAdjustments;
   effectPreset: EffectPresetId;
+  effectPresets?: EffectPresetId[];
   mask?: MaskConfig;
   pose: AnimationPose;
   hasActiveTransition: boolean;
@@ -246,6 +240,7 @@ export function canUseDirectHardwareVideo(opts: {
     project,
     adjustments,
     effectPreset,
+    effectPresets,
     mask,
     hasActiveTransition,
     hasActiveOverlays,
@@ -261,27 +256,31 @@ export function canUseDirectHardwareVideo(opts: {
 
   if (hasActiveTransition || hasActiveOverlays) return false;
   if (project.canvasBackground?.mode === 'blur') return false;
+  if (bypassAdjustments) return true;
 
-  // During active live playback: ALWAYS stay on the zero-copy native hardware <video> layer for all
-  // color, lighting, detail & preset effects (never drop to slow WebGL2 GPU readback during playback!),
-  // EXCEPT cutout masks which truly punch alpha holes.
+  // Route any active Effects, Color/Lighting Adjustments, or Masks to pixel-exact real-time WebGL2
+  // (during both live playback and pause) because iOS AVPlayerLayer ignores CSS filters during playback!
+  const hasEffectPreset =
+    effectPreset !== 'none' ||
+    Boolean(effectPresets && effectPresets.some((p) => p !== 'none'));
+  const hasMask = Boolean(mask && mask.type !== 'none');
+  if (hasEffectPreset || hasMask || hasAnyAdjustment(adjustments)) {
+    return false;
+  }
+
+  // Raw/ungraded clips stay on zero-copy Direct Hardware 60fps during active playback!
   if (isPlaying) {
-    if (mask && mask.type !== 'none' && mask.mode === 'cutout') return false;
     return true;
   }
 
-  if (bypassAdjustments) return true;
-  if (hasWebGlOnlyAdjustments(adjustments, effectPreset, mask)) return false;
-
-  // While paused with color adjustments or edge crop active, show 100% pixel-exact WebGL2;
-  // while playing live, fly at locked 60fps on native hardware <video> with GPU CSS filter + pure-alpha color overlay!
+  // While paused with edge crop or 90/270 rotation active, render exact WebGL2 composition
   const hasEdgeCrop =
     clip.crop &&
     (clip.crop.left > 0.001 ||
       clip.crop.right > 0.001 ||
       clip.crop.top > 0.001 ||
       clip.crop.bottom > 0.001);
-  if (hasAnyAdjustment(adjustments) || hasEdgeCrop || clip.rotation === 90 || clip.rotation === 270) {
+  if (hasEdgeCrop || clip.rotation === 90 || clip.rotation === 270) {
     return false;
   }
   return true;
@@ -693,7 +692,7 @@ export class PlaybackController {
   private duckingGainCache = new Map<string, Float32Array | null>();
   private lastSpeechSig = '';
 
-  // Live Web Audio Varispeed & Decoupled Zero-RAM AAC Cut Audio Engine (zero CoreAudio mute-toggle stalls on iOS!)
+  // Live Web Audio Varispeed Engine (strictly for Speed Ramp / Slow-Mo < 0.5x / Fast > 4x / Reverse)
   private liveAudioCtx: AudioContext | null = null;
   private cutClockOffsetSec = 0;
   private visibilityHandler: (() => void) | null = null;
@@ -701,21 +700,6 @@ export class PlaybackController {
   private decodingVideoAudio = new Set<string>();
   private varispeedBufferCache = new Map<string, AudioBuffer>();
   private activeVarispeedNode: {
-    clipId: string;
-    sig: string;
-    source: AudioBufferSourceNode;
-    gain: GainNode;
-    startedAtCtx: number;
-    startedAtLocal: number;
-  } | null = null;
-  private mp4AudioTrackCache = new Map<string, Mp4AudioTrackInfo | null>();
-  private mp4AudioTrackPending = new Set<string>();
-  private decoupledClipAudioCache = new Map<
-    string,
-    { buffer: AudioBuffer; actualStartSec: number } | null
-  >();
-  private decoupledClipAudioPending = new Set<string>();
-  private activeDecoupledAudioNode: {
     clipId: string;
     sig: string;
     source: AudioBufferSourceNode;
@@ -765,7 +749,6 @@ export class PlaybackController {
   // Frame deduplication & 2D text overlay caching for butter-smooth mobile playback
   private presentedFramesA = 0;
   private presentedFramesB = 0;
-  private hasRvfc = false;
   private lastRenderedSig = '';
   private visualDirty = true;
   private overlayCtx: CanvasRenderingContext2D | null = null;
@@ -802,7 +785,7 @@ export class PlaybackController {
     v.setAttribute('playsinline', 'true');
     v.setAttribute('webkit-playsinline', 'true');
     v.preload = 'auto';
-    v.muted = true;
+    v.muted = false;
     disablePitchPreservation(v);
     v.style.width = '16px';
     v.style.height = '16px';
@@ -825,7 +808,6 @@ export class PlaybackController {
         requestVideoFrameCallback?: (cb: () => void) => number;
       };
       if (typeof vidWithRvfc.requestVideoFrameCallback === 'function') {
-        this.hasRvfc = true;
         const watchFrame = () => {
           if (slot === 'A') this.presentedFramesA++;
           else this.presentedFramesB++;
@@ -838,7 +820,7 @@ export class PlaybackController {
         try {
           vidWithRvfc.requestVideoFrameCallback(watchFrame);
         } catch {
-          this.hasRvfc = false;
+          // ignore if unavailable
         }
       }
     }
@@ -1176,196 +1158,6 @@ export class PlaybackController {
     }
   }
 
-  private getClipAudioRangeKey(clip: TimelineClip): string {
-    return `${clip.mediaId}|${clip.trimStart.toFixed(2)}|${clip.trimEnd.toFixed(2)}`;
-  }
-
-  private canUseDecoupledClipAudio(clip: TimelineClip): boolean {
-    if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001 || clipNeedsWebAudioVarispeed(clip)) {
-      return false;
-    }
-    const spanSec = clip.trimEnd - clip.trimStart;
-    if (spanSec < 0.05 || spanSec > MAX_DECOUPLED_CLIP_AUDIO_SEC) return false;
-    return this.mediaMap[clip.mediaId]?.kind === 'video';
-  }
-
-  private prewarmDecoupledAudioForClip(clip: TimelineClip | null | undefined) {
-    if (!clip || !this.canUseDecoupledClipAudio(clip)) return;
-    const ctx = this.liveAudioCtx;
-    if (!ctx) return;
-
-    const key = this.getClipAudioRangeKey(clip);
-    if (this.decoupledClipAudioCache.has(key) || this.decoupledClipAudioPending.has(key)) return;
-    const asset = this.mediaMap[clip.mediaId];
-    if (!asset) return;
-
-    this.decoupledClipAudioPending.add(key);
-    void (async () => {
-      try {
-        let track = this.mp4AudioTrackCache.get(asset.id);
-        if (track === undefined) {
-          if (!this.mp4AudioTrackPending.has(asset.id)) {
-            this.mp4AudioTrackPending.add(asset.id);
-            try {
-              track = await parseMp4AudioTrackFromBlob(asset.blob);
-              this.mp4AudioTrackCache.set(asset.id, track);
-            } finally {
-              this.mp4AudioTrackPending.delete(asset.id);
-            }
-          } else {
-            return;
-          }
-        }
-
-        let decoded: AudioBuffer | null = null;
-        let actualStartSec = 0;
-
-        if (track) {
-          const extracted = await extractAudioRangeAsAdts(
-            asset.blob,
-            track,
-            clip.trimStart,
-            clip.trimEnd,
-          );
-          if (extracted) {
-            decoded = await ctx.decodeAudioData(extracted.adtsBuffer);
-            actualStartSec = extracted.actualStartSec;
-          }
-        } else if (asset.sizeBytes <= MAX_DECOUPLED_FALLBACK_BYTES) {
-          const buf = await asset.blob.arrayBuffer();
-          decoded = await ctx.decodeAudioData(buf);
-          actualStartSec = 0;
-        }
-
-        if (this.decoupledClipAudioCache.size >= MAX_DECOUPLED_AUDIO_CACHE) {
-          const oldestKey = this.decoupledClipAudioCache.keys().next().value;
-          if (oldestKey) this.decoupledClipAudioCache.delete(oldestKey);
-        }
-        this.decoupledClipAudioCache.set(key, decoded ? { buffer: decoded, actualStartSec } : null);
-      } catch {
-        this.decoupledClipAudioCache.set(key, null);
-      } finally {
-        this.decoupledClipAudioPending.delete(key);
-      }
-    })();
-  }
-
-  private stopDecoupledClipAudio() {
-    const active = this.activeDecoupledAudioNode;
-    if (!active) return;
-    this.activeDecoupledAudioNode = null;
-    const ctx = this.liveAudioCtx;
-    try {
-      if (ctx) {
-        const now = ctx.currentTime;
-        active.gain.gain.setTargetAtTime(0, now, 0.004);
-        active.source.stop(now + 0.015);
-        active.source.onended = () => {
-          try {
-            active.source.disconnect();
-            active.gain.disconnect();
-          } catch {
-            // ignore
-          }
-        };
-      } else {
-        active.source.stop();
-        active.source.disconnect();
-        active.gain.disconnect();
-      }
-    } catch {
-      try {
-        active.source.disconnect();
-        active.gain.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  /**
-   * Plays cut clips (`<= 45s`) using zero-RAM extracted ADTS AAC audio in Web Audio so the active
-   * and standby `<video>` elements can stay permanently `muted = true` with 0ms CoreAudio hand-off at cuts!
-   */
-  private syncDecoupledClipAudio(
-    clip: TimelineClip,
-    localTime: number,
-    targetGain: number,
-    shouldMute: boolean,
-    forceRestart: boolean,
-  ): boolean {
-    if (!this.isPlaying || shouldMute || !this.canUseDecoupledClipAudio(clip)) {
-      this.stopDecoupledClipAudio();
-      return false;
-    }
-
-    const ctx = this.liveAudioCtx;
-    if (!ctx) return false;
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
-    }
-    if (ctx.state !== 'running') {
-      this.prewarmDecoupledAudioForClip(clip);
-      return false;
-    }
-
-    const key = this.getClipAudioRangeKey(clip);
-    const entry = this.decoupledClipAudioCache.get(key);
-    if (!entry) {
-      this.prewarmDecoupledAudioForClip(clip);
-      this.stopDecoupledClipAudio();
-      return false;
-    }
-
-    const sig = `${key}|${clip.speed.toFixed(2)}`;
-    const active = this.activeDecoupledAudioNode;
-    if (active && active.clipId === clip.id && active.sig === sig && !forceRestart) {
-      const expectedLocal = active.startedAtLocal + (ctx.currentTime - active.startedAtCtx);
-      if (Math.abs(expectedLocal - localTime) <= 0.14) {
-        if (Math.abs(active.gain.gain.value - targetGain) > 0.01) {
-          active.gain.gain.setTargetAtTime(
-            Math.max(0.0001, Math.min(2, targetGain)),
-            ctx.currentTime,
-            0.01,
-          );
-        }
-        return true;
-      }
-    }
-
-    this.stopDecoupledClipAudio();
-
-    const rate = Math.max(0.25, Math.min(4, clip.speed || 1));
-    const clipDur = getClipDuration(clip);
-    const remDur = clipDur - localTime;
-    if (remDur <= 0.02) return true;
-
-    const sourceOffset = Math.max(0, clip.trimStart - entry.actualStartSec + localTime * rate);
-    if (sourceOffset >= entry.buffer.duration - 0.01) return false;
-    const playSourceDur = Math.max(0.01, Math.min(entry.buffer.duration - sourceOffset, remDur * rate));
-
-    const source = ctx.createBufferSource();
-    source.buffer = entry.buffer;
-    source.playbackRate.value = rate;
-    const gain = ctx.createGain();
-    const now = ctx.currentTime;
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(Math.max(0.0001, Math.min(2, targetGain)), now + 0.004);
-    source.connect(gain);
-    gain.connect(ctx.destination);
-    source.start(0, sourceOffset, playSourceDur);
-
-    this.activeDecoupledAudioNode = {
-      clipId: clip.id,
-      sig,
-      source,
-      gain,
-      startedAtCtx: now,
-      startedAtLocal: localTime,
-    };
-    return true;
-  }
-
   private prewarmVarispeedAudioIfNeeded(project: Project) {
     for (const clip of project.clips) {
       if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.001) continue;
@@ -1567,13 +1359,20 @@ export class PlaybackController {
     }
 
     const nextClip = jump.clip;
-    this.prewarmDecoupledAudioForClip(nextClip);
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
     const standbyVideo = this.getStandbyVideo();
     const loaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
 
     if (loaded !== nextClip.mediaId) {
       this.ensureSlotMedia(standbySlot, nextClip.mediaId);
+    }
+
+    // Never leave standby silently muted on iOS: keep its mute flag matching the upcoming clip!
+    const nextClipMuted = Boolean(
+      this.project.globalMuted || nextClip.muted || nextClip.volume <= 0.001,
+    );
+    if (standbyVideo.muted !== nextClipMuted) {
+      standbyVideo.muted = nextClipMuted;
     }
 
     // If standby is already pre-rolled for this exact clip, don't disturb it!
@@ -1590,6 +1389,7 @@ export class PlaybackController {
         nextClip.speed,
         nextClip.reversed,
         nextClip.trimEnd,
+        IS_APPLE_MOBILE,
       );
       if (Math.abs(standbyVideo.currentTime - stageTime) > 0.06) {
         if (standbyVideo.seeking) {
@@ -1613,11 +1413,13 @@ export class PlaybackController {
    * `nextClip.trimStart` already decoding at a locked 60fps with ZERO seek on the cut!
    */
   private maybePrerollNextClip(currentIndex: number) {
+    // On iPhone/iPad, avoid muted silent pre-roll that competes with the active 4K60 decoder
+    // and avoids unmuting standbyVideo outside a user gesture when crossing a cut.
+    if (IS_APPLE_MOBILE) return;
     if (!this.project || !this.isPlaying) return;
     const jump = findNextJumpClip(this.project.clips, currentIndex);
     if (!jump) return;
     const nextClip = jump.clip;
-    this.prewarmDecoupledAudioForClip(nextClip);
     if (nextClip.isFreezeFrame || nextClip.reversed) return;
 
     const { prerollWindowSec, hasLongLead } = computePrerollStageTime(
@@ -1633,13 +1435,11 @@ export class PlaybackController {
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
     const standbyVideo = this.getStandbyVideo();
     const loaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
-    // Allow readyState >= 1 (HAVE_METADATA): on iOS Safari, a paused video after seeking often stays
-    // at readyState === 1 UNTIL .play() wakes AVPlayer up to decode frames!
     if (loaded !== nextClip.mediaId || standbyVideo.readyState < 1) return;
 
     const nextRate = Math.max(0.25, Math.min(4, nextClip.speed || 1));
     const desiredRate =
-      !IS_APPLE_MOBILE && hasLongLead && standbyVideo.readyState >= 2 && !standbyVideo.paused
+      hasLongLead && standbyVideo.readyState >= 2 && !standbyVideo.paused
         ? computePrerollPlaybackRate(standbyVideo.currentTime, nextClip.trimStart, remaining, nextRate)
         : nextRate;
 
@@ -1648,15 +1448,9 @@ export class PlaybackController {
       standbyVideo.playbackRate = desiredRate;
     }
 
-    // Keep standby completely silent during short pre-roll (<= 0.22s):
-    // - On Desktop/Android: volume = 0 with muted = false
-    // - On iOS (read-only volume): muted = true during pre-roll (zero createMediaElementSource!)
-    if (IS_APPLE_MOBILE) {
-      if (!standbyVideo.muted) standbyVideo.muted = true;
-    } else {
-      if (standbyVideo.muted) standbyVideo.muted = false;
-      if (standbyVideo.volume > 0.001) standbyVideo.volume = 0;
-    }
+    // Keep standby silent via volume = 0 while keeping muted = false on Desktop/Android!
+    if (standbyVideo.muted) standbyVideo.muted = false;
+    if (standbyVideo.volume > 0.001) standbyVideo.volume = 0;
 
     if (this.prerollingClipId === nextClip.id && !standbyVideo.paused) return;
 
@@ -1665,8 +1459,8 @@ export class PlaybackController {
   }
 
   /**
-   * Unlocks the standby <video> element inside the user's Play tap gesture and restores `muted = false`
-   * before pausing so iOS Safari whitelists future unmuted playback on the second video element.
+   * Unlocks the standby <video> element unmuted inside the user's Play tap gesture so iOS Safari
+   * permanently authorizes native unmuted playback on BOTH slots without any mute-switch dependency.
    */
   private unlockStandbySlotInUserGesture() {
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
@@ -1675,15 +1469,22 @@ export class PlaybackController {
     const standbyVideo = this.getStandbyVideo();
     if (!standbyVideo.src) return;
     const prevStageTime = standbyVideo.currentTime;
-    standbyVideo.muted = true;
+    standbyVideo.muted = false;
+    if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
     const p = standbyVideo.play();
+    if (IS_APPLE_MOBILE) {
+      // Calling play() + immediate pause() synchronously inside the tap gesture clears WebKit's
+      // unmuted user-gesture lock without emitting audible bleed or dual-4K60 contention.
+      standbyVideo.pause();
+      if (standbySlot === 'A') this.unlockedSlotA = true;
+      else this.unlockedSlotB = true;
+    }
     if (p && typeof p.then === 'function') {
       p.then(() => {
         if (standbySlot === 'A') this.unlockedSlotA = true;
         else this.unlockedSlotB = true;
         if (this.prerollingClipId === null && this.activeSlot !== standbySlot) {
           standbyVideo.pause();
-          // Whitelist unmuted audio permission on standbyVideo for future cuts on iOS Safari!
           standbyVideo.muted = false;
           if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
           if (Math.abs(standbyVideo.currentTime - prevStageTime) > 0.25) {
@@ -1703,26 +1504,30 @@ export class PlaybackController {
     }
 
     configurePlaybackAudioSession();
-    // Unlock Web Audio inside user gesture (required on iOS Safari) for decoupled cut audio & varispeed!
-    this.ensureLiveAudioCtx();
+    if (this.project.clips.some((c) => clipNeedsWebAudioVarispeed(c))) {
+      // Only activate Web Audio when clips actually need varispeed/reverse/ramp (never interfere with native iOS <video> audio!)
+      this.ensureLiveAudioCtx();
+      this.prewarmVarispeedAudioIfNeeded(this.project);
+    }
     this.isPlaying = true;
     this.visualDirty = true;
     this.prerollingClipId = null;
     this.cutClockOffsetSec = 0;
+    this.avgWebGlMs = 4;
+    this.lastWebGlDrawPerf = 0;
+    this.lastRenderedSig = '';
     this.renderer?.setLivePlaying(true);
     this.lastPerfNow = performance.now();
 
-    const hitNow = findClipAtTime(this.project.clips, this.currentTime);
-    if (hitNow) {
-      this.prewarmDecoupledAudioForClip(hitNow.clip);
-      const jumpNow = findNextJumpClip(this.project.clips, hitNow.index);
-      if (jumpNow) this.prewarmDecoupledAudioForClip(jumpNow.clip);
-    }
-    if (this.project.clips.some((c) => clipNeedsWebAudioVarispeed(c))) {
-      this.prewarmVarispeedAudioIfNeeded(this.project);
-    }
-
     this.syncActiveClipForPlayback(true);
+    const hitNow = findClipAtTime(this.project.clips, this.currentTime);
+    if (hitNow && !hitNow.clip.isFreezeFrame) {
+      const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
+      const standbyVideo = this.getStandbyVideo();
+      if (!standbyVideo.src) {
+        this.ensureSlotMedia(standbySlot, hitNow.clip.mediaId);
+      }
+    }
     this.unlockStandbySlotInUserGesture();
     this.syncOverlayVideosPlayback(true);
     this.syncExternalAudioClips(true);
@@ -1745,7 +1550,6 @@ export class PlaybackController {
     this.videoA.pause();
     this.videoB.pause();
     this.stopLiveVarispeedAudio();
-    this.stopDecoupledClipAudio();
     this.playPendingA = false;
     this.playPendingB = false;
     for (const entry of this.audioElements.values()) entry.el.pause();
@@ -1769,7 +1573,6 @@ export class PlaybackController {
     this.preloadedTargetClipId = null;
     this.lastPreloadedForClipId = null;
     this.cutClockOffsetSec = 0;
-    this.stopDecoupledClipAudio();
     const standby = this.getStandbyVideo();
     if (!standby.paused) standby.pause();
     this.visualDirty = true;
@@ -1947,7 +1750,6 @@ export class PlaybackController {
       if (!this.videoA.paused) this.videoA.pause();
       if (!this.videoB.paused) this.videoB.pause();
       this.stopLiveVarispeedAudio();
-      this.stopDecoupledClipAudio();
       this.currentClipId = clip.id;
       this.currentClipRef = clip;
       this.prerollingClipId = null;
@@ -1998,9 +1800,8 @@ export class PlaybackController {
           this.ensureSlotMedia(this.activeSlot, clip.mediaId);
         }
 
-        // IMMEDIATELY pause outgoing 4K60 decoder on cut so two 4K hardware decoders NEVER contend post-cut!
+        // IMMEDIATELY pause outgoing 4K60 decoder on cut (do NOT flip muted = true so iOS preserves unmuted permission!)
         if (this.activeSlot !== prevSlot) {
-          prevVideo.muted = true;
           prevVideo.pause();
         }
 
@@ -2034,7 +1835,7 @@ export class PlaybackController {
     const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
     const targetVol = Math.max(0, Math.min(2, clip.volume * pose.audioGain));
 
-    // Only start/sync Web Audio once active <video> is ready & not mid-seek (prevents Web Audio running ahead on cuts!)
+    // Only start/sync Web Audio once active <video> is ready & not mid-seek; all normal-speed clips use native <video> audio!
     const videoReadyForAudio = forceSeek || (video.readyState >= 2 && !video.seeking);
     const drivenByVarispeed = videoReadyForAudio
       ? this.syncLiveVarispeedAudio(
@@ -2045,23 +1846,10 @@ export class PlaybackController {
           forceSeek || switchedClip,
         )
       : false;
-    const drivenByDecoupled =
-      videoReadyForAudio && !drivenByVarispeed
-        ? this.syncDecoupledClipAudio(
-            clip,
-            localTime,
-            targetVol,
-            shouldMute,
-            forceSeek || (switchedClip && !wasSeamlessContiguous),
-          )
-        : false;
     if (!videoReadyForAudio) {
       this.stopLiveVarispeedAudio();
-      this.stopDecoupledClipAudio();
-    } else if (drivenByVarispeed) {
-      this.stopDecoupledClipAudio();
     }
-    const drivenByWebAudio = drivenByVarispeed || drivenByDecoupled;
+    const drivenByWebAudio = drivenByVarispeed;
 
     // Reversed clips cannot use negative playbackRate in HTML5; step smoothly via seeking while Web Audio plays reversed audio!
     if (clip.reversed) {
@@ -2609,6 +2397,7 @@ export class PlaybackController {
         project: this.project,
         adjustments,
         effectPreset,
+        effectPresets,
         mask,
         pose,
         hasActiveTransition: false,
@@ -2753,6 +2542,8 @@ export class PlaybackController {
     // Smart frame deduplication during live playback:
     // If no time-varying animation/keyframe/effect/overlay is active and the video decoder has NOT produced
     // a new frame since the previous rAF (e.g. 30fps video on a 60Hz/120Hz display), skip redundant GPU upload!
+    const activeEffectList =
+      effectPresets && effectPresets.length > 0 ? effectPresets : [effectPreset];
     const hasAnimatedVisual =
       overlays.length > 0 ||
       hit.clip.isFreezeFrame ||
@@ -2761,27 +2552,21 @@ export class PlaybackController {
       hit.clip.animation.inType !== 'none' ||
       hit.clip.animation.outType !== 'none' ||
       adjustments.grain > 0 ||
-      effectPreset === 'retro-vhs' ||
-      effectPreset === 'rgb-glitch' ||
-      effectPreset === 'noir-grain';
+      activeEffectList.includes('retro-vhs') ||
+      activeEffectList.includes('rgb-glitch') ||
+      activeEffectList.includes('noir-grain');
 
+    const frameCounter =
+      this.activeSlot === 'A' ? this.presentedFramesA : this.presentedFramesB;
+    const frameToken = `${hit.clip.id}:${this.activeSlot}:${frameCounter}:${activeVideo.currentTime.toFixed(3)}`;
     if (this.isPlaying && !this.visualDirty && !hasAnimatedVisual) {
-      const frameCounter =
-        this.activeSlot === 'A' ? this.presentedFramesA : this.presentedFramesB;
-      const frameToken = this.hasRvfc
-        ? `${hit.clip.id}:${this.activeSlot}:${frameCounter}`
-        : `${hit.clip.id}:${activeVideo.currentTime.toFixed(4)}`;
       if (frameToken === this.lastRenderedSig) {
         this.renderTextOverlayAt(timeSec);
         return;
       }
       this.lastRenderedSig = frameToken;
     } else {
-      const frameCounter =
-        this.activeSlot === 'A' ? this.presentedFramesA : this.presentedFramesB;
-      this.lastRenderedSig = this.hasRvfc
-        ? `${hit.clip.id}:${this.activeSlot}:${frameCounter}`
-        : `${hit.clip.id}:${activeVideo.currentTime.toFixed(4)}`;
+      this.lastRenderedSig = frameToken;
     }
 
     const params = this.buildRenderParamsForClip(
@@ -2950,16 +2735,11 @@ export class PlaybackController {
   public suspendForExport() {
     this.pause();
     this.stopLiveVarispeedAudio();
-    this.stopDecoupledClipAudio();
     if (this.liveAudioCtx && this.liveAudioCtx.state === 'running') {
       this.liveAudioCtx.suspend().catch(() => {});
     }
     this.decodedVideoAudio.clear();
     this.varispeedBufferCache.clear();
-    this.decoupledClipAudioCache.clear();
-    this.decoupledClipAudioPending.clear();
-    this.mp4AudioTrackCache.clear();
-    this.mp4AudioTrackPending.clear();
     this.videoA.removeAttribute('src');
     this.videoA.load();
     this.videoB.removeAttribute('src');
@@ -3009,7 +2789,6 @@ export class PlaybackController {
   public dispose() {
     this.pause();
     this.stopLiveVarispeedAudio();
-    this.stopDecoupledClipAudio();
     if (this.visibilityHandler && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
@@ -3021,10 +2800,6 @@ export class PlaybackController {
     this.decodedVideoAudio.clear();
     this.decodingVideoAudio.clear();
     this.varispeedBufferCache.clear();
-    this.decoupledClipAudioCache.clear();
-    this.decoupledClipAudioPending.clear();
-    this.mp4AudioTrackCache.clear();
-    this.mp4AudioTrackPending.clear();
     this.videoA.src = '';
     this.videoB.src = '';
     if (this.slotBBlobUrl) {

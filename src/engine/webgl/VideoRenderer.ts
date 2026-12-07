@@ -315,9 +315,16 @@ export class VideoRenderer {
   public setLivePlaying(playing: boolean) {
     if (this.isExport || this.isLivePlaying === playing) return;
     this.isLivePlaying = playing;
-    // Ultra-fast 360p FBO during active WebGL playback (230k px -> 36x fewer pixels than 4K!), crisp 480p when paused!
-    this.maxShortDim = playing ? 360 : LIVE_PREVIEW_MAX_SHORT;
-    this.maxLongDim = playing ? 640 : LIVE_PREVIEW_MAX_LONG;
+    // Compact GPU shader FBO during active WebGL playback (320p on iOS Metal, 360p on desktop) so live effects
+    // render pixel-accurately in real time without frame drops; crisp 480p when paused & 1080p on export!
+    if (playing) {
+      const isWebKitIos = detectWebKitOrIOS();
+      this.maxShortDim = isWebKitIos ? 320 : 360;
+      this.maxLongDim = isWebKitIos ? 568 : 640;
+    } else {
+      this.maxShortDim = LIVE_PREVIEW_MAX_SHORT;
+      this.maxLongDim = LIVE_PREVIEW_MAX_LONG;
+    }
   }
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
