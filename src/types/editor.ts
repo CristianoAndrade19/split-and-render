@@ -435,6 +435,8 @@ export type SelectedLayer =
   | { kind: 'text'; id: string }
   | null;
 
+export type SelectedLayerItem = NonNullable<SelectedLayer>;
+
 export type ClipboardLayerItem =
   | { kind: 'video'; clip: TimelineClip }
   | { kind: 'adjustment'; clip: AdjustmentLayerClip }

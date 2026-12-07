@@ -79,6 +79,7 @@ import {
   computeClipAnimationPose,
   computeCropForPreset,
   computeFitTimelinePxPerSec,
+  computeFreeLayerBlockBounds,
   computeTimelineTickStepSec,
   computeUniformTileDropIndex,
   computeUniformTileShiftPx,
@@ -104,11 +105,14 @@ import {
   normalizeProject,
   pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
+  reorderVideoClipBlock,
   reorderVideoClips,
   resizeViewportRectFromCorner,
   resolveClipSourceTime,
   resolveEditableKeyframePose,
   resolveEffectiveFrameInterpolation,
+  shiftFreeLayersByDelta,
+  shiftVideoClipBlockByStep,
   snapMoveSpanToTargets,
   snapTrimSpanToTargets,
   splitAudioClipAtTime,
@@ -2412,5 +2416,158 @@ describe('Zero Black Frames, Multi-Layer Video & Color Match (v1.13.0)', () => {
     const [simR, simG, simB] = simulatePass1Scalars(statsB.meanR, statsB.meanG, statsB.meanB, matched);
     const distAfter = Math.hypot(simR - statsA.meanR, simG - statsA.meanG, simB - statsA.meanB);
     expect(distAfter).toBeLessThan(distBefore * 0.35);
+  });
+});
+
+describe('Multi-Clip Selection & Block Movement (v1.14.0)', () => {
+  it('reorders contiguous and non-contiguous main video clip blocks atomically with magnetic starts', () => {
+    const clips = recomputeTimelineStarts([
+      makeClip('A', 2),
+      makeClip('B', 3),
+      makeClip('C', 1.5),
+      makeClip('D', 2.5),
+      { ...makeClip('E', 2), transitionOut: { type: 'dissolve', duration: 0.4 } },
+    ]);
+
+    // Move contiguous block [B, C] one step right (past D)
+    const stepRight = shiftVideoClipBlockByStep(clips, ['B', 'C'], 1);
+    expect(stepRight.moved).toBe(true);
+    expect(stepRight.clips.map((c) => c.id)).toEqual(['A', 'D', 'B', 'C', 'E']);
+    expect(stepRight.deltaStartSec).toBeCloseTo(2.5, 3);
+    expect(stepRight.clips[1].timelineStart).toBeCloseTo(2.0, 3);
+    expect(stepRight.clips[2].timelineStart).toBeCloseTo(4.5, 3);
+
+    // Move block [B, C] all the way to the end -> clears dangling transitionOut on new last clip
+    const toEnd = reorderVideoClipBlock(clips, ['B', 'C'], 3);
+    expect(toEnd.moved).toBe(true);
+    expect(toEnd.clips.map((c) => c.id)).toEqual(['A', 'D', 'E', 'B', 'C']);
+    expect(toEnd.clips[4].transitionOut).toBeUndefined();
+
+    // Non-contiguous [B, D] gathered together leftward at B's position
+    const gatherLeft = shiftVideoClipBlockByStep(clips, ['B', 'D'], -1);
+    expect(gatherLeft.moved).toBe(true);
+    expect(gatherLeft.clips.map((c) => c.id)).toEqual(['A', 'B', 'D', 'C', 'E']);
+
+    // Non-contiguous [B, D] gathered together rightward at D's position
+    const gatherRight = shiftVideoClipBlockByStep(clips, ['B', 'D'], 1);
+    expect(gatherRight.moved).toBe(true);
+    expect(gatherRight.clips.map((c) => c.id)).toEqual(['A', 'C', 'B', 'D', 'E']);
+  });
+
+  it('moves mixed free layers (overlay + adjustment + audio + text) rigidly with t=0 clamping and set snap exclusion', () => {
+    const proj: Project = {
+      id: 'p_blk',
+      name: 'Block',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [makeClip('v1', 8)],
+      overlayClips: [
+        {
+          id: 'ov1',
+          mediaId: 'm_ov',
+          kind: 'video',
+          name: 'Ov',
+          sourceDuration: 10,
+          trimStart: 0,
+          trimEnd: 2,
+          timelineStart: 1.5,
+          x: 0.5,
+          y: 0.5,
+          scale: 0.5,
+          rotationDeg: 0,
+          opacity: 1,
+          blendMode: 'normal',
+          mask: createDefaultMask('cutout'),
+          volume: 1,
+          muted: false,
+        },
+      ],
+      adjustmentClips: [
+        {
+          id: 'adj1',
+          name: 'Fx',
+          timelineStart: 2.25,
+          duration: 1.5,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'cinema-glow',
+          mask: createDefaultMask('adjustment'),
+        },
+        {
+          id: 'adj_static',
+          name: 'Other',
+          timelineStart: 6.0,
+          duration: 1.0,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'none',
+          mask: createDefaultMask('adjustment'),
+        },
+      ],
+      audioClips: [
+        {
+          id: 'aud1',
+          mediaId: 'm_aud',
+          name: 'BGM',
+          sourceDuration: 10,
+          trimStart: 0,
+          trimEnd: 3,
+          timelineStart: 3.0,
+          volume: 1,
+          muted: false,
+          fadeIn: 0,
+          fadeOut: 0,
+          beats: [],
+          ducking: createDefaultAudioDucking(),
+          volumeKeyframes: [],
+        },
+      ],
+      textClips: [
+        {
+          id: 'txt1',
+          text: 'Sub',
+          timelineStart: 4.1,
+          duration: 1.2,
+          x: 0.5,
+          y: 0.8,
+          fontSize: 32,
+          stylePreset: 'clean-white',
+          fadeIn: 0,
+          fadeOut: 0,
+        },
+      ],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+
+    const items = [
+      { kind: 'overlay' as const, id: 'ov1' },
+      { kind: 'adjustment' as const, id: 'adj1' },
+      { kind: 'audio' as const, id: 'aud1' },
+      { kind: 'text' as const, id: 'txt1' },
+    ];
+    const bounds = computeFreeLayerBlockBounds(proj, items);
+    expect(bounds).not.toBeNull();
+    expect(bounds!.minStart).toBe(1.5);
+    expect(bounds!.maxEnd).toBe(6.0);
+
+    // Exclude moving block IDs from snap targets while keeping static sibling targets
+    const targets = collectTimelineSnapTargets(proj, 5.5, new Set(['ov1', 'adj1', 'aud1', 'txt1']));
+    expect(targets).toContain(6.0);
+    expect(targets).not.toContain(2.25);
+    expect(targets).not.toContain(4.1);
+
+    // Try shifting left by -5.0s -> clamps cleanly to -1.5s so ov1 hits 0.0 and relative gaps stay 100% locked!
+    const shiftedLeft = shiftFreeLayersByDelta(proj, items, bounds!.initStarts, -5.0);
+    expect(shiftedLeft.appliedDeltaSec).toBeCloseTo(-1.5, 3);
+    expect(shiftedLeft.project.overlayClips[0].timelineStart).toBeCloseTo(0, 3);
+    expect(shiftedLeft.project.adjustmentClips[0].timelineStart).toBeCloseTo(0.75, 3);
+    expect(shiftedLeft.project.audioClips[0].timelineStart).toBeCloseTo(1.5, 3);
+    expect(shiftedLeft.project.textClips[0].timelineStart).toBeCloseTo(2.6, 3);
+    // Unselected clip adj_static MUST stay untouched!
+    expect(shiftedLeft.project.adjustmentClips[1].timelineStart).toBe(6.0);
   });
 });

@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckSquare,
   ChevronLeft,
   ClipboardPaste,
   Copy,
@@ -23,6 +24,7 @@ import {
   Type,
   Volume2,
   Wand2,
+  X,
 } from 'lucide-react';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
@@ -46,6 +48,8 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
   const selectedLayer = useEditorStore((s) => s.selectedLayer);
+  const multiSelectMode = useEditorStore((s) => s.multiSelectMode);
+  const multiSelectedLayers = useEditorStore((s) => s.multiSelectedLayers);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
 
   const selectClip = useEditorStore((s) => s.selectClip);
@@ -77,6 +81,12 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const clipboardLayer = useEditorStore((s) => s.clipboardLayer);
   const copySelectedLayer = useEditorStore((s) => s.copySelectedLayer);
   const pasteClipboardAt = useEditorStore((s) => s.pasteClipboardAt);
+  const clearMultiSelection = useEditorStore((s) => s.clearMultiSelection);
+  const selectAllTimelineClips = useEditorStore((s) => s.selectAllTimelineClips);
+  const shiftSelectedClipBlock = useEditorStore((s) => s.shiftSelectedClipBlock);
+  const nudgeSelectedFreeBlock = useEditorStore((s) => s.nudgeSelectedFreeBlock);
+  const alignSelectedFreeBlockToTime = useEditorStore((s) => s.alignSelectedFreeBlockToTime);
+  const deleteMultiSelectedLayers = useEditorStore((s) => s.deleteMultiSelectedLayers);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
@@ -188,6 +198,129 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     activeDrawer === 'color-match'
   ) {
     return null;
+  }
+
+  // Contextual Bar: Multi-Clip Block Selection Mode
+  if (multiSelectMode || multiSelectedLayers.length >= 2) {
+    const selectedVideoCount = multiSelectedLayers.filter((x) => x.kind === 'video').length;
+    const selectedFreeCount = multiSelectedLayers.filter((x) => x.kind !== 'video').length;
+    const totalSel = multiSelectedLayers.length;
+
+    return (
+      <div data-testid="multi-select-toolbar" style={toolbarContainerStyle}>
+        <button
+          type="button"
+          data-testid="multi-select-clear-btn"
+          onClick={clearMultiSelection}
+          style={backBtnStyle}
+          aria-label="Sair da seleção múltipla"
+        >
+          <X size={17} />
+        </button>
+
+        <div className="no-scrollbar" style={carouselStyle}>
+          <div
+            className="tabular-nums"
+            style={{
+              flexShrink: 0,
+              padding: '5px 9px',
+              borderRadius: 8,
+              background: 'rgba(0, 229, 223, 0.16)',
+              border: '1px solid rgba(0, 229, 223, 0.5)',
+              color: '#00E5DF',
+              fontSize: 11,
+              fontWeight: 800,
+            }}
+          >
+            {totalSel} sel.
+          </div>
+
+          <button
+            type="button"
+            data-testid="multi-select-all-btn"
+            onClick={selectAllTimelineClips}
+            style={toolBtnStyle}
+          >
+            <CheckSquare size={18} color="#e5e7eb" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Tudo</span>
+          </button>
+
+          {selectedVideoCount > 0 && (
+            <>
+              <button
+                type="button"
+                data-testid="multi-move-left-btn"
+                onClick={() => shiftSelectedClipBlock(-1)}
+                style={toolBtnStyle}
+              >
+                <ArrowLeft size={19} color="#00E5DF" />
+                <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Mover ◀</span>
+              </button>
+              <button
+                type="button"
+                data-testid="multi-move-right-btn"
+                onClick={() => shiftSelectedClipBlock(1)}
+                style={toolBtnStyle}
+              >
+                <ArrowRight size={19} color="#00E5DF" />
+                <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Mover ▶</span>
+              </button>
+            </>
+          )}
+
+          {selectedVideoCount === 0 && selectedFreeCount > 0 && (
+            <>
+              <button
+                type="button"
+                data-testid="multi-nudge-left-btn"
+                onClick={() => nudgeSelectedFreeBlock(-0.5)}
+                style={toolBtnStyle}
+              >
+                <ArrowLeft size={19} color="#00E5DF" />
+                <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>-0.5s</span>
+              </button>
+              <button
+                type="button"
+                data-testid="multi-nudge-right-btn"
+                onClick={() => nudgeSelectedFreeBlock(0.5)}
+                style={toolBtnStyle}
+              >
+                <ArrowRight size={19} color="#00E5DF" />
+                <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>+0.5s</span>
+              </button>
+              <button
+                type="button"
+                data-testid="multi-align-playhead-btn"
+                onClick={() => alignSelectedFreeBlockToTime(playback.getTime())}
+                style={toolBtnStyle}
+              >
+                <Diamond size={18} color="#00E5DF" />
+                <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Na linha</span>
+              </button>
+            </>
+          )}
+
+          {totalSel > 0 && (
+            <button
+              type="button"
+              data-testid="multi-delete-btn"
+              onClick={() => {
+                if (selectedVideoCount > 0) playback.pause();
+                const res = deleteMultiSelectedLayers();
+                if (res && selectedVideoCount > 0) {
+                  playback.updateScene(res.updatedProject, useEditorStore.getState().mediaMap);
+                  playback.seek(res.junctionTime);
+                }
+              }}
+              style={toolBtnStyle}
+            >
+              <Trash2 size={18} color="#ff453a" />
+              <span style={{ fontSize: 10, color: '#ff453a' }}>Excluir</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   // Contextual Bar: Selected Overlay (Sobreposição / PiP)

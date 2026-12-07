@@ -21,6 +21,7 @@ import type {
   OverlayClip,
   Project,
   SelectedLayer,
+  SelectedLayerItem,
   TextOverlayClip,
   TimelineClip,
   TransformKeyframe,
@@ -616,6 +617,252 @@ export function reorderVideoClips(
   const [moved] = next.splice(fromIndex, 1);
   next.splice(toIndex, 0, moved);
   return recomputeTimelineStarts(next);
+}
+
+/**
+ * Moves a block of main-track video clips (contiguous or non-contiguous) together to `targetSlotIndex`
+ * among the remaining non-selected clips and recomputes magnetic timeline starts.
+ */
+export function reorderVideoClipBlock(
+  clips: TimelineClip[],
+  selectedIds: string[],
+  targetSlotIndex: number,
+): {
+  clips: TimelineClip[];
+  deltaStartSec: number;
+  anchorClipId: string | null;
+  moved: boolean;
+} {
+  const selSet = new Set(selectedIds);
+  const moving = clips.filter((c) => selSet.has(c.id));
+  const remaining = clips.filter((c) => !selSet.has(c.id));
+  const anchorClip = moving[0] ?? null;
+
+  if (!anchorClip || remaining.length === 0) {
+    return {
+      clips,
+      deltaStartSec: 0,
+      anchorClipId: anchorClip?.id ?? null,
+      moved: false,
+    };
+  }
+
+  const slot = Math.max(0, Math.min(remaining.length, targetSlotIndex));
+  const next = [...remaining.slice(0, slot), ...moving, ...remaining.slice(slot)];
+  const unchanged = next.every((c, i) => c.id === clips[i].id);
+  if (unchanged) {
+    return { clips, deltaStartSec: 0, anchorClipId: anchorClip.id, moved: false };
+  }
+
+  const recomputed = recomputeTimelineStarts(next).map((c, i, arr) =>
+    i === arr.length - 1 && c.transitionOut ? { ...c, transitionOut: undefined } : c,
+  );
+  const updatedAnchor = recomputed.find((c) => c.id === anchorClip.id);
+  const deltaStartSec = updatedAnchor
+    ? Number((updatedAnchor.timelineStart - anchorClip.timelineStart).toFixed(3))
+    : 0;
+
+  return {
+    clips: recomputed,
+    deltaStartSec,
+    anchorClipId: anchorClip.id,
+    moved: true,
+  };
+}
+
+/**
+ * Steps a selected block of main-track video clips one position left (-1) or right (+1).
+ * Non-contiguous selections are gathered together first in the step direction.
+ */
+export function shiftVideoClipBlockByStep(
+  clips: TimelineClip[],
+  selectedIds: string[],
+  direction: -1 | 1,
+): {
+  clips: TimelineClip[];
+  deltaStartSec: number;
+  anchorClipId: string | null;
+  moved: boolean;
+} {
+  const selSet = new Set(selectedIds);
+  let firstIdx = -1;
+  let lastIdx = -1;
+  let movingCount = 0;
+
+  for (let i = 0; i < clips.length; i++) {
+    if (selSet.has(clips[i].id)) {
+      if (firstIdx === -1) firstIdx = i;
+      lastIdx = i;
+      movingCount++;
+    }
+  }
+  if (firstIdx === -1 || movingCount >= clips.length) {
+    return {
+      clips,
+      deltaStartSec: 0,
+      anchorClipId: firstIdx >= 0 ? clips[firstIdx].id : null,
+      moved: false,
+    };
+  }
+
+  let remainingBeforeFirst = 0;
+  let remainingBeforeLast = 0;
+  for (let i = 0; i < lastIdx; i++) {
+    if (!selSet.has(clips[i].id)) {
+      if (i < firstIdx) remainingBeforeFirst++;
+      remainingBeforeLast++;
+    }
+  }
+
+  const remainingCount = clips.length - movingCount;
+  const isContiguous = lastIdx - firstIdx + 1 === movingCount;
+  const targetSlot = isContiguous
+    ? Math.max(0, Math.min(remainingCount, remainingBeforeFirst + direction))
+    : direction < 0
+      ? remainingBeforeFirst
+      : remainingBeforeLast;
+
+  return reorderVideoClipBlock(clips, selectedIds, targetSlot);
+}
+
+/**
+ * Computes the combined timeline span [minStart, maxEnd] and initial starts for selected free layers
+ * (`overlay`, `adjustment`, `audio`, `text`).
+ */
+export function computeFreeLayerBlockBounds(
+  project: Pick<Project, 'overlayClips' | 'adjustmentClips' | 'audioClips' | 'textClips'>,
+  items: SelectedLayerItem[],
+): {
+  minStart: number;
+  maxEnd: number;
+  initStarts: Record<string, number>;
+  freeItems: SelectedLayerItem[];
+} | null {
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  const initStarts: Record<string, number> = {};
+  const freeItems: SelectedLayerItem[] = [];
+  const seen = new Set<string>();
+
+  for (const item of items) {
+    if (item.kind === 'video') continue;
+    const key = `${item.kind}:${item.id}`;
+    if (seen.has(key)) continue;
+
+    let start: number | undefined;
+    let dur = 0;
+    if (item.kind === 'overlay') {
+      const ov = (project.overlayClips || []).find((o) => o.id === item.id);
+      if (ov) {
+        start = ov.timelineStart;
+        dur = getOverlayClipDuration(ov);
+      }
+    } else if (item.kind === 'adjustment') {
+      const adj = (project.adjustmentClips || []).find((a) => a.id === item.id);
+      if (adj) {
+        start = adj.timelineStart;
+        dur = adj.duration;
+      }
+    } else if (item.kind === 'audio') {
+      const aud = (project.audioClips || []).find((a) => a.id === item.id);
+      if (aud) {
+        start = aud.timelineStart;
+        dur = getAudioClipDuration(aud);
+      }
+    } else if (item.kind === 'text') {
+      const txt = (project.textClips || []).find((t) => t.id === item.id);
+      if (txt) {
+        start = txt.timelineStart;
+        dur = txt.duration;
+      }
+    }
+
+    if (start !== undefined) {
+      seen.add(key);
+      freeItems.push(item);
+      initStarts[item.id] = start;
+      if (start < minStart) minStart = start;
+      if (start + dur > maxEnd) maxEnd = start + dur;
+    }
+  }
+
+  if (freeItems.length === 0 || !Number.isFinite(minStart)) return null;
+  return {
+    minStart: Number(minStart.toFixed(3)),
+    maxEnd: Number(maxEnd.toFixed(3)),
+    initStarts,
+    freeItems,
+  };
+}
+
+/**
+ * Rigidly shifts a block of free timeline layers (`overlay`, `adjustment`, `audio`, `text`)
+ * by `rawDeltaSec`, clamping the block at `t = 0` so internal spacing never collapses.
+ */
+export function shiftFreeLayersByDelta(
+  project: Project,
+  items: SelectedLayerItem[],
+  initStarts: Record<string, number>,
+  rawDeltaSec: number,
+): { project: Project; appliedDeltaSec: number } {
+  const ovIds = new Set<string>();
+  const adjIds = new Set<string>();
+  const audIds = new Set<string>();
+  const txtIds = new Set<string>();
+  let minStart = Infinity;
+
+  for (const item of items) {
+    if (item.kind === 'video') continue;
+    const base = initStarts[item.id];
+    if (typeof base !== 'number' || !Number.isFinite(base)) continue;
+    if (base < minStart) minStart = base;
+    if (item.kind === 'overlay') ovIds.add(item.id);
+    else if (item.kind === 'adjustment') adjIds.add(item.id);
+    else if (item.kind === 'audio') audIds.add(item.id);
+    else if (item.kind === 'text') txtIds.add(item.id);
+  }
+
+  if (!Number.isFinite(minStart)) {
+    return { project, appliedDeltaSec: 0 };
+  }
+
+  const appliedDeltaSec = Number(Math.max(-minStart, rawDeltaSec).toFixed(3));
+  const nextStart = (id: string) =>
+    Math.max(0, Number(((initStarts[id] ?? 0) + appliedDeltaSec).toFixed(3)));
+
+  const updated: Project = {
+    ...project,
+    ...(ovIds.size > 0
+      ? {
+          overlayClips: (project.overlayClips || []).map((o) =>
+            ovIds.has(o.id) ? { ...o, timelineStart: nextStart(o.id) } : o,
+          ),
+        }
+      : {}),
+    ...(adjIds.size > 0
+      ? {
+          adjustmentClips: (project.adjustmentClips || []).map((a) =>
+            adjIds.has(a.id) ? { ...a, timelineStart: nextStart(a.id) } : a,
+          ),
+        }
+      : {}),
+    ...(audIds.size > 0
+      ? {
+          audioClips: (project.audioClips || []).map((a) =>
+            audIds.has(a.id) ? { ...a, timelineStart: nextStart(a.id) } : a,
+          ),
+        }
+      : {}),
+    ...(txtIds.size > 0
+      ? {
+          textClips: (project.textClips || []).map((t) =>
+            txtIds.has(t.id) ? { ...t, timelineStart: nextStart(t.id) } : t,
+          ),
+        }
+      : {}),
+  };
+
+  return { project: updated, appliedDeltaSec };
 }
 
 function clampAnimationDurations(clip: TimelineClip): TimelineClip {
@@ -1593,27 +1840,29 @@ export function assignTimelineLanes(items: TimelineLaneItem[]): {
 export function collectTimelineSnapTargets(
   project: Project,
   playheadSec: number,
-  excludeId?: string,
+  excludeId?: string | Set<string>,
 ): number[] {
+  const isExcluded = (id: string) =>
+    excludeId instanceof Set ? excludeId.has(id) : id === excludeId;
   const raw: number[] = [0, Math.max(0, playheadSec)];
   for (const c of project.clips || []) {
-    if (c.id === excludeId) continue;
+    if (isExcluded(c.id)) continue;
     raw.push(c.timelineStart, c.timelineStart + getClipDuration(c));
   }
   for (const adj of project.adjustmentClips || []) {
-    if (adj.id === excludeId) continue;
+    if (isExcluded(adj.id)) continue;
     raw.push(adj.timelineStart, adj.timelineStart + adj.duration);
   }
   for (const txt of project.textClips || []) {
-    if (txt.id === excludeId) continue;
+    if (isExcluded(txt.id)) continue;
     raw.push(txt.timelineStart, txt.timelineStart + txt.duration);
   }
   for (const ov of project.overlayClips || []) {
-    if (ov.id === excludeId) continue;
+    if (isExcluded(ov.id)) continue;
     raw.push(ov.timelineStart, ov.timelineStart + getOverlayClipDuration(ov));
   }
   for (const aud of project.audioClips || []) {
-    if (aud.id === excludeId) continue;
+    if (isExcluded(aud.id)) continue;
     raw.push(aud.timelineStart, aud.timelineStart + getAudioClipDuration(aud));
   }
 

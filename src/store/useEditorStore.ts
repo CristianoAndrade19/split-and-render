@@ -13,6 +13,7 @@ import { createDefaultSpeedRamp } from '../engine/math/speedRamp';
 import {
   MAX_KEYFRAME_ZOOM,
   clampTimelinePxPerSec,
+  computeFreeLayerBlockBounds,
   createDefaultAudioDucking,
   createDefaultCanvasBackground,
   createDefaultCrop,
@@ -29,7 +30,10 @@ import {
   normalizeProject,
   pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
+  reorderVideoClipBlock,
   reorderVideoClips,
+  shiftFreeLayersByDelta,
+  shiftVideoClipBlockByStep,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
   splitOverlayClipAtTime,
@@ -71,6 +75,7 @@ import type {
   OverlayClip,
   Project,
   SelectedLayer,
+  SelectedLayerItem,
   SpeedRampConfig,
   TextOverlayClip,
   TimelineClip,
@@ -155,6 +160,8 @@ interface EditorState {
   activeProjectId: string | null;
   selectedClipId: string | null;
   selectedLayer: SelectedLayer;
+  multiSelectMode: boolean;
+  multiSelectedLayers: SelectedLayerItem[];
   clipboardLayer: ClipboardLayerItem | null;
   copiedKeyframePose: KeyframePoseClipboard | null;
   activeDrawer: ActiveDrawer;
@@ -202,6 +209,21 @@ interface EditorState {
   // Selection & UI
   selectClip: (clipId: string | null) => void;
   selectLayer: (layer: SelectedLayer) => void;
+  setMultiSelectMode: (enabled: boolean) => void;
+  toggleMultiSelectItem: (item: SelectedLayerItem) => void;
+  clearMultiSelection: () => void;
+  selectAllTimelineClips: () => void;
+  reorderSelectedClipBlock: (targetSlotIndex: number) => void;
+  shiftSelectedClipBlock: (direction: -1 | 1) => void;
+  moveFreeLayerBlockAbsolute: (
+    items: SelectedLayerItem[],
+    initStarts: Record<string, number>,
+    rawDeltaSec: number,
+    commit?: boolean,
+  ) => void;
+  nudgeSelectedFreeBlock: (deltaSec: number) => void;
+  alignSelectedFreeBlockToTime: (timeSec: number) => void;
+  deleteMultiSelectedLayers: () => { updatedProject: Project; junctionTime: number } | null;
   setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global' | 'layer' | 'overlay') => void;
   setActiveAdjustTool: (tool: AdjustToolKey) => void;
   setAdjustTarget: (target: 'clip' | 'global' | 'layer' | 'overlay') => void;
@@ -390,6 +412,8 @@ export function resolveBackAction(state: {
   activeDrawer: ActiveDrawer;
   selectedClipId: string | null;
   selectedLayer: SelectedLayer;
+  multiSelectMode?: boolean;
+  multiSelectedLayers?: SelectedLayerItem[];
   activeProjectId: string | null;
 }): BackActionTarget {
   if (state.isFullscreenPreview) return 'exit-fullscreen';
@@ -397,7 +421,14 @@ export function resolveBackAction(state: {
   if (state.showExportModal) return 'close-export';
   if (state.showRelinkModal) return 'close-relink';
   if (state.activeDrawer !== null) return 'close-drawer';
-  if (state.selectedClipId !== null || state.selectedLayer !== null) return 'deselect-layer';
+  if (
+    state.multiSelectMode ||
+    (state.multiSelectedLayers?.length ?? 0) > 0 ||
+    state.selectedClipId !== null ||
+    state.selectedLayer !== null
+  ) {
+    return 'deselect-layer';
+  }
   if (state.activeProjectId !== null) return 'close-project';
   return null;
 }
@@ -706,6 +737,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
     activeProjectId: null,
     selectedClipId: null,
     selectedLayer: null,
+    multiSelectMode: false,
+    multiSelectedLayers: [],
     clipboardLayer: null,
     copiedKeyframePose: null,
     activeDrawer: null,
@@ -1170,6 +1203,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeProjectId: proj.id,
         selectedClipId: null,
         selectedLayer: null,
+        multiSelectMode: false,
+        multiSelectedLayers: [],
         activeDrawer: null,
         showMaskOverlay: false,
         activeTransitionClipId: null,
@@ -1189,6 +1224,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeProjectId: null,
         selectedClipId: null,
         selectedLayer: null,
+        multiSelectMode: false,
+        multiSelectedLayers: [],
         activeDrawer: null,
         showExportModal: false,
         showRelinkModal: false,
@@ -1222,6 +1259,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
           set({
             selectedClipId: null,
             selectedLayer: null,
+            multiSelectMode: false,
+            multiSelectedLayers: [],
             adjustTarget: 'global',
             maskTarget: 'global',
           });
@@ -1233,6 +1272,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
             activeProjectId: null,
             selectedClipId: null,
             selectedLayer: null,
+            multiSelectMode: false,
+            multiSelectedLayers: [],
             activeDrawer: null,
             showExportModal: false,
             showRelinkModal: false,
@@ -1320,6 +1361,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set((state) => ({
         selectedClipId: clipId,
         selectedLayer: clipId ? { kind: 'video', id: clipId } : null,
+        multiSelectMode: clipId ? state.multiSelectMode : false,
+        multiSelectedLayers: clipId ? state.multiSelectedLayers : [],
         adjustTarget: clipId ? 'clip' : 'global',
         maskTarget: clipId ? 'clip' : 'global',
         activeDrawer:
@@ -1338,6 +1381,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set((state) => ({
         selectedLayer: layer,
         selectedClipId: layer?.kind === 'video' ? layer.id : null,
+        multiSelectMode: layer === null ? false : state.multiSelectMode,
+        multiSelectedLayers: layer === null ? [] : state.multiSelectedLayers,
         adjustTarget:
           layer?.kind === 'adjustment'
             ? 'layer'
@@ -1369,6 +1414,273 @@ export const useEditorStore = create<EditorState>((set, get) => {
                   ? 'overlay'
                   : state.activeDrawer,
       })),
+
+    setMultiSelectMode: (enabled) =>
+      set((state) => {
+        if (!enabled) {
+          return {
+            multiSelectMode: false,
+            multiSelectedLayers: [],
+          };
+        }
+        return {
+          multiSelectMode: true,
+          multiSelectedLayers: state.multiSelectedLayers,
+          activeDrawer: null,
+          showMaskOverlay: false,
+        };
+      }),
+
+    toggleMultiSelectItem: (item) =>
+      set((state) => {
+        let base = [...state.multiSelectedLayers];
+        if (
+          !state.multiSelectMode &&
+          base.length === 0 &&
+          state.selectedLayer &&
+          (state.selectedLayer.kind !== item.kind || state.selectedLayer.id !== item.id)
+        ) {
+          base.push(state.selectedLayer);
+        }
+        const existsIdx = base.findIndex((x) => x.kind === item.kind && x.id === item.id);
+        if (existsIdx !== -1) {
+          base.splice(existsIdx, 1);
+        } else {
+          base.push(item);
+        }
+        const last = base[base.length - 1] ?? null;
+        return {
+          multiSelectMode: true,
+          multiSelectedLayers: base,
+          selectedLayer: last,
+          selectedClipId: last?.kind === 'video' ? last.id : null,
+          activeDrawer: null,
+          showMaskOverlay: false,
+        };
+      }),
+
+    clearMultiSelection: () =>
+      set({
+        multiSelectMode: false,
+        multiSelectedLayers: [],
+        selectedClipId: null,
+        selectedLayer: null,
+        adjustTarget: 'global',
+        maskTarget: 'global',
+      }),
+
+    selectAllTimelineClips: () =>
+      set((state) => {
+        const project = getActiveProject(state);
+        if (!project) return {};
+        const freeInProj: SelectedLayerItem[] = [
+          ...(project.overlayClips || []).map((o) => ({ kind: 'overlay' as const, id: o.id })),
+          ...(project.adjustmentClips || []).map((a) => ({ kind: 'adjustment' as const, id: a.id })),
+          ...(project.audioClips || []).map((a) => ({ kind: 'audio' as const, id: a.id })),
+          ...(project.textClips || []).map((t) => ({ kind: 'text' as const, id: t.id })),
+        ];
+        const hasVideoSel = state.multiSelectedLayers.some((x) => x.kind === 'video');
+        const hasFreeSel = state.multiSelectedLayers.some((x) => x.kind !== 'video');
+
+        if (!hasVideoSel && hasFreeSel && freeInProj.length > 0) {
+          const next =
+            state.multiSelectedLayers.length >= freeInProj.length ? [] : freeInProj;
+          const last = next[next.length - 1] ?? null;
+          return {
+            multiSelectMode: true,
+            multiSelectedLayers: next,
+            selectedLayer: last,
+            selectedClipId: null,
+          };
+        }
+
+        const allVideos: SelectedLayerItem[] = project.clips.map((c) => ({
+          kind: 'video' as const,
+          id: c.id,
+        }));
+        const allSelectedNow =
+          allVideos.length > 0 &&
+          allVideos.every((v) =>
+            state.multiSelectedLayers.some((s) => s.kind === 'video' && s.id === v.id),
+          );
+        const next = allSelectedNow ? [] : allVideos;
+        const last = next[next.length - 1] ?? null;
+        return {
+          multiSelectMode: true,
+          multiSelectedLayers: next,
+          selectedLayer: last,
+          selectedClipId: last?.kind === 'video' ? last.id : null,
+        };
+      }),
+
+    reorderSelectedClipBlock: (targetSlotIndex) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const videoIds = state.multiSelectedLayers
+        .filter((x) => x.kind === 'video')
+        .map((x) => x.id);
+      if (videoIds.length === 0) return;
+
+      const res = reorderVideoClipBlock(project.clips, videoIds, targetSlotIndex);
+      if (!res.moved) return;
+
+      let updated: Project = { ...project, clips: res.clips };
+      const freeItems = state.multiSelectedLayers.filter((x) => x.kind !== 'video');
+      if (freeItems.length > 0 && Math.abs(res.deltaStartSec) > 0.001) {
+        const bounds = computeFreeLayerBlockBounds(project, freeItems);
+        if (bounds) {
+          updated = shiftFreeLayersByDelta(
+            updated,
+            bounds.freeItems,
+            bounds.initStarts,
+            res.deltaStartSec,
+          ).project;
+        }
+      }
+
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        videoIds.length > 1 ? `Bloco de ${videoIds.length} clipes movido` : 'Ordem dos clipes atualizada',
+      );
+    },
+
+    shiftSelectedClipBlock: (direction) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const videoIds = state.multiSelectedLayers
+        .filter((x) => x.kind === 'video')
+        .map((x) => x.id);
+      if (videoIds.length === 0) return;
+
+      const res = shiftVideoClipBlockByStep(project.clips, videoIds, direction);
+      if (!res.moved) {
+        state.showToast(direction < 0 ? 'Bloco já está no início' : 'Bloco já está no final');
+        return;
+      }
+
+      let updated: Project = { ...project, clips: res.clips };
+      const freeItems = state.multiSelectedLayers.filter((x) => x.kind !== 'video');
+      if (freeItems.length > 0 && Math.abs(res.deltaStartSec) > 0.001) {
+        const bounds = computeFreeLayerBlockBounds(project, freeItems);
+        if (bounds) {
+          updated = shiftFreeLayersByDelta(
+            updated,
+            bounds.freeItems,
+            bounds.initStarts,
+            res.deltaStartSec,
+          ).project;
+        }
+      }
+
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(`Bloco de ${videoIds.length} clipes movido`);
+    },
+
+    moveFreeLayerBlockAbsolute: (items, initStarts, rawDeltaSec, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || items.length === 0) return;
+      const { project: updated } = shiftFreeLayersByDelta(project, items, initStarts, rawDeltaSec);
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    nudgeSelectedFreeBlock: (deltaSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const bounds = computeFreeLayerBlockBounds(project, state.multiSelectedLayers);
+      if (!bounds) return;
+      const { project: updated } = shiftFreeLayersByDelta(
+        project,
+        bounds.freeItems,
+        bounds.initStarts,
+        deltaSec,
+      );
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+    },
+
+    alignSelectedFreeBlockToTime: (timeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const bounds = computeFreeLayerBlockBounds(project, state.multiSelectedLayers);
+      if (!bounds) return;
+      const delta = Math.max(0, timeSec) - bounds.minStart;
+      const { project: updated } = shiftFreeLayersByDelta(
+        project,
+        bounds.freeItems,
+        bounds.initStarts,
+        delta,
+      );
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(`Bloco alinhado em ${Math.max(0, timeSec).toFixed(2)}s`);
+    },
+
+    deleteMultiSelectedLayers: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || state.multiSelectedLayers.length === 0) return null;
+
+      const videoIds = new Set(
+        state.multiSelectedLayers.filter((x) => x.kind === 'video').map((x) => x.id),
+      );
+      const ovIds = new Set(
+        state.multiSelectedLayers.filter((x) => x.kind === 'overlay').map((x) => x.id),
+      );
+      const adjIds = new Set(
+        state.multiSelectedLayers.filter((x) => x.kind === 'adjustment').map((x) => x.id),
+      );
+      const audIds = new Set(
+        state.multiSelectedLayers.filter((x) => x.kind === 'audio').map((x) => x.id),
+      );
+      const txtIds = new Set(
+        state.multiSelectedLayers.filter((x) => x.kind === 'text').map((x) => x.id),
+      );
+
+      let junctionTime = 0;
+      let nextClips = project.clips;
+      if (videoIds.size > 0) {
+        const firstDeleted = project.clips.find((c) => videoIds.has(c.id));
+        const deletedStart = firstDeleted ? firstDeleted.timelineStart : 0;
+        nextClips = recomputeTimelineStarts(project.clips.filter((c) => !videoIds.has(c.id))).map(
+          (c, i, arr) =>
+            i === arr.length - 1 && c.transitionOut ? { ...c, transitionOut: undefined } : c,
+        );
+        const total = nextClips.reduce((acc, c) => acc + getClipDuration(c), 0);
+        junctionTime = Math.max(0, Math.min(total, deletedStart));
+      }
+
+      const updated: Project = {
+        ...project,
+        clips: nextClips,
+        overlayClips: (project.overlayClips || []).filter((o) => !ovIds.has(o.id)),
+        adjustmentClips: (project.adjustmentClips || []).filter((a) => !adjIds.has(a.id)),
+        audioClips: (project.audioClips || []).filter((a) => !audIds.has(a.id)),
+        textClips: (project.textClips || []).filter((t) => !txtIds.has(t.id)),
+      };
+
+      const count = state.multiSelectedLayers.length;
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: null,
+        selectedLayer: null,
+        multiSelectMode: false,
+        multiSelectedLayers: [],
+        activeDrawer: null,
+        adjustTarget: 'global',
+        maskTarget: 'global',
+      });
+      scheduleAutoSave(updated, set);
+      state.showToast(`${count} item(ns) removidos`);
+      return { updatedProject: updated, junctionTime };
+    },
 
     setActiveDrawer: (drawer, target) =>
       set((state) => {
@@ -3256,6 +3568,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
           ? state.selectedClipId
           : null,
         selectedLayer: null,
+        multiSelectedLayers: state.multiSelectedLayers.filter((item) => {
+          if (item.kind === 'video') return prev.clips.some((c) => c.id === item.id);
+          if (item.kind === 'overlay') return (prev.overlayClips || []).some((o) => o.id === item.id);
+          if (item.kind === 'adjustment') return (prev.adjustmentClips || []).some((a) => a.id === item.id);
+          if (item.kind === 'audio') return (prev.audioClips || []).some((a) => a.id === item.id);
+          return (prev.textClips || []).some((t) => t.id === item.id);
+        }),
       });
       scheduleAutoSave(prev, set);
     },
@@ -3275,6 +3594,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
           ? state.selectedClipId
           : null,
         selectedLayer: null,
+        multiSelectedLayers: state.multiSelectedLayers.filter((item) => {
+          if (item.kind === 'video') return next.clips.some((c) => c.id === item.id);
+          if (item.kind === 'overlay') return (next.overlayClips || []).some((o) => o.id === item.id);
+          if (item.kind === 'adjustment') return (next.adjustmentClips || []).some((a) => a.id === item.id);
+          if (item.kind === 'audio') return (next.audioClips || []).some((a) => a.id === item.id);
+          return (next.textClips || []).some((t) => t.id === item.id);
+        }),
       });
       scheduleAutoSave(next, set);
     },

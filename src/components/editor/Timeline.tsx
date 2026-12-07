@@ -1,5 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  CheckSquare,
   Film,
   GripVertical,
   Layers,
@@ -19,6 +21,7 @@ import {
   assignTimelineLanes,
   collectTimelineSnapTargets,
   computeFitTimelinePxPerSec,
+  computeFreeLayerBlockBounds,
   computeTimelineTickStepSec,
   computeUniformTileDropIndex,
   computeUniformTileShiftPx,
@@ -28,6 +31,7 @@ import {
   getOverlayClipDuration,
   getTotalProjectDuration,
   getTotalTimelineDuration,
+  reorderVideoClipBlock,
   reorderVideoClips,
   snapMoveSpanToTargets,
   snapTimeToTargets,
@@ -35,7 +39,7 @@ import {
 } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
-import type { Project } from '../../types/editor';
+import type { Project, SelectedLayerItem } from '../../types/editor';
 import { formatTimeShort } from '../../utils/format';
 
 interface TimelineProps {
@@ -52,6 +56,8 @@ const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 interface UniformReorderState {
   pointerId: number;
   clipId: string;
+  movingIds: string[];
+  remainingClips: Project['clips'];
   fromIndex: number;
   toIndex: number;
   pointerLocalX: number;
@@ -137,19 +143,36 @@ type ActiveDragOp =
       initStart: number;
       moved: boolean;
       beforeSnapshot: Project;
+    }
+  | {
+      kind: 'multi-free-move';
+      tappedItem: SelectedLayerItem;
+      items: SelectedLayerItem[];
+      initStarts: Record<string, number>;
+      blockMinStart: number;
+      blockDuration: number;
+      excludeSet: Set<string>;
+      startX: number;
+      moved: boolean;
+      beforeSnapshot: Project;
     };
 
 export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
   const mediaMap = useEditorStore((s) => s.mediaMap);
   const selectedLayer = useEditorStore((s) => s.selectedLayer);
+  const multiSelectMode = useEditorStore((s) => s.multiSelectMode);
+  const multiSelectedLayers = useEditorStore((s) => s.multiSelectedLayers);
   const pxPerSec = useEditorStore((s) => s.pxPerSec);
 
   const selectClip = useEditorStore((s) => s.selectClip);
   const selectLayer = useEditorStore((s) => s.selectLayer);
+  const setMultiSelectMode = useEditorStore((s) => s.setMultiSelectMode);
+  const toggleMultiSelectItem = useEditorStore((s) => s.toggleMultiSelectItem);
   const setPxPerSec = useEditorStore((s) => s.setPxPerSec);
   const trimClipAbsolute = useEditorStore((s) => s.trimClipAbsolute);
   const reorderClips = useEditorStore((s) => s.reorderClips);
+  const reorderSelectedClipBlock = useEditorStore((s) => s.reorderSelectedClipBlock);
   const openTransitionForClip = useEditorStore((s) => s.openTransitionForClip);
   const trimOverlayClipAbsolute = useEditorStore((s) => s.trimOverlayClipAbsolute);
   const moveOverlayClipAbsolute = useEditorStore((s) => s.moveOverlayClipAbsolute);
@@ -159,7 +182,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const moveAudioClipAbsolute = useEditorStore((s) => s.moveAudioClipAbsolute);
   const setTextClipSpan = useEditorStore((s) => s.setTextClipSpan);
   const moveTextClipAbsolute = useEditorStore((s) => s.moveTextClipAbsolute);
+  const moveFreeLayerBlockAbsolute = useEditorStore((s) => s.moveFreeLayerBlockAbsolute);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
+  const showToast = useEditorStore((s) => s.showToast);
   const toggleGlobalMuted = useEditorStore((s) => s.toggleGlobalMuted);
   const setShowMediaPicker = useEditorStore((s) => s.setShowMediaPicker);
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
@@ -294,6 +319,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const centerOffsetPx = containerWidth / 2;
   const initialTrackTransform = `translate3d(${(centerOffsetPx - playback.getTime() * pxPerSec).toFixed(2)}px, 0, 0)`;
 
+  const selectedKeySet = useMemo(
+    () => new Set(multiSelectedLayers.map((x) => `${x.kind}:${x.id}`)),
+    [multiSelectedLayers],
+  );
+  const selectedVideoIdSet = useMemo(
+    () => new Set(multiSelectedLayers.filter((x) => x.kind === 'video').map((x) => x.id)),
+    [multiSelectedLayers],
+  );
+  const selectedFreeItems = useMemo(
+    () => multiSelectedLayers.filter((x) => x.kind !== 'video'),
+    [multiSelectedLayers],
+  );
+
   const enterUniformReorder = (
     clipId: string,
     clipIdx: number,
@@ -303,31 +341,53 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     if (project.clips.length < 2) return;
     const el = containerRef.current;
     if (!el) return;
+
+    const isBlockReorder = selectedVideoIdSet.has(clipId) && selectedVideoIdSet.size >= 2;
+    const movingIds = isBlockReorder
+      ? project.clips.filter((c) => selectedVideoIdSet.has(c.id)).map((c) => c.id)
+      : [clipId];
+    const movingSet = new Set(movingIds);
+    const remainingClips = project.clips.filter((c) => !movingSet.has(c.id));
+    if (remainingClips.length === 0) {
+      showToast('Todos os clipes já estão no bloco');
+      return;
+    }
+
     clearLongPress();
     panStateRef.current = null;
     pinchStartRef.current = null;
     if (playback.getIsPlaying()) playback.pause();
-    selectClip(clipId);
+    if (!isBlockReorder) {
+      selectClip(clipId);
+    }
+
+    const firstMovingIdx = project.clips.findIndex((c) => movingSet.has(c.id));
+    const initialSlot = isBlockReorder
+      ? project.clips.slice(0, firstMovingIdx).filter((c) => !movingSet.has(c.id)).length
+      : clipIdx;
+    const tileCount = isBlockReorder ? remainingClips.length + 1 : project.clips.length;
 
     const rect = el.getBoundingClientRect();
     const w = rect.width || containerWidth || 390;
     const pointerLocalX = Math.max(0, Math.min(w, clientX - rect.left));
     const layout = computeUniformTileStripLayout(
-      project.clips.length,
+      tileCount,
       w,
       REORDER_TILE_W,
       REORDER_TILE_GAP,
       REORDER_TILE_PAD_X,
     );
     const idealScrollX =
-      layout.baseOffsetX + clipIdx * layout.stride + REORDER_TILE_W * 0.5 - pointerLocalX;
+      layout.baseOffsetX + initialSlot * layout.stride + REORDER_TILE_W * 0.5 - pointerLocalX;
     const initialScrollX = Math.max(0, Math.min(layout.maxScrollX, idealScrollX));
 
     const nextState: UniformReorderState = {
       pointerId,
       clipId,
-      fromIndex: clipIdx,
-      toIndex: clipIdx,
+      movingIds,
+      remainingClips,
+      fromIndex: initialSlot,
+      toIndex: initialSlot,
       pointerLocalX,
       scrollX: initialScrollX,
     };
@@ -361,8 +421,10 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
         autoScrollRafRef.current = null;
         return;
       }
+      const tileCount =
+        cur.movingIds.length >= 2 ? cur.remainingClips.length + 1 : project.clips.length;
       const layout = computeUniformTileStripLayout(
-        project.clips.length,
+        tileCount,
         w,
         REORDER_TILE_W,
         REORDER_TILE_GAP,
@@ -376,7 +438,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           nextScrollX,
           REORDER_TILE_W,
           REORDER_TILE_GAP,
-          project.clips.length,
+          tileCount,
         );
         if (nextTo !== cur.toIndex) {
           try {
@@ -475,8 +537,12 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       const rect = el?.getBoundingClientRect();
       const w = rect?.width || containerWidth || 390;
       const pointerLocalX = Math.max(0, Math.min(w, e.clientX - (rect?.left ?? 0)));
+      const tileCount =
+        activeReorder.movingIds.length >= 2
+          ? activeReorder.remainingClips.length + 1
+          : project.clips.length;
       const layout = computeUniformTileStripLayout(
-        project.clips.length,
+        tileCount,
         w,
         REORDER_TILE_W,
         REORDER_TILE_GAP,
@@ -488,7 +554,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
         activeReorder.scrollX,
         REORDER_TILE_W,
         REORDER_TILE_GAP,
-        project.clips.length,
+        tileCount,
       );
       if (nextTo !== activeReorder.toIndex) {
         try {
@@ -563,7 +629,24 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       setUniformReorder(null);
       panStateRef.current = null;
       suppressClickUntilRef.current = performance.now() + 260;
-      if (activeReorder.toIndex !== activeReorder.fromIndex) {
+      if (activeReorder.movingIds.length >= 2) {
+        const res = reorderVideoClipBlock(
+          project.clips,
+          activeReorder.movingIds,
+          activeReorder.toIndex,
+        );
+        if (res.moved) {
+          reorderSelectedClipBlock(activeReorder.toIndex);
+          const movedAnchor = res.anchorClipId
+            ? res.clips.find((c) => c.id === res.anchorClipId)
+            : null;
+          if (movedAnchor) {
+            playback.seek(
+              movedAnchor.timelineStart + Math.min(0.15, getClipDuration(movedAnchor) * 0.25),
+            );
+          }
+        }
+      } else if (activeReorder.toIndex !== activeReorder.fromIndex) {
         const previewReordered = reorderVideoClips(
           project.clips,
           activeReorder.fromIndex,
@@ -584,7 +667,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     if (activePointersRef.current.size === 0 && panStateRef.current) {
       if (!panStateRef.current.moved) {
         const clickedClip = (e.target as HTMLElement).closest('[data-clip-id]');
-        if (!clickedClip) {
+        if (!clickedClip && !multiSelectMode) {
           selectLayer(null);
         }
       }
@@ -639,6 +722,22 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     if (op.kind === 'video-trim') {
       updateSnapGuide(null);
       trimClipAbsolute(op.clipId, op.edge, op.initTrimStart, op.initTrimEnd, totalDeltaSec);
+      return;
+    }
+
+    if (op.kind === 'multi-free-move') {
+      if (Math.abs(totalDx) > 4) op.moved = true;
+      if (op.moved) {
+        const targets = collectTimelineSnapTargets(project, playback.getTime(), op.excludeSet);
+        const snap = snapMoveSpanToTargets(
+          op.blockMinStart + totalDeltaSec,
+          op.blockDuration,
+          targets,
+          pxPerSec,
+        );
+        updateSnapGuide(snap.snappedTo);
+        moveFreeLayerBlockAbsolute(op.items, op.initStarts, snap.start - op.blockMinStart, false);
+      }
       return;
     }
 
@@ -755,7 +854,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     if (!op) return;
     e.stopPropagation();
     updateSnapGuide(null);
-    if (
+    if (op.kind === 'multi-free-move' && !op.moved) {
+      toggleMultiSelectItem(op.tappedItem);
+    } else if (
       op.kind === 'video-trim' ||
       op.kind === 'overlay-trim' ||
       op.kind === 'adj-trim' ||
@@ -766,6 +867,56 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       commitHistorySnapshot(op.beforeSnapshot);
     }
     dragOpRef.current = null;
+  };
+
+  const handleFreeLayerPointerDown = (
+    e: React.PointerEvent<HTMLElement>,
+    kind: 'overlay' | 'adjustment' | 'audio' | 'text',
+    id: string,
+    initStart: number,
+    singleMoveKind: 'overlay-move' | 'adj-move' | 'audio-move' | 'text-move',
+  ) => {
+    if ((e.target as HTMLElement).closest('[data-trim-handle="true"]')) return;
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      e.stopPropagation();
+      if (playback.getIsPlaying()) playback.pause();
+      toggleMultiSelectItem({ kind, id });
+      return;
+    }
+    if (multiSelectMode) {
+      const alreadySel = selectedKeySet.has(`${kind}:${id}`);
+      if (alreadySel && selectedFreeItems.length >= 2) {
+        const bounds = computeFreeLayerBlockBounds(project, selectedFreeItems);
+        if (bounds) {
+          beginDragOp(e, {
+            kind: 'multi-free-move',
+            tappedItem: { kind, id },
+            items: bounds.freeItems,
+            initStarts: bounds.initStarts,
+            blockMinStart: bounds.minStart,
+            blockDuration: Math.max(0.1, bounds.maxEnd - bounds.minStart),
+            excludeSet: new Set(bounds.freeItems.map((x) => x.id)),
+            startX: e.clientX,
+            moved: false,
+            beforeSnapshot: structuredClone(project),
+          });
+          return;
+        }
+      }
+      e.stopPropagation();
+      if (playback.getIsPlaying()) playback.pause();
+      toggleMultiSelectItem({ kind, id });
+      return;
+    }
+    selectLayer({ kind, id });
+    beginDragOp(e, {
+      kind: singleMoveKind,
+      clipId: id,
+      startX: e.clientX,
+      initStart,
+      moved: false,
+      beforeSnapshot: structuredClone(project),
+    });
   };
 
   const overlayClips = project.overlayClips || [];
@@ -825,7 +976,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
   const reorderLayout = uniformReorder
     ? computeUniformTileStripLayout(
-        project.clips.length,
+        uniformReorder.movingIds.length >= 2
+          ? uniformReorder.remainingClips.length + 1
+          : project.clips.length,
         containerWidth,
         REORDER_TILE_W,
         REORDER_TILE_GAP,
@@ -873,7 +1026,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             </span>
           </div>
 
-          {/* Uniform Equal-Width Tile Strip */}
+          {/* Uniform Equal-Width Tile Strip (Single Clip OR Multi-Clip Block!) */}
           <div style={{ position: 'relative', height: REORDER_TILE_H + 14, width: '100%' }}>
             {/* Glowing cyan target slot placeholder */}
             <div
@@ -887,121 +1040,289 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               }}
             />
 
-            {project.clips.map((clip, idx) => {
-              const dur = getClipDuration(clip);
-              const asset = mediaMap[clip.mediaId];
-              const thumbs = asset?.thumbnails ?? [];
-              const refDur = Math.max(0.1, asset?.duration || clip.sourceDuration || 1);
-              const midRatio = Math.max(
-                0,
-                Math.min(0.999, ((clip.trimStart + clip.trimEnd) * 0.5) / refDur),
-              );
-              const thumbSrc =
-                thumbs.length > 0
-                  ? thumbs[Math.min(thumbs.length - 1, Math.floor(midRatio * thumbs.length))]
-                  : undefined;
+            {uniformReorder.movingIds.length >= 2 ? (
+              (() => {
+                const movingSet = new Set(uniformReorder.movingIds);
+                const blockClips = project.clips.filter((c) => movingSet.has(c.id));
+                const blockDur = blockClips.reduce((acc, c) => acc + getClipDuration(c), 0);
+                const firstClip = blockClips[0];
+                const firstAsset = firstClip ? mediaMap[firstClip.mediaId] : undefined;
+                const firstThumb = firstAsset?.thumbnails?.[0];
+                const grabbedLeft = Math.max(
+                  6,
+                  Math.min(
+                    containerWidth - REORDER_TILE_W - 6,
+                    uniformReorder.pointerLocalX - REORDER_TILE_W * 0.5,
+                  ),
+                );
+                return (
+                  <>
+                    {uniformReorder.remainingClips.map((clip, rIdx) => {
+                      const dur = getClipDuration(clip);
+                      const slot = rIdx >= uniformReorder.toIndex ? rIdx + 1 : rIdx;
+                      const origIdx = project.clips.findIndex((c) => c.id === clip.id);
+                      const thumbSrc = mediaMap[clip.mediaId]?.thumbnails?.[0];
+                      const left =
+                        reorderLayout.baseOffsetX -
+                        uniformReorder.scrollX +
+                        slot * reorderLayout.stride;
+                      return (
+                        <div
+                          key={clip.id}
+                          data-testid={`reorder-tile-${clip.id}`}
+                          data-reorder-tile="true"
+                          className="cc-reorder-tile"
+                          style={{
+                            top: 6,
+                            left,
+                            width: REORDER_TILE_W,
+                            height: REORDER_TILE_H,
+                          }}
+                        >
+                          {thumbSrc ? (
+                            <img
+                              src={thumbSrc}
+                              alt=""
+                              draggable={false}
+                              style={{ width: '100%', height: '100%', objectFit: 'cover', pointerEvents: 'none' }}
+                            />
+                          ) : (
+                            <div
+                              style={{
+                                width: '100%',
+                                height: '100%',
+                                background: 'linear-gradient(135deg, #1f242c, #14161a)',
+                              }}
+                            />
+                          )}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              position: 'absolute',
+                              top: 4,
+                              left: 4,
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              background: 'rgba(0,0,0,0.78)',
+                              color: '#ffffff',
+                              fontSize: 9,
+                              fontWeight: 800,
+                            }}
+                          >
+                            #{origIdx + 1}
+                          </span>
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              position: 'absolute',
+                              bottom: 4,
+                              left: 4,
+                              right: 4,
+                              textAlign: 'center',
+                              padding: '1px 4px',
+                              borderRadius: 4,
+                              background: 'rgba(0,0,0,0.78)',
+                              color: '#f3f4f6',
+                              fontSize: 9,
+                              fontWeight: 700,
+                            }}
+                          >
+                            {dur.toFixed(1)}s
+                          </span>
+                        </div>
+                      );
+                    })}
 
-              const isGrabbed = idx === uniformReorder.fromIndex;
-              const shiftPx = computeUniformTileShiftPx(
-                idx,
-                uniformReorder.fromIndex,
-                uniformReorder.toIndex,
-                reorderLayout.stride,
-              );
-              const baseLeft =
-                reorderLayout.baseOffsetX - uniformReorder.scrollX + idx * reorderLayout.stride;
-              const grabbedLeft = Math.max(
-                6,
-                Math.min(
-                  containerWidth - REORDER_TILE_W - 6,
-                  uniformReorder.pointerLocalX - REORDER_TILE_W * 0.5,
-                ),
-              );
-
-              return (
-                <div
-                  key={clip.id}
-                  data-testid={`reorder-tile-${clip.id}`}
-                  data-reorder-tile="true"
-                  className={`cc-reorder-tile ${isGrabbed ? 'grabbed' : ''}`}
-                  style={{
-                    top: 6,
-                    left: isGrabbed ? grabbedLeft : baseLeft,
-                    width: REORDER_TILE_W,
-                    height: REORDER_TILE_H,
-                    transform: isGrabbed
-                      ? 'translate3d(0, -8px, 0) scale(1.1)'
-                      : `translate3d(${shiftPx}px, 0, 0)`,
-                  }}
-                >
-                  {thumbSrc ? (
-                    <img
-                      src={thumbSrc}
-                      alt=""
-                      draggable={false}
-                      style={{
-                        width: '100%',
-                        height: '100%',
-                        objectFit: 'cover',
-                        display: 'block',
-                        pointerEvents: 'none',
-                      }}
-                    />
-                  ) : (
                     <div
+                      data-testid="reorder-block-tile"
+                      data-reorder-tile="true"
+                      className="cc-reorder-tile grabbed block-stack"
                       style={{
-                        width: '100%',
-                        height: '100%',
-                        background: 'linear-gradient(135deg, #1f242c, #14161a)',
+                        top: 6,
+                        left: grabbedLeft,
+                        width: REORDER_TILE_W,
+                        height: REORDER_TILE_H,
+                        transform: 'translate3d(0, -8px, 0) scale(1.08)',
                       }}
-                    />
-                  )}
+                    >
+                      {firstThumb ? (
+                        <img
+                          src={firstThumb}
+                          alt=""
+                          draggable={false}
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            objectFit: 'cover',
+                            borderRadius: 8,
+                            pointerEvents: 'none',
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            borderRadius: 8,
+                            background: 'linear-gradient(135deg, #0d2b30, #14161a)',
+                          }}
+                        />
+                      )}
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          position: 'absolute',
+                          top: 4,
+                          left: 4,
+                          padding: '1px 5px',
+                          borderRadius: 4,
+                          background: '#00E5DF',
+                          color: '#000000',
+                          fontSize: 8.5,
+                          fontWeight: 800,
+                        }}
+                      >
+                        Bloco · {blockClips.length}
+                      </span>
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          position: 'absolute',
+                          bottom: 4,
+                          left: 4,
+                          right: 4,
+                          textAlign: 'center',
+                          padding: '1px 4px',
+                          borderRadius: 4,
+                          background: 'rgba(0,0,0,0.82)',
+                          color: '#00E5DF',
+                          fontSize: 9,
+                          fontWeight: 800,
+                        }}
+                      >
+                        {blockDur.toFixed(1)}s
+                      </span>
+                    </div>
+                  </>
+                );
+              })()
+            ) : (
+              project.clips.map((clip, idx) => {
+                const dur = getClipDuration(clip);
+                const asset = mediaMap[clip.mediaId];
+                const thumbs = asset?.thumbnails ?? [];
+                const refDur = Math.max(0.1, asset?.duration || clip.sourceDuration || 1);
+                const midRatio = Math.max(
+                  0,
+                  Math.min(0.999, ((clip.trimStart + clip.trimEnd) * 0.5) / refDur),
+                );
+                const thumbSrc =
+                  thumbs.length > 0
+                    ? thumbs[Math.min(thumbs.length - 1, Math.floor(midRatio * thumbs.length))]
+                    : undefined;
 
-                  {/* Clip Order Badge */}
-                  <span
-                    className="tabular-nums"
+                const isGrabbed = idx === uniformReorder.fromIndex;
+                const shiftPx = computeUniformTileShiftPx(
+                  idx,
+                  uniformReorder.fromIndex,
+                  uniformReorder.toIndex,
+                  reorderLayout.stride,
+                );
+                const baseLeft =
+                  reorderLayout.baseOffsetX - uniformReorder.scrollX + idx * reorderLayout.stride;
+                const grabbedLeft = Math.max(
+                  6,
+                  Math.min(
+                    containerWidth - REORDER_TILE_W - 6,
+                    uniformReorder.pointerLocalX - REORDER_TILE_W * 0.5,
+                  ),
+                );
+
+                return (
+                  <div
+                    key={clip.id}
+                    data-testid={`reorder-tile-${clip.id}`}
+                    data-reorder-tile="true"
+                    className={`cc-reorder-tile ${isGrabbed ? 'grabbed' : ''}`}
                     style={{
-                      position: 'absolute',
-                      top: 4,
-                      left: 4,
-                      padding: '1px 5px',
-                      borderRadius: 4,
-                      background: isGrabbed ? '#00E5DF' : 'rgba(0,0,0,0.78)',
-                      color: isGrabbed ? '#000000' : '#ffffff',
-                      fontSize: 9,
-                      fontWeight: 800,
-                      lineHeight: 1.2,
+                      top: 6,
+                      left: isGrabbed ? grabbedLeft : baseLeft,
+                      width: REORDER_TILE_W,
+                      height: REORDER_TILE_H,
+                      transform: isGrabbed
+                        ? 'translate3d(0, -8px, 0) scale(1.1)'
+                        : `translate3d(${shiftPx}px, 0, 0)`,
                     }}
                   >
-                    #{idx + 1}
-                  </span>
+                    {thumbSrc ? (
+                      <img
+                        src={thumbSrc}
+                        alt=""
+                        draggable={false}
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          objectFit: 'cover',
+                          display: 'block',
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    ) : (
+                      <div
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          background: 'linear-gradient(135deg, #1f242c, #14161a)',
+                        }}
+                      />
+                    )}
 
-                  {/* Duration Pill */}
-                  <span
-                    className="tabular-nums"
-                    style={{
-                      position: 'absolute',
-                      bottom: 4,
-                      left: 4,
-                      right: 4,
-                      textAlign: 'center',
-                      padding: '1px 4px',
-                      borderRadius: 4,
-                      background: 'rgba(0,0,0,0.78)',
-                      color: '#f3f4f6',
-                      fontSize: 9,
-                      fontWeight: 700,
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {dur.toFixed(1)}s
-                    {clip.speed !== 1 ? ` · ${clip.speed}x` : ''}
-                  </span>
-                </div>
-              );
-            })}
+                    {/* Clip Order Badge */}
+                    <span
+                      className="tabular-nums"
+                      style={{
+                        position: 'absolute',
+                        top: 4,
+                        left: 4,
+                        padding: '1px 5px',
+                        borderRadius: 4,
+                        background: isGrabbed ? '#00E5DF' : 'rgba(0,0,0,0.78)',
+                        color: isGrabbed ? '#000000' : '#ffffff',
+                        fontSize: 9,
+                        fontWeight: 800,
+                        lineHeight: 1.2,
+                      }}
+                    >
+                      #{idx + 1}
+                    </span>
+
+                    {/* Duration Pill */}
+                    <span
+                      className="tabular-nums"
+                      style={{
+                        position: 'absolute',
+                        bottom: 4,
+                        left: 4,
+                        right: 4,
+                        textAlign: 'center',
+                        padding: '1px 4px',
+                        borderRadius: 4,
+                        background: 'rgba(0,0,0,0.78)',
+                        color: '#f3f4f6',
+                        fontSize: 9,
+                        fontWeight: 700,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {dur.toFixed(1)}s
+                      {clip.speed !== 1 ? ` · ${clip.speed}x` : ''}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       ) : (
@@ -1029,6 +1350,46 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               }}
             />
           )}
+
+      {/* Multi-Select Block Toggle Pill (Top-Left of Timeline Ruler) */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 3,
+          left: 8,
+          zIndex: 35,
+          display: 'flex',
+          alignItems: 'center',
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          data-testid="timeline-multiselect-btn"
+          onClick={() => setMultiSelectMode(!multiSelectMode)}
+          style={{
+            background: multiSelectMode ? 'rgba(0, 229, 223, 0.2)' : 'rgba(18,18,20,0.86)',
+            border: multiSelectMode
+              ? '1px solid #00E5DF'
+              : '1px solid rgba(255,255,255,0.12)',
+            color: multiSelectMode ? '#00E5DF' : '#d1d5db',
+            borderRadius: 999,
+            padding: '2px 8px',
+            fontSize: 10,
+            fontWeight: 700,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            cursor: 'pointer',
+          }}
+          title="Selecionar vários clipes ou camadas para mover em bloco"
+        >
+          <CheckSquare size={11} />
+          <span>
+            {multiSelectMode ? `${multiSelectedLayers.length} sel.` : 'Selecionar'}
+          </span>
+        </button>
+      </div>
 
       {/* Discrete Zoom Controls */}
       <div
@@ -1209,8 +1570,12 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const dur = getClipDuration(clip);
               const left = clip.timelineStart * pxPerSec;
               const width = Math.max(3, dur * pxPerSec);
+              const isMultiSelected = selectedKeySet.has(`video:${clip.id}`);
               const isSelected =
-                selectedLayer?.kind === 'video' && selectedLayer.id === clip.id;
+                isMultiSelected ||
+                (!multiSelectMode &&
+                  selectedLayer?.kind === 'video' &&
+                  selectedLayer.id === clip.id);
               const asset = mediaMap[clip.mediaId];
               const thumbs = asset?.thumbnails ?? [];
               const thumbCount =
@@ -1232,7 +1597,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   data-video-clip-idx={clipIdx}
                   data-video-clip-id={clip.id}
                   data-testid={`timeline-clip-${clip.id}`}
-                  className={`cc-clip-block ${isSelected ? 'selected' : ''}`}
+                  className={`cc-clip-block ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
                   style={{
                     left,
                     width,
@@ -1240,6 +1605,10 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   onClick={(e) => {
                     e.stopPropagation();
                     if (performance.now() < suppressClickUntilRef.current) return;
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || multiSelectMode) {
+                      toggleMultiSelectItem({ kind: 'video', id: clip.id });
+                      return;
+                    }
                     selectClip(clip.id);
                   }}
                 >
@@ -1335,6 +1704,13 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     />
                   ))}
 
+                  {/* Multi-Select Checkmark Badge + Duration */}
+                  {(multiSelectMode || isMultiSelected) && width >= 18 && (
+                    <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
+                      {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
+                    </span>
+                  )}
+
                   {/* Duration + Feature Badges */}
                   {width >= 34 && (
                     <div
@@ -1342,7 +1718,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                       style={{
                         position: 'absolute',
                         top: 3,
-                        left: 5,
+                        left: multiSelectMode || isMultiSelected ? 22 : 5,
                         background: 'rgba(0,0,0,0.72)',
                         color: '#ffffff',
                         fontSize: 9,
@@ -1399,8 +1775,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     </div>
                   )}
 
-                  {/* Draggable White Trim Handles */}
-                  {isSelected && (
+                  {/* Draggable White Trim Handles (single clip selection only) */}
+                  {isSelected && !multiSelectMode && (
                     <>
                       <div
                         data-trim-handle="true"
@@ -1551,8 +1927,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const left = ov.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
               const lane = overlayLanes.laneById[ov.id] ?? 0;
+              const isMultiSelected = selectedKeySet.has(`overlay:${ov.id}`);
               const isSelected =
-                selectedLayer?.kind === 'overlay' && selectedLayer.id === ov.id;
+                !multiSelectMode &&
+                selectedLayer?.kind === 'overlay' &&
+                selectedLayer.id === ov.id;
               const thumb = mediaMap[ov.mediaId]?.thumbnails?.[0];
               return (
                 <div
@@ -1561,7 +1940,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   data-clip-id={ov.id}
                   data-lane={lane}
                   data-layer-drag="true"
-                  className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
+                  className={`cc-layer-clip ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
                   style={{
                     top: lane * 32,
                     left,
@@ -1570,22 +1949,20 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     border: '1px solid rgba(56, 189, 248, 0.78)',
                     color: '#e0f2fe',
                     gap: 5,
+                    paddingLeft: multiSelectMode || isMultiSelected ? 22 : 7,
                   }}
-                  onPointerDown={(e) => {
-                    selectLayer({ kind: 'overlay', id: ov.id });
-                    beginDragOp(e, {
-                      kind: 'overlay-move',
-                      clipId: ov.id,
-                      startX: e.clientX,
-                      initStart: ov.timelineStart,
-                      moved: false,
-                      beforeSnapshot: structuredClone(project),
-                    });
-                  }}
+                  onPointerDown={(e) =>
+                    handleFreeLayerPointerDown(e, 'overlay', ov.id, ov.timelineStart, 'overlay-move')
+                  }
                   onPointerMove={moveDragOp}
                   onPointerUp={endDragOp}
                   onPointerCancel={endDragOp}
                 >
+                  {(multiSelectMode || isMultiSelected) && (
+                    <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
+                      {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
+                    </span>
+                  )}
                   {thumb && (
                     <img
                       src={thumb}
@@ -1689,8 +2066,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const left = adj.timelineStart * pxPerSec;
               const width = Math.max(6, adj.duration * pxPerSec);
               const lane = adjLanes.laneById[adj.id] ?? 0;
+              const isMultiSelected = selectedKeySet.has(`adjustment:${adj.id}`);
               const isSelected =
-                selectedLayer?.kind === 'adjustment' && selectedLayer.id === adj.id;
+                !multiSelectMode &&
+                selectedLayer?.kind === 'adjustment' &&
+                selectedLayer.id === adj.id;
               return (
                 <div
                   key={adj.id}
@@ -1698,7 +2078,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   data-testid={`adj-layer-${adj.id}`}
                   data-lane={lane}
                   data-layer-drag="true"
-                  className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
+                  className={`cc-layer-clip ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
                   style={{
                     top: lane * 32,
                     left,
@@ -1706,22 +2086,20 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     background: 'rgba(139, 92, 246, 0.34)',
                     border: '1px solid rgba(168, 85, 247, 0.7)',
                     color: '#ede9fe',
+                    paddingLeft: multiSelectMode || isMultiSelected ? 22 : 7,
                   }}
-                  onPointerDown={(e) => {
-                    selectLayer({ kind: 'adjustment', id: adj.id });
-                    beginDragOp(e, {
-                      kind: 'adj-move',
-                      clipId: adj.id,
-                      startX: e.clientX,
-                      initStart: adj.timelineStart,
-                      moved: false,
-                      beforeSnapshot: structuredClone(project),
-                    });
-                  }}
+                  onPointerDown={(e) =>
+                    handleFreeLayerPointerDown(e, 'adjustment', adj.id, adj.timelineStart, 'adj-move')
+                  }
                   onPointerMove={moveDragOp}
                   onPointerUp={endDragOp}
                   onPointerCancel={endDragOp}
                 >
+                  {(multiSelectMode || isMultiSelected) && (
+                    <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
+                      {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
+                    </span>
+                  )}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {adj.name} ({adj.duration.toFixed(1)}s)
                   </span>
@@ -1807,8 +2185,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const left = aud.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
               const lane = audioLanes.laneById[aud.id] ?? 0;
+              const isMultiSelected = selectedKeySet.has(`audio:${aud.id}`);
               const isSelected =
-                selectedLayer?.kind === 'audio' && selectedLayer.id === aud.id;
+                !multiSelectMode &&
+                selectedLayer?.kind === 'audio' &&
+                selectedLayer.id === aud.id;
               const wave = mediaMap[aud.mediaId]?.waveform ?? [];
 
               return (
@@ -1817,7 +2198,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   data-clip-id={aud.id}
                   data-lane={lane}
                   data-layer-drag="true"
-                  className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
+                  className={`cc-layer-clip ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
                   style={{
                     top: lane * 32,
                     left,
@@ -1825,22 +2206,20 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     background: 'rgba(16, 185, 129, 0.28)',
                     border: '1px solid rgba(16, 185, 129, 0.72)',
                     color: '#d1fae5',
+                    paddingLeft: multiSelectMode || isMultiSelected ? 22 : 7,
                   }}
-                  onPointerDown={(e) => {
-                    selectLayer({ kind: 'audio', id: aud.id });
-                    beginDragOp(e, {
-                      kind: 'audio-move',
-                      clipId: aud.id,
-                      startX: e.clientX,
-                      initStart: aud.timelineStart,
-                      moved: false,
-                      beforeSnapshot: structuredClone(project),
-                    });
-                  }}
+                  onPointerDown={(e) =>
+                    handleFreeLayerPointerDown(e, 'audio', aud.id, aud.timelineStart, 'audio-move')
+                  }
                   onPointerMove={moveDragOp}
                   onPointerUp={endDragOp}
                   onPointerCancel={endDragOp}
                 >
+                  {(multiSelectMode || isMultiSelected) && (
+                    <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
+                      {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
+                    </span>
+                  )}
                   {/* Visual Waveform Bars */}
                   {wave.length > 0 && (
                     <div
@@ -2027,8 +2406,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const left = txt.timelineStart * pxPerSec;
               const width = Math.max(6, txt.duration * pxPerSec);
               const lane = textLanes.laneById[txt.id] ?? 0;
+              const isMultiSelected = selectedKeySet.has(`text:${txt.id}`);
               const isSelected =
-                selectedLayer?.kind === 'text' && selectedLayer.id === txt.id;
+                !multiSelectMode &&
+                selectedLayer?.kind === 'text' &&
+                selectedLayer.id === txt.id;
 
               return (
                 <div
@@ -2037,7 +2419,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   data-testid={`text-layer-${txt.id}`}
                   data-lane={lane}
                   data-layer-drag="true"
-                  className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
+                  className={`cc-layer-clip ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
                   style={{
                     top: lane * 32,
                     left,
@@ -2045,22 +2427,20 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     background: 'rgba(245, 158, 11, 0.28)',
                     border: '1px solid rgba(245, 158, 11, 0.75)',
                     color: '#fef3c7',
+                    paddingLeft: multiSelectMode || isMultiSelected ? 22 : 7,
                   }}
-                  onPointerDown={(e) => {
-                    selectLayer({ kind: 'text', id: txt.id });
-                    beginDragOp(e, {
-                      kind: 'text-move',
-                      clipId: txt.id,
-                      startX: e.clientX,
-                      initStart: txt.timelineStart,
-                      moved: false,
-                      beforeSnapshot: structuredClone(project),
-                    });
-                  }}
+                  onPointerDown={(e) =>
+                    handleFreeLayerPointerDown(e, 'text', txt.id, txt.timelineStart, 'text-move')
+                  }
                   onPointerMove={moveDragOp}
                   onPointerUp={endDragOp}
                   onPointerCancel={endDragOp}
                 >
+                  {(multiSelectMode || isMultiSelected) && (
+                    <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
+                      {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
+                    </span>
+                  )}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     T {txt.text}
                   </span>
