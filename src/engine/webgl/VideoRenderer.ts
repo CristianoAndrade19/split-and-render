@@ -192,6 +192,7 @@ export interface RenderOverlayParams {
   opacity: number;
   blendMode: BlendModeType;
   mask?: MaskConfig;
+  adjustments?: ClipAdjustments;
 }
 
 const MASK_TYPE_INDEX: Record<MaskShapeType, number> = {
@@ -522,6 +523,7 @@ export class VideoRenderer {
       'u_ovRotRad',
       'u_ovOpacity',
       'u_blendMode',
+      'u_ovFlipY',
       'u_ovMaskType',
       'u_ovMaskCenter',
       'u_ovMaskSize',
@@ -729,34 +731,23 @@ export class VideoRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
 
-  /**
-   * Renders a single clip (Pass 1 + Pass 2) to either a target FBO or the default screen framebuffer.
-   */
-  private renderClipToTarget(params: RenderFrameParams, targetFbo: WebGLFramebuffer | null) {
+  private runPass1Grading(
+    source: TexImageSource,
+    sourceWidth: number,
+    sourceHeight: number,
+    sourceRotation: 0 | 90 | 180 | 270,
+    adjustments: ClipAdjustments,
+    opts?: {
+      sourceNext?: TexImageSource | null;
+      interpolationMode?: FrameInterpolationMode;
+      interpolationAlpha?: number;
+      mask?: MaskConfig;
+      showMaskOverlay?: boolean;
+      bypassAdjustments?: boolean;
+      runWebKitProbe?: boolean;
+    },
+  ): { fboW: number; fboH: number; displayW: number; displayH: number } {
     const gl = this.gl;
-    const {
-      source,
-      sourceWidth,
-      sourceHeight,
-      sourceRotation = 0,
-      adjustments,
-      effectPreset = 'none',
-      effectPresets,
-      mask,
-      showMaskOverlay = false,
-      canvasBackground,
-      bgImageSource,
-      bypassAdjustments = false,
-      rotation,
-      mirrorH,
-      mirrorV = false,
-      scaleMode,
-      crop,
-      keyframe,
-      pose,
-      timeSec,
-    } = params;
-
     const swappedSrc = sourceRotation === 90 || sourceRotation === 270;
     const displayW = swappedSrc ? sourceHeight : sourceWidth;
     const displayH = swappedSrc ? sourceWidth : sourceHeight;
@@ -773,18 +764,18 @@ export class VideoRenderer {
     const rawUploadH = swappedSrc ? fboW : fboH;
     this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
 
-    const interpMode = params.interpolationMode ?? 'none';
-    const interpAlpha = params.interpolationAlpha ?? 0;
+    const interpMode = opts?.interpolationMode ?? 'none';
+    const interpAlpha = opts?.interpolationAlpha ?? 0;
     const activeInterp =
       interpMode !== 'none' &&
-      Boolean(params.sourceNext) &&
+      Boolean(opts?.sourceNext) &&
       interpAlpha > 0.02 &&
       interpAlpha < 0.98;
-    if (activeInterp && params.sourceNext) {
+    if (activeInterp && opts?.sourceNext) {
       this.uploadTexSafe(
         gl.TEXTURE3,
         this.videoTexNext,
-        params.sourceNext,
+        opts.sourceNext,
         rawUploadW,
         rawUploadH,
         'videoNext',
@@ -794,9 +785,10 @@ export class VideoRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.videoTexNext);
     }
 
+    const mask = opts?.mask;
+    const bypassAdjustments = opts?.bypassAdjustments ?? false;
     const skipPass1Grading = bypassAdjustments || !hasPass1ColorWork(adjustments, mask);
 
-    // ---- PASS 1: Color Grading + Lightroom Selective Mask + GPU Frame Interpolation ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
@@ -865,43 +857,89 @@ export class VideoRenderer {
       gl.uniform1f(this.p1Locs.u_maskFeather, (mask?.feather ?? 25) / 100);
       gl.uniform1i(this.p1Locs.u_maskInvert, mask?.invert ? 1 : 0);
       gl.uniform1i(this.p1Locs.u_maskMode, mask?.mode === 'cutout' ? 1 : 0);
-      gl.uniform1i(this.p1Locs.u_maskShowOverlay, showMaskOverlay ? 1 : 0);
+      gl.uniform1i(this.p1Locs.u_maskShowOverlay, opts?.showMaskOverlay ? 1 : 0);
     }
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // One-time WebKit/iOS zero-copy verification: confirms direct GPU texImage2D(video/VideoFrame) rendered real pixels.
-    // Runs at most once on the first non-black frame (0ms overhead on all subsequent frames!).
-    const isVideoEl =
-      typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
-    const isVideoFrame =
-      typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
-    const isVideoSourceReady =
-      isVideoFrame || (isVideoEl && source.readyState >= 2);
-    if (isVideoSourceReady && this.videoUploadMode === 'probe') {
-      gl.readPixels(fboW >> 1, fboH >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.probePixel);
-      if (this.probePixel[0] + this.probePixel[1] + this.probePixel[2] > 2) {
-        this.videoUploadMode = 'direct';
-      } else {
-        // Check a tiny 16x16 staging sample to distinguish a legitimately black video frame from a WebKit GPU upload bug
-        const stage = this.ensureStagingCanvas(16, 16);
-        if (stage && this.stagingCtx) {
-          try {
-            this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, 16, 16);
-            const sample = this.stagingCtx.getImageData(8, 8, 1, 1).data;
-            if (sample[0] + sample[1] + sample[2] > 4) {
-              // Direct upload was black while 2D drawImage had real video pixels -> switch to staging fallback
-              this.videoUploadMode = 'staging';
-              this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
-              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (opts?.runWebKitProbe && this.videoUploadMode === 'probe') {
+      const isVideoEl =
+        typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
+      const isVideoFrame =
+        typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
+      const isVideoSourceReady =
+        isVideoFrame || (isVideoEl && source.readyState >= 2);
+      if (isVideoSourceReady) {
+        gl.readPixels(fboW >> 1, fboH >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.probePixel);
+        if (this.probePixel[0] + this.probePixel[1] + this.probePixel[2] > 2) {
+          this.videoUploadMode = 'direct';
+        } else {
+          const stage = this.ensureStagingCanvas(16, 16);
+          if (stage && this.stagingCtx) {
+            try {
+              this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, 16, 16);
+              const sample = this.stagingCtx.getImageData(8, 8, 1, 1).data;
+              if (sample[0] + sample[1] + sample[2] > 4) {
+                this.videoUploadMode = 'staging';
+                this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
           }
         }
       }
     }
+
+    return { fboW, fboH, displayW, displayH };
+  }
+
+  /**
+   * Renders a single clip (Pass 1 + Pass 2) to either a target FBO or the default screen framebuffer.
+   */
+  private renderClipToTarget(params: RenderFrameParams, targetFbo: WebGLFramebuffer | null) {
+    const gl = this.gl;
+    const {
+      source,
+      sourceWidth,
+      sourceHeight,
+      sourceRotation = 0,
+      adjustments,
+      effectPreset = 'none',
+      effectPresets,
+      mask,
+      showMaskOverlay = false,
+      canvasBackground,
+      bgImageSource,
+      bypassAdjustments = false,
+      rotation,
+      mirrorH,
+      mirrorV = false,
+      scaleMode,
+      crop,
+      keyframe,
+      pose,
+      timeSec,
+    } = params;
+
+    const { fboW, fboH, displayW, displayH } = this.runPass1Grading(
+      source,
+      sourceWidth,
+      sourceHeight,
+      sourceRotation,
+      adjustments,
+      {
+        sourceNext: params.sourceNext,
+        interpolationMode: params.interpolationMode,
+        interpolationAlpha: params.interpolationAlpha,
+        mask,
+        showMaskOverlay,
+        bypassAdjustments,
+        runWebKitProbe: true,
+      },
+    );
 
     // ---- PASS 2: Canvas Background, Crop, Rotation, Keyframe Zoom/Pan, Effects ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
@@ -1006,29 +1044,43 @@ export class VideoRenderer {
     startPingPongOnB: boolean,
   ) {
     const gl = this.gl;
+    const validOverlays = overlays.filter(
+      (o) => o.sourceWidth > 0 && o.sourceHeight > 0 && o.opacity > 0.005,
+    );
     let currentBaseTex = initialBaseTex;
     let writeToB = startPingPongOnB;
 
-    gl.useProgram(this.overlayProgram);
-    gl.bindVertexArray(this.vao);
-
-    for (let i = 0; i < overlays.length; i++) {
-      const ov = overlays[i];
-      if (ov.sourceWidth <= 0 || ov.sourceHeight <= 0 || ov.opacity <= 0.005) continue;
-
-      const isLast = i === overlays.length - 1;
+    for (let i = 0; i < validOverlays.length; i++) {
+      const ov = validOverlays[i];
+      const isLast = i === validOverlays.length - 1;
       const targetFbo = isLast ? null : writeToB ? this.fboScreenB : this.fboScreenA;
       const nextBaseTex = writeToB ? this.texScreenB : this.texScreenA;
 
-      const { width: ow, height: oh } = scaleSourceToBounds(
-        ov.sourceWidth,
-        ov.sourceHeight,
-        this.maxShortDim,
-        this.maxLongDim,
+      const canUsePass1ForOv = Boolean(
+        ov.adjustments &&
+          hasPass1ColorWork(ov.adjustments) &&
+          currentBaseTex !== this.texPass1,
       );
 
-      this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh, 'overlay');
+      let ovFlipY = 0;
+      if (canUsePass1ForOv && ov.adjustments) {
+        this.runPass1Grading(ov.source, ov.sourceWidth, ov.sourceHeight, 0, ov.adjustments);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texPass1);
+        ovFlipY = 1;
+      } else {
+        const { width: ow, height: oh } = scaleSourceToBounds(
+          ov.sourceWidth,
+          ov.sourceHeight,
+          this.maxShortDim,
+          this.maxLongDim,
+        );
+        this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh, 'overlay');
+        ovFlipY = 0;
+      }
 
+      gl.useProgram(this.overlayProgram);
+      gl.bindVertexArray(this.vao);
       gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
@@ -1036,6 +1088,7 @@ export class VideoRenderer {
       gl.bindTexture(gl.TEXTURE_2D, currentBaseTex);
       gl.uniform1i(this.ovLocs.u_baseTex, 0);
       gl.uniform1i(this.ovLocs.u_overlayTex, 1);
+      gl.uniform1i(this.ovLocs.u_ovFlipY, ovFlipY);
 
       gl.uniform1f(this.ovLocs.u_canvasAspect, this.canvas.width / this.canvas.height);
       gl.uniform1f(this.ovLocs.u_overlayAspect, ov.sourceWidth / ov.sourceHeight);

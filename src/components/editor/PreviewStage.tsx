@@ -284,6 +284,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     !!project &&
     (project.hasGlobalAdjustmentLayer ||
       (project.adjustmentClips || []).length > 0 ||
+      (project.overlayClips || []).some((ov) => ov.adjustments && hasAnyAdjustment(ov.adjustments)) ||
       (selectedClip ? hasAnyAdjustment(selectedClip.adjustments) : false) ||
       project.clips.some((c) => hasAnyAdjustment(c.adjustments)));
 

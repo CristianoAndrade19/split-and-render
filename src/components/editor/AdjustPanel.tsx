@@ -17,6 +17,7 @@ import {
   SunDim,
   Thermometer,
   Triangle,
+  Wand2,
   Waves,
   Wind,
 } from 'lucide-react';
@@ -86,13 +87,19 @@ export const AdjustPanel: React.FC = () => {
     selectedLayer?.kind === 'adjustment'
       ? (project.adjustmentClips || []).find((l) => l.id === selectedLayer.id) ?? null
       : null;
+  const selectedOverlayLayer =
+    selectedLayer?.kind === 'overlay'
+      ? (project.overlayClips || []).find((o) => o.id === selectedLayer.id) ?? null
+      : null;
 
   const activeAdj: ClipAdjustments =
-    adjustTarget === 'layer' && selectedAdjLayer
-      ? selectedAdjLayer.adjustments
-      : adjustTarget === 'clip' && selectedClip
-        ? selectedClip.adjustments
-        : project.globalAdjustments;
+    adjustTarget === 'overlay' && selectedOverlayLayer
+      ? selectedOverlayLayer.adjustments || createDefaultAdjustments()
+      : adjustTarget === 'layer' && selectedAdjLayer
+        ? selectedAdjLayer.adjustments
+        : adjustTarget === 'clip' && selectedClip
+          ? selectedClip.adjustments
+          : project.globalAdjustments;
 
   const handleCommitStart = () => {
     beforeCommitRef.current = structuredClone(project);
@@ -135,16 +142,17 @@ export const AdjustPanel: React.FC = () => {
         flexShrink: 0,
       }}
     >
-      {/* Top Action Bar: Aplicar a tudo | Redefinir | Target Badge | Confirmar */}
+      {/* Top Action Bar: Aplicar a tudo | Redefinir | Máscara | Match Ajuste | Target Badge | Confirmar */}
       <div
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 8,
+          gap: 6,
+          flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <button
             type="button"
             data-testid="apply-all-adjust-btn"
@@ -178,9 +186,27 @@ export const AdjustPanel: React.FC = () => {
             <Disc3 size={13} color="#f43f5e" />
             <span>Máscara</span>
           </button>
+
+          {(adjustTarget === 'clip' || adjustTarget === 'overlay') && (
+            <button
+              type="button"
+              data-testid="open-color-match-btn"
+              onClick={() => setActiveDrawer('color-match', adjustTarget)}
+              style={{
+                ...topActionBtnStyle,
+                background: 'rgba(0, 229, 223, 0.14)',
+                borderColor: 'rgba(0, 229, 223, 0.55)',
+                color: '#00E5DF',
+              }}
+              title="Igualar luz e cor automaticamente com outro vídeo do projeto"
+            >
+              <Wand2 size={13} color="#00E5DF" />
+              <span>Match Ajuste</span>
+            </button>
+          )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
           <span
             style={{
               fontSize: 10,
@@ -191,11 +217,13 @@ export const AdjustPanel: React.FC = () => {
               borderRadius: 999,
             }}
           >
-            {adjustTarget === 'layer' && selectedAdjLayer
-              ? `Camada: ${selectedAdjLayer.name}`
-              : adjustTarget === 'global'
-                ? 'Ajuste Global'
-                : selectedClip?.name || 'Clipe'}
+            {adjustTarget === 'overlay' && selectedOverlayLayer
+              ? `Camada: ${selectedOverlayLayer.name}`
+              : adjustTarget === 'layer' && selectedAdjLayer
+                ? `Camada: ${selectedAdjLayer.name}`
+                : adjustTarget === 'global'
+                  ? 'Ajuste Global'
+                  : selectedClip?.name || 'Clipe'}
           </span>
 
           <button

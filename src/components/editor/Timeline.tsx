@@ -1519,17 +1519,18 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 2: OVERLAY / PICTURE-IN-PICTURE TRACK (SOBREPOSIÇÃO - Multi-Camada) */}
+        {/* LAYER 2: OVERLAY / MULTI-LAYER VIDEO TRACK (N Camadas) */}
         <div style={{ position: 'relative', height: overlayTrackH, flexShrink: 0 }}>
           <button
             type="button"
+            data-testid="add-video-layer-track-btn"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => setActiveDrawer('overlay')}
             style={layerPillStyle('#38bdf8')}
-            title="Adicionar ou editar Sobreposição (PiP)"
+            title="Adicionar ou editar Camadas de Vídeo (PiP)"
           >
             <Layers size={11} />
-            <span>Sobrepor</span>
+            <span>{overlayClips.length > 1 ? `Vídeos (${overlayClips.length})` : '+ Vídeo'}</span>
           </button>
 
           <div
@@ -1556,6 +1557,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               return (
                 <div
                   key={ov.id}
+                  data-testid={`overlay-layer-${ov.id}`}
                   data-clip-id={ov.id}
                   data-lane={lane}
                   data-layer-drag="true"

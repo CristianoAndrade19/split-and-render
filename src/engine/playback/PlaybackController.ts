@@ -25,6 +25,7 @@ import {
   resamplePcmVarispeed,
 } from '../audio/varispeedResampler';
 import {
+  clampSafeSourceSeekTime,
   computeClipAnimationPose,
   evaluateClipKeyframes,
   findActiveTransitionAtTime,
@@ -35,6 +36,7 @@ import {
   getEffectiveAdjustmentsAtTime,
   getOverlayClipDuration,
   getTotalProjectDuration,
+  getTotalTimelineDuration,
   type AnimationPose,
 } from '../math/timelineOps';
 import { drawTextOverlays } from '../render/textOverlayRenderer';
@@ -698,7 +700,10 @@ export class PlaybackController {
   // Image cache (for Freeze Frames, Image Overlays, and Canvas Background Image)
   private imageCache = new Map<string, HTMLImageElement>();
   // Overlay video pool (keyed by OverlayClip.id)
-  private overlayVideos = new Map<string, { el: HTMLVideoElement; mediaId: string }>();
+  private overlayVideos = new Map<
+    string,
+    { el: HTMLVideoElement; mediaId: string; blobUrl?: string | null }
+  >();
   // External audio track pool (keyed by AudioTrackClip.id)
   private audioElements = new Map<string, { el: HTMLAudioElement; mediaId: string }>();
 
@@ -759,6 +764,8 @@ export class PlaybackController {
   private currentClipId: string | null = null;
   private currentClipRef: TimelineClip | null = null;
   private lastDriftSeekPerf = 0;
+  private cutSwapAtPerf = 0;
+  private pendingParkStandby = false;
   private lastPreloadedForClipId: string | null = null;
   private preloadedTargetClipId: string | null = null;
   private prerollingClipId: string | null = null;
@@ -1110,6 +1117,26 @@ export class PlaybackController {
     }
   }
 
+  private createIndependentBlobUrl(asset: MediaAsset): string | null {
+    if (asset.blob && asset.blob.size > 0 && typeof URL.createObjectURL === 'function') {
+      try {
+        return URL.createObjectURL(asset.blob);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private revokeBlobUrlSafe(url: string | null | undefined) {
+    if (!url) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+
   private syncOverlayVideoElements(project: Project) {
     const activeVideoOverlays = (project.overlayClips || []).filter((o) => o.kind === 'video');
     const activeIds = new Set(activeVideoOverlays.map((o) => o.id));
@@ -1118,6 +1145,7 @@ export class PlaybackController {
         entry.el.pause();
         entry.el.src = '';
         entry.el.remove();
+        this.revokeBlobUrlSafe(entry.blobUrl);
         this.overlayVideos.delete(id);
       }
     }
@@ -1127,14 +1155,18 @@ export class PlaybackController {
       const existing = this.overlayVideos.get(ov.id);
       if (!existing) {
         const el = this.createVideoElement('overlay');
-        el.src = asset.objectUrl;
+        const blobUrl = this.createIndependentBlobUrl(asset);
+        el.src = blobUrl || asset.objectUrl;
         el.load();
         this.domHost.appendChild(el);
-        this.overlayVideos.set(ov.id, { el, mediaId: ov.mediaId });
+        this.overlayVideos.set(ov.id, { el, mediaId: ov.mediaId, blobUrl });
       } else if (existing.mediaId !== ov.mediaId) {
-        existing.el.src = asset.objectUrl;
+        this.revokeBlobUrlSafe(existing.blobUrl);
+        const blobUrl = this.createIndependentBlobUrl(asset);
+        existing.el.src = blobUrl || asset.objectUrl;
         existing.el.load();
         existing.mediaId = ov.mediaId;
+        existing.blobUrl = blobUrl;
       }
     }
   }
@@ -1677,6 +1709,7 @@ export class PlaybackController {
     this.visualDirty = true;
     this.prerollingClipId = null;
     this.cutClockOffsetSec = 0;
+    this.pendingParkStandby = false;
     this.avgWebGlMs = 4;
     this.lastWebGlDrawPerf = 0;
     this.lastRenderedSig = '';
@@ -1708,7 +1741,11 @@ export class PlaybackController {
     this.isPlaying = false;
     this.prerollingClipId = null;
     this.cutClockOffsetSec = 0;
+    this.pendingParkStandby = false;
     this.isSeeking = false;
+    if (this.renderMode === 'hardware') {
+      this.parkVideoElement(this.getStandbyVideo());
+    }
     this.pendingSeekTime = null;
     this.renderer?.setLivePlaying(false);
     if (this.rafId !== null) {
@@ -1744,8 +1781,12 @@ export class PlaybackController {
     this.preloadedTargetClipId = null;
     this.lastPreloadedForClipId = null;
     this.cutClockOffsetSec = 0;
+    this.pendingParkStandby = false;
     const standby = this.getStandbyVideo();
     if (!standby.paused) standby.pause();
+    if (this.renderMode === 'hardware') {
+      this.parkVideoElement(standby);
+    }
     this.visualDirty = true;
     this.notifyListeners();
 
@@ -1833,7 +1874,8 @@ export class PlaybackController {
       }
     };
 
-    const seekTarget = video.readyState < 2 ? Math.max(0.001, sourceTime) : sourceTime;
+    const safeSourceTime = clampSafeSourceSeekTime(sourceTime, clip.sourceDuration);
+    const seekTarget = video.readyState < 2 ? Math.max(0.001, safeSourceTime) : safeSourceTime;
 
     if (video.readyState < 1) {
       this.isSeeking = true;
@@ -2003,6 +2045,8 @@ export class PlaybackController {
         if (this.activeSlot !== prevSlot) {
           prevVideo.pause();
           if (IS_APPLE_MOBILE) prevVideo.muted = true;
+          this.cutSwapAtPerf = performance.now();
+          this.pendingParkStandby = true;
         }
 
         this.currentClipId = clip.id;
@@ -2123,7 +2167,7 @@ export class PlaybackController {
         didSeekOnCut = true;
         this.lastDriftSeekPerf = nowPerf;
         try {
-          video.currentTime = sourceTime;
+          video.currentTime = clampSafeSourceSeekTime(sourceTime, clip.sourceDuration);
         } catch {
           // ignore
         }
@@ -2145,6 +2189,9 @@ export class PlaybackController {
 
   private syncOverlayVideosPlayback(forceSeek: boolean) {
     if (!this.project) return;
+    const activeMainVideo = this.getActiveVideo();
+    const mainAudioActiveOnApple =
+      IS_APPLE_MOBILE && !activeMainVideo.paused && !activeMainVideo.muted;
     const clips: OverlayClip[] = (this.project.overlayClips || []).filter(
       (o) => o.kind === 'video',
     );
@@ -2164,8 +2211,17 @@ export class PlaybackController {
         continue;
       }
 
-      const sourceTime = clip.trimStart + Math.max(0, this.currentTime - clip.timelineStart);
-      const shouldMute = this.project.globalMuted || clip.muted || clip.volume <= 0.001;
+      const rawSourceTime = clip.trimStart + Math.max(0, this.currentTime - clip.timelineStart);
+      const safeMaxOv =
+        clip.sourceDuration > 0.08
+          ? Math.max(clip.trimStart, Math.min(clip.trimEnd, clip.sourceDuration - 0.02))
+          : clip.trimEnd;
+      const sourceTime = Math.min(safeMaxOv, rawSourceTime);
+      const shouldMute =
+        mainAudioActiveOnApple ||
+        this.project.globalMuted ||
+        clip.muted ||
+        clip.volume <= 0.001;
       if (v.muted !== shouldMute) v.muted = shouldMute;
       if (!shouldMute) {
         const targetVol = Math.max(0, Math.min(1, clip.volume));
@@ -2271,8 +2327,12 @@ export class PlaybackController {
       this.currentClipId === hit.clip.id
     ) {
       const clipEnd = hit.clip.timelineStart + getClipDuration(hit.clip);
-      if (video.ended || (video.readyState >= 2 && video.currentTime >= hit.clip.trimEnd - 0.008)) {
-        // Clean cut to next clip without stalling
+      const clipSafeEnd =
+        hit.clip.sourceDuration > 0.08
+          ? Math.min(hit.clip.trimEnd, hit.clip.sourceDuration - 0.02)
+          : hit.clip.trimEnd;
+      if (video.ended || (video.readyState >= 2 && video.currentTime >= clipSafeEnd - 0.008)) {
+        // Clean cut to next clip without stalling or hitting trailing EOF black frame
         this.cutClockOffsetSec = 0;
         this.currentTime = clipEnd + 0.001;
       } else if (!video.paused && !video.seeking && video.readyState >= 2) {
@@ -2425,6 +2485,7 @@ export class PlaybackController {
           opacity: clip.opacity,
           blendMode: clip.blendMode,
           mask: clip.mask,
+          adjustments: clip.adjustments,
         });
       } else {
         const entry = this.overlayVideos.get(clip.id);
@@ -2441,6 +2502,7 @@ export class PlaybackController {
           opacity: clip.opacity,
           blendMode: clip.blendMode,
           mask: clip.mask,
+          adjustments: clip.adjustments,
         });
       }
     }
@@ -2592,6 +2654,14 @@ export class PlaybackController {
 
     const hit = findClipAtTime(this.project.clips, timeSec);
     if (!hit) {
+      // Never flash black on inter-clip boundaries or tiny floating-point tail overshoot
+      if (
+        this.project.clips.length > 0 &&
+        timeSec <= getTotalTimelineDuration(this.project.clips) + 0.05
+      ) {
+        this.renderTextOverlayAt(timeSec);
+        return;
+      }
       this.setRenderMode('webgl');
       this.renderer.clearBlack();
       this.renderTextOverlayAt(timeSec);
@@ -2625,13 +2695,13 @@ export class PlaybackController {
         isPlaying: this.isPlaying,
         turboMode: this.turboMode,
       });
-    const activeReady = activeVideo.readyState >= 2 && activeVideo.videoWidth > 0;
+    const activeReady =
+      activeVideo.readyState >= 2 && activeVideo.videoWidth > 0 && !activeVideo.seeking;
 
     if (canHardware && (activeReady || this.renderMode === 'hardware')) {
-      this.setRenderMode('hardware');
       if (!activeReady) {
-        // Incoming cut frame is still warming up for 1-2 frames: NEVER drop back to WebGL or flash black!
-        // Keep the previous crisp hardware frame visible behind it until activeVideo has readyState >= 2.
+        // Incoming cut frame is still warming up/seeking: NEVER switch from WebGL prematurely or flash black!
+        // Keep the previous crisp frame visible behind it until activeVideo has a decoded frame ready.
         this.renderTextOverlayAt(timeSec);
         return;
       }
@@ -2692,10 +2762,26 @@ export class PlaybackController {
         adjustments.grain > 5;
       const fxTick = hasAnimatedFx ? Math.floor(timeSec * 12) : 0;
 
-      const styleSig = `${this.activeSlot}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${cssFilter}|${clipPathCss}|${colOv.background}:${colOv.opacity.toFixed(2)}|${effOv.opacity}:${effOv.maskImage}:${fxTick}|${activePresetList.join(',')}|${vigOv.background}:${vigOv.opacity}|${pose.flashAlpha.toFixed(2)}`;
+      // During a fresh live slot cut, keep the outgoing slot visible right behind incoming zIndex=2 for ~45ms
+      // (while opacity === 1) so CoreAnimation never exposes a blank frame while swapping layers!
+      const holdStandbyBehind =
+        this.isPlaying &&
+        this.pendingParkStandby &&
+        pose.opacity >= 0.99 &&
+        standbyVideo.readyState >= 2 &&
+        standbyVideo.videoWidth > 0 &&
+        performance.now() - this.cutSwapAtPerf < 45;
+
+      const styleSig = `${this.activeSlot}|${holdStandbyBehind ? 1 : 0}|${fit}|${pose.opacity.toFixed(3)}|${txPct.toFixed(2)}|${tyPct.toFixed(2)}|${totalRotDeg.toFixed(2)}|${scaleX.toFixed(3)}|${scaleY.toFixed(3)}|${cssFilter}|${clipPathCss}|${colOv.background}:${colOv.opacity.toFixed(2)}|${effOv.opacity}:${effOv.maskImage}:${fxTick}|${activePresetList.join(',')}|${vigOv.background}:${vigOv.opacity}|${pose.flashAlpha.toFixed(2)}`;
       if (styleSig !== this.lastDirectStyleSig) {
         this.lastDirectStyleSig = styleSig;
-        this.parkVideoElement(standbyVideo);
+        if (holdStandbyBehind) {
+          standbyVideo.style.zIndex = '1';
+          standbyVideo.style.opacity = '1';
+        } else {
+          this.pendingParkStandby = false;
+          this.parkVideoElement(standbyVideo);
+        }
 
         activeVideo.style.position = 'absolute';
         activeVideo.style.left = '0';
@@ -2744,16 +2830,16 @@ export class PlaybackController {
         }
       }
 
+      // Reveal hardware layer ONLY AFTER styles & decoded texture on activeVideo are applied!
+      this.setRenderMode('hardware');
       this.visualDirty = false;
       this.renderTextOverlayAt(timeSec);
       return;
     }
 
     // ---- WEBGL2 SHADER PATH (HSL, Curves, Color Wheels, Lightroom Masks, Effects, Blur BG, Overlays) ----
-    this.setRenderMode('webgl');
-
     // Adaptive WebGL frame budget pacing during live playback so heavy shaders NEVER choke audio/timeline!
-    if (this.isPlaying && !this.visualDirty) {
+    if (this.renderMode === 'webgl' && this.isPlaying && !this.visualDirty) {
       const minIntervalMs = this.avgWebGlMs > 36 ? 50 : this.avgWebGlMs > 18 ? 33 : 0;
       if (minIntervalMs > 0 && performance.now() - this.lastWebGlDrawPerf < minIntervalMs) {
         this.renderTextOverlayAt(timeSec);
@@ -2781,7 +2867,12 @@ export class PlaybackController {
     const frameCounter =
       this.activeSlot === 'A' ? this.presentedFramesA : this.presentedFramesB;
     const frameToken = `${hit.clip.id}:${this.activeSlot}:${frameCounter}:${activeVideo.currentTime.toFixed(3)}`;
-    if (this.isPlaying && !this.visualDirty && !hasAnimatedVisual) {
+    if (
+      this.renderMode === 'webgl' &&
+      this.isPlaying &&
+      !this.visualDirty &&
+      !hasAnimatedVisual
+    ) {
       if (frameToken === this.lastRenderedSig) {
         this.renderTextOverlayAt(timeSec);
         return;
@@ -2791,19 +2882,29 @@ export class PlaybackController {
       this.lastRenderedSig = frameToken;
     }
 
+    // Build & draw new WebGL frame BEFORE hiding hardware `<video>` so mode switches are strictly glitch/black-free!
+    if (this.isPlaying && !hit.clip.isFreezeFrame && activeVideo.seeking) {
+      this.renderTextOverlayAt(timeSec);
+      return;
+    }
+
     const params = this.buildRenderParamsForClip(
       hit.clip,
       hit.localTime,
       timeSec,
       activeVideo,
     );
-    if (!params) return;
+    if (!params) {
+      this.renderTextOverlayAt(timeSec);
+      return;
+    }
 
     const tDraw0 = performance.now();
     this.renderer.renderFrame(params, overlays);
     const drawMs = performance.now() - tDraw0;
     this.avgWebGlMs = this.avgWebGlMs * 0.75 + drawMs * 0.25;
     this.lastWebGlDrawPerf = performance.now();
+    this.setRenderMode('webgl');
     this.visualDirty = false;
     this.renderTextOverlayAt(timeSec);
   }
@@ -2998,7 +3099,10 @@ export class PlaybackController {
         const entry = this.overlayVideos.get(ov.id);
         const asset = this.mediaMap[ov.mediaId];
         if (entry && asset && !entry.el.src) {
-          entry.el.src = asset.objectUrl;
+          this.revokeBlobUrlSafe(entry.blobUrl);
+          const blobUrl = this.createIndependentBlobUrl(asset);
+          entry.blobUrl = blobUrl;
+          entry.el.src = blobUrl || asset.objectUrl;
           entry.el.load();
         }
       }
@@ -3040,6 +3144,7 @@ export class PlaybackController {
     for (const entry of this.overlayVideos.values()) {
       entry.el.src = '';
       entry.el.remove();
+      this.revokeBlobUrlSafe(entry.blobUrl);
     }
     this.audioElements.clear();
     this.overlayVideos.clear();

@@ -257,6 +257,7 @@ export interface OverlayClip {
   opacity: number; // 0..1
   blendMode: BlendModeType;
   mask: MaskConfig;
+  adjustments?: ClipAdjustments;
   volume: number;
   muted: boolean;
 }
@@ -457,4 +458,5 @@ export type ActiveDrawer =
   | 'aspect'
   | 'audio'
   | 'effects'
-  | 'text';
+  | 'text'
+  | 'color-match';

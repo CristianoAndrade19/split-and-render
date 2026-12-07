@@ -229,6 +229,9 @@ export function normalizeOverlayClip(ov: OverlayClip): OverlayClip {
   return {
     ...ov,
     mask: ov.mask ? { ...createDefaultMask('cutout'), ...ov.mask } : createDefaultMask('cutout'),
+    ...(ov.adjustments
+      ? { adjustments: cloneAdjustments({ ...createDefaultAdjustments(), ...ov.adjustments }) }
+      : {}),
   };
 }
 
@@ -488,6 +491,15 @@ export function resolveClipSourceTime(
   };
 }
 
+/**
+ * Clamps a decoder seek timestamp strictly below `sourceDuration - 0.015s` so hardware decoders
+ * (VideoDecoder / HTMLVideoElement) never hit an EOF black frame at the very end of a clip.
+ */
+export function clampSafeSourceSeekTime(sourceTime: number, sourceDuration: number): number {
+  const safeMax = sourceDuration > 0.08 ? Math.max(0, sourceDuration - 0.015) : sourceDuration;
+  return Math.max(0, Math.min(safeMax, sourceTime));
+}
+
 export function findClipAtTime(
   clips: TimelineClip[],
   timeSec: number,
@@ -506,13 +518,25 @@ export function findClipAtTime(
     const end = clip.timelineStart + dur;
     const isLast = i === clips.length - 1;
     if (
-      clamped >= clip.timelineStart - 1e-4 &&
-      (clamped < end - 1e-4 || (isLast && clamped <= end + 1e-4))
+      clamped >= clip.timelineStart &&
+      (clamped < end || (isLast && clamped <= end + 0.05))
     ) {
       const localTime = Math.max(0, Math.min(dur, clamped - clip.timelineStart));
       const { sourceTime, instantSpeed } = resolveClipSourceTime(clip, localTime);
       return { clip, index: i, localTime, sourceTime, instantSpeed };
     }
+  }
+  const last = clips[clips.length - 1];
+  const lastDur = getClipDuration(last);
+  if (clamped <= last.timelineStart + lastDur + 0.05) {
+    const { sourceTime, instantSpeed } = resolveClipSourceTime(last, lastDur);
+    return {
+      clip: last,
+      index: clips.length - 1,
+      localTime: lastDur,
+      sourceTime,
+      instantSpeed,
+    };
   }
   return null;
 }
@@ -1216,6 +1240,47 @@ export function splitAudioClipAtTime(
     trimStart: splitSource,
     fadeIn: 0,
   };
+  const next = [...clips];
+  next.splice(idx, 1, left, right);
+  return { clips: next, rightId };
+}
+
+export function splitOverlayClipAtTime(
+  clips: OverlayClip[],
+  clipId: string,
+  playheadTime: number,
+  generateId: () => string,
+): { clips: OverlayClip[]; rightId: string } | null {
+  const idx = clips.findIndex((c) => c.id === clipId);
+  if (idx === -1) return null;
+  const target = clips[idx];
+  const dur = getOverlayClipDuration(target);
+  const local = playheadTime - target.timelineStart;
+  if (local < MIN_CLIP_DURATION_SEC || dur - local < MIN_CLIP_DURATION_SEC) return null;
+
+  const rightId = generateId();
+  const splitSource =
+    target.kind === 'image' ? target.trimStart + local : target.trimStart + local;
+  const cloneOv = (ov: OverlayClip, patch: Partial<OverlayClip>): OverlayClip => ({
+    ...ov,
+    mask: { ...(ov.mask || createDefaultMask('cutout')) },
+    ...(ov.adjustments ? { adjustments: cloneAdjustments(ov.adjustments) } : {}),
+    ...patch,
+  });
+
+  const left = cloneOv(target, {
+    trimEnd: Number(splitSource.toFixed(3)),
+  });
+  const right = cloneOv(target, {
+    id: rightId,
+    timelineStart: Number((target.timelineStart + local).toFixed(3)),
+    trimStart: target.kind === 'image' ? 0 : Number(splitSource.toFixed(3)),
+    trimEnd:
+      target.kind === 'image'
+        ? Number((dur - local).toFixed(3))
+        : target.trimEnd,
+  });
+
   const next = [...clips];
   next.splice(idx, 1, left, right);
   return { clips: next, rightId };

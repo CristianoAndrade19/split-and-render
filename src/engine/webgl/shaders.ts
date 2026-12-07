@@ -884,6 +884,7 @@ uniform float u_ovScale; // 0.15..2.0
 uniform float u_ovRotRad;
 uniform float u_ovOpacity; // 0..1
 uniform int u_blendMode; // 0=normal,1=screen,2=multiply,3=overlay,4=lighten,5=darken,6=soft-light
+uniform int u_ovFlipY; // 1 when texture came from Pass 1 FBO (Y-up)
 
 uniform int u_ovMaskType;
 uniform vec2 u_ovMaskCenter;
@@ -941,8 +942,8 @@ void main() {
     return;
   }
 
-  // Flip Y=0 top directly (UNPACK_FLIP_Y_WEBGL is always false!)
-  vec4 ov = texture(u_overlayTex, ovUv);
+  vec2 texUv = u_ovFlipY == 1 ? vec2(ovUv.x, 1.0 - ovUv.y) : ovUv;
+  vec4 ov = texture(u_overlayTex, texUv);
   float maskW = computeMaskWeight(
     ovUv,
     u_ovMaskType,

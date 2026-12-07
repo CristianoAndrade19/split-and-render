@@ -22,6 +22,7 @@ import {
   Trash2,
   Type,
   Volume2,
+  Wand2,
 } from 'lucide-react';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
@@ -71,6 +72,8 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
   const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
   const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
+  const moveClipToOverlayLayer = useEditorStore((s) => s.moveClipToOverlayLayer);
+  const splitSelectedOverlayAtTime = useEditorStore((s) => s.splitSelectedOverlayAtTime);
   const clipboardLayer = useEditorStore((s) => s.clipboardLayer);
   const copySelectedLayer = useEditorStore((s) => s.copySelectedLayer);
   const pasteClipboardAt = useEditorStore((s) => s.pasteClipboardAt);
@@ -181,7 +184,8 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     activeDrawer === 'canvas' ||
     activeDrawer === 'audio' ||
     activeDrawer === 'effects' ||
-    activeDrawer === 'text'
+    activeDrawer === 'text' ||
+    activeDrawer === 'color-match'
   ) {
     return null;
   }
@@ -196,7 +200,32 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         <div className="no-scrollbar" style={carouselStyle}>
           <button type="button" onClick={() => setActiveDrawer('overlay')} style={toolBtnStyle}>
             <Layers size={19} color="#38bdf8" />
-            <span style={{ fontSize: 10, color: '#7dd3fc', fontWeight: 600 }}>Mesclar / PiP</span>
+            <span style={{ fontSize: 10, color: '#7dd3fc', fontWeight: 600 }}>Camadas</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => splitSelectedOverlayAtTime(playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Scissors size={19} color="#ffffff" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Dividir</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer('adjust', 'overlay')}
+            style={toolBtnStyle}
+          >
+            <SlidersHorizontal size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF' }}>Ajustar</span>
+          </button>
+          <button
+            type="button"
+            data-testid="tool-color-match"
+            onClick={() => setActiveDrawer('color-match', 'overlay')}
+            style={toolBtnStyle}
+          >
+            <Wand2 size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 600 }}>Match Cor</span>
           </button>
           <button
             type="button"
@@ -208,6 +237,22 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           >
             <Disc3 size={19} color="#f43f5e" />
             <span style={{ fontSize: 10, color: '#fda4af' }}>Máscara</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => alignLayerToClipAtTime('overlay', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Scissors size={19} color="#34d399" />
+            <span style={{ fontSize: 10, color: '#6ee7b7' }}>No clipe</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => snapLayerEdgeToTime('overlay', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Diamond size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF' }}>Na linha</span>
           </button>
           <button
             type="button"
@@ -504,6 +549,23 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         onClick: () => setActiveDrawer('adjust', 'clip'),
       },
       {
+        id: 'color-match',
+        label: 'Match Cor',
+        icon: Wand2,
+        accent: '#00E5DF',
+        onClick: () => setActiveDrawer('color-match', 'clip'),
+      },
+      {
+        id: 'to-overlay',
+        label: 'Camada 2',
+        icon: Layers,
+        accent: '#38bdf8',
+        onClick: () => {
+          playback.pause();
+          moveClipToOverlayLayer(selectedClip.id);
+        },
+      },
+      {
         id: 'animation',
         label: 'Animação',
         icon: Sparkles,
@@ -677,7 +739,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
     },
     {
       id: 'overlay',
-      label: 'Sobrepor',
+      label: 'Camadas',
       icon: Layers,
       onClick: () => setActiveDrawer('overlay'),
     },

@@ -9,6 +9,7 @@ import { AnimationPanel } from './AnimationPanel';
 import { AudioTextEffectPanels } from './AudioTextEffectPanels';
 import { CanvasBackgroundPanel } from './CanvasBackgroundPanel';
 import { ClipToolsBar } from './ClipToolsBar';
+import { ColorMatchPanel } from './ColorMatchPanel';
 import { CropTransformPanel } from './CropTransformPanel';
 import { ExportModal } from './ExportModal';
 import { KeyframeZoomPanel } from './KeyframeZoomPanel';
@@ -209,6 +210,7 @@ export const EditorScreen: React.FC = () => {
         <>
           <Timeline playback={playback} />
           <AdjustPanel />
+          <ColorMatchPanel playback={playback} />
           <AnimationPanel playback={playback} />
           <KeyframeZoomPanel playback={playback} />
           <CropTransformPanel />

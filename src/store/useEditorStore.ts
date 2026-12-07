@@ -22,14 +22,17 @@ import {
   getAudioClipDuration,
   getClipDuration,
   getMissingMediaRefs,
+  getOverlayClipDuration,
   getTotalProjectDuration,
   matchFilesToMissingMedia,
+  normalizeClip,
   normalizeProject,
   pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
   reorderVideoClips,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
+  splitOverlayClipAtTime,
   trimAudioClipFromSnapshot,
   trimClipEdge,
   trimClipFromSnapshot,
@@ -156,7 +159,7 @@ interface EditorState {
   copiedKeyframePose: KeyframePoseClipboard | null;
   activeDrawer: ActiveDrawer;
   activeAdjustTool: AdjustToolKey;
-  adjustTarget: 'clip' | 'global' | 'layer';
+  adjustTarget: 'clip' | 'global' | 'layer' | 'overlay';
   maskTarget: 'clip' | 'layer' | 'global' | 'overlay';
   showMaskOverlay: boolean;
   keyframeViewMode: 'frame' | 'preview';
@@ -199,9 +202,9 @@ interface EditorState {
   // Selection & UI
   selectClip: (clipId: string | null) => void;
   selectLayer: (layer: SelectedLayer) => void;
-  setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global' | 'layer') => void;
+  setActiveDrawer: (drawer: ActiveDrawer, target?: 'clip' | 'global' | 'layer' | 'overlay') => void;
   setActiveAdjustTool: (tool: AdjustToolKey) => void;
-  setAdjustTarget: (target: 'clip' | 'global' | 'layer') => void;
+  setAdjustTarget: (target: 'clip' | 'global' | 'layer' | 'overlay') => void;
   setMaskTarget: (target: 'clip' | 'layer' | 'global' | 'overlay') => void;
   setShowMaskOverlay: (show: boolean) => void;
   setKeyframeViewMode: (mode: 'frame' | 'preview') => void;
@@ -260,8 +263,12 @@ interface EditorState {
   setAspectRatio: (ratio: AspectRatioOption) => void;
   setExportSettings: (patch: Partial<ExportSettings>) => void;
 
-  // Overlay / Picture-in-Picture Layer clips
+  // Overlay / Picture-in-Picture & Multi-Layer Video clips
   addOverlayFilesToActiveProject: (files: File[], startTimeSec: number) => Promise<void>;
+  addProjectMediaAsOverlay: (mediaId: string, startTimeSec: number, fullScreen?: boolean) => void;
+  moveClipToOverlayLayer: (clipId: string) => void;
+  promoteOverlayToMainTrack: (overlayId: string) => void;
+  splitSelectedOverlayAtTime: (playheadSec: number) => void;
   updateOverlayClip: (id: string, patch: Partial<Omit<OverlayClip, 'id'>>, commit?: boolean) => void;
   trimOverlayClipAbsolute: (
     id: string,
@@ -339,16 +346,17 @@ interface EditorState {
     duration: number,
     commit?: boolean,
   ) => void;
-  alignLayerToClipAtTime: (kind: 'adjustment' | 'text', id: string, refTimeSec: number) => void;
-  snapLayerEdgeToTime: (kind: 'adjustment' | 'text', id: string, timeSec: number) => void;
+  alignLayerToClipAtTime: (kind: 'adjustment' | 'text' | 'overlay', id: string, refTimeSec: number) => void;
+  snapLayerEdgeToTime: (kind: 'adjustment' | 'text' | 'overlay', id: string, timeSec: number) => void;
   deleteTextClip: (id: string) => void;
 
-  // Adjustments & Animations
+  // Adjustments & Color Match & Animations
   updateAdjustments: (
     updater: (prev: ClipAdjustments) => ClipAdjustments,
     commit?: boolean,
   ) => void;
   applyClipAdjustmentsToAll: () => void;
+  applyAdjustmentsToSameMedia: (mediaId: string, adjustments: ClipAdjustments) => void;
   resetActiveAdjustments: () => void;
   updateClipAnimation: (
     clipId: string,
@@ -1320,6 +1328,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
             state.activeDrawer === 'keyframes' ||
             state.activeDrawer === 'crop' ||
             state.activeDrawer === 'speed' ||
+            state.activeDrawer === 'color-match' ||
             state.activeDrawer === 'volume')
             ? null
             : state.activeDrawer,
@@ -1332,9 +1341,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
         adjustTarget:
           layer?.kind === 'adjustment'
             ? 'layer'
-            : layer?.kind === 'video'
-              ? 'clip'
-              : 'global',
+            : layer?.kind === 'overlay'
+              ? 'overlay'
+              : layer?.kind === 'video'
+                ? 'clip'
+                : 'global',
         maskTarget:
           layer?.kind === 'overlay'
             ? 'overlay'
@@ -1352,20 +1363,24 @@ export const useEditorStore = create<EditorState>((set, get) => {
                 ? null
                 : layer.kind === 'overlay' &&
                     state.activeDrawer !== 'overlay' &&
-                    state.activeDrawer !== 'mask'
+                    state.activeDrawer !== 'mask' &&
+                    state.activeDrawer !== 'adjust' &&
+                    state.activeDrawer !== 'color-match'
                   ? 'overlay'
                   : state.activeDrawer,
       })),
 
     setActiveDrawer: (drawer, target) =>
       set((state) => {
-        const inferredTarget =
+        const inferredTarget: 'clip' | 'global' | 'layer' | 'overlay' =
           target ??
-          (state.selectedLayer?.kind === 'adjustment'
-            ? 'layer'
-            : state.selectedClipId
-              ? 'clip'
-              : 'global');
+          (state.selectedLayer?.kind === 'overlay'
+            ? 'overlay'
+            : state.selectedLayer?.kind === 'adjustment'
+              ? 'layer'
+              : state.selectedClipId
+                ? 'clip'
+                : 'global');
         const inferredMaskTarget: 'clip' | 'layer' | 'global' | 'overlay' =
           target ??
           (state.selectedLayer?.kind === 'overlay'
@@ -2133,6 +2148,169 @@ export const useEditorStore = create<EditorState>((set, get) => {
       get().showToast(`Sobreposição "${first.name}" adicionada`);
     },
 
+    addProjectMediaAsOverlay: (mediaId, startTimeSec, fullScreen = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const asset = state.mediaMap[mediaId];
+      if (!asset || asset.kind === 'audio') return;
+
+      const isImg = asset.kind === 'image';
+      const dur = isImg ? 3.5 : Math.max(0.5, asset.duration);
+      const ov: OverlayClip = {
+        id: makeId('ov'),
+        mediaId: asset.id,
+        kind: isImg ? 'image' : 'video',
+        name: asset.name,
+        sourceDuration: isImg ? 30 : asset.duration,
+        trimStart: 0,
+        trimEnd: dur,
+        timelineStart: Math.max(0, Number(startTimeSec.toFixed(3))),
+        x: 0.5,
+        y: 0.5,
+        scale: fullScreen ? 1.0 : 0.48,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        mask: createDefaultMask('cutout'),
+        volume: 0.8,
+        muted: isImg,
+      };
+      const updated: Project = {
+        ...project,
+        overlayClips: [...(project.overlayClips || []), ov],
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: null,
+        selectedLayer: { kind: 'overlay', id: ov.id },
+        adjustTarget: 'overlay',
+        maskTarget: 'overlay',
+        activeDrawer: 'overlay',
+      });
+      scheduleAutoSave(updated, set);
+      state.showToast(`Camada de vídeo "${ov.name}" adicionada`);
+    },
+
+    moveClipToOverlayLayer: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const clip = project.clips.find((c) => c.id === clipId);
+      if (!clip || clip.isFreezeFrame) return;
+
+      const ov: OverlayClip = {
+        id: makeId('ov'),
+        mediaId: clip.mediaId,
+        kind: 'video',
+        name: clip.name,
+        sourceDuration: clip.sourceDuration,
+        trimStart: clip.trimStart,
+        trimEnd: clip.trimEnd,
+        timelineStart: Number(clip.timelineStart.toFixed(3)),
+        x: 0.5,
+        y: 0.5,
+        scale: 1.0,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        mask: createDefaultMask('cutout'),
+        adjustments: cloneAdjustments(clip.adjustments),
+        volume: clip.volume,
+        muted: clip.muted,
+      };
+
+      const canRemoveFromMain = project.clips.length > 1;
+      const nextClips = canRemoveFromMain
+        ? recomputeTimelineStarts(project.clips.filter((c) => c.id !== clipId)).map((c, i, arr) =>
+            i === arr.length - 1 && c.transitionOut ? { ...c, transitionOut: undefined } : c,
+          )
+        : project.clips;
+
+      const updated: Project = {
+        ...project,
+        clips: nextClips,
+        overlayClips: [...(project.overlayClips || []), ov],
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: null,
+        selectedLayer: { kind: 'overlay', id: ov.id },
+        adjustTarget: 'overlay',
+        maskTarget: 'overlay',
+        activeDrawer: 'overlay',
+      });
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        canRemoveFromMain
+          ? `"${clip.name}" movido para Camada 2`
+          : `"${clip.name}" adicionado na Camada 2`,
+      );
+    },
+
+    promoteOverlayToMainTrack: (overlayId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const ov = (project.overlayClips || []).find((o) => o.id === overlayId);
+      if (!ov || ov.kind !== 'video') return;
+
+      const lastClip = project.clips[project.clips.length - 1];
+      const nextStart = lastClip ? lastClip.timelineStart + getClipDuration(lastClip) : 0;
+      const newMainClip = normalizeClip({
+        id: makeId('clip'),
+        mediaId: ov.mediaId,
+        name: ov.name,
+        sourceDuration: ov.sourceDuration,
+        trimStart: ov.trimStart,
+        trimEnd: ov.trimEnd,
+        timelineStart: nextStart,
+        volume: ov.volume,
+        muted: ov.muted,
+        adjustments: ov.adjustments
+          ? cloneAdjustments(ov.adjustments)
+          : createDefaultAdjustments(),
+      });
+
+      const updated: Project = {
+        ...project,
+        clips: recomputeTimelineStarts([...project.clips, newMainClip]),
+        overlayClips: (project.overlayClips || []).filter((o) => o.id !== overlayId),
+      };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedClipId: newMainClip.id,
+        selectedLayer: { kind: 'video', id: newMainClip.id },
+        adjustTarget: 'clip',
+        maskTarget: 'clip',
+        activeDrawer: null,
+      });
+      scheduleAutoSave(updated, set);
+      state.showToast(`"${ov.name}" movido para a faixa principal`);
+    },
+
+    splitSelectedOverlayAtTime: (playheadSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || state.selectedLayer?.kind !== 'overlay') return;
+      const res = splitOverlayClipAtTime(
+        project.overlayClips || [],
+        state.selectedLayer.id,
+        playheadSec,
+        () => makeId('ov'),
+      );
+      if (!res) {
+        state.showToast('Posicione a agulha dentro da camada de vídeo para dividir');
+        return;
+      }
+      const updated: Project = { ...project, overlayClips: res.clips };
+      set({
+        ...replaceActiveProject(state, updated, project),
+        selectedLayer: { kind: 'overlay', id: res.rightId },
+      });
+      scheduleAutoSave(updated, set);
+    },
+
     updateOverlayClip: (id, patchItem, commit = false) => {
       const state = get();
       const project = getActiveProject(state);
@@ -2769,12 +2947,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const layer =
         kind === 'adjustment'
           ? (project.adjustmentClips || []).find((a) => a.id === id)
-          : (project.textClips || []).find((t) => t.id === id);
+          : kind === 'text'
+            ? (project.textClips || []).find((t) => t.id === id)
+            : (project.overlayClips || []).find((o) => o.id === id);
       if (!layer) return;
+
+      const layerDur =
+        kind === 'overlay'
+          ? getOverlayClipDuration(layer as OverlayClip)
+          : (layer as AdjustmentLayerClip | TextOverlayClip).duration;
 
       const hit =
         findClipAtTime(project.clips, refTimeSec) ||
-        findClipAtTime(project.clips, layer.timelineStart + layer.duration * 0.5) ||
+        findClipAtTime(project.clips, layer.timelineStart + layerDur * 0.5) ||
         findClipAtTime(project.clips, layer.timelineStart);
       if (!hit) return;
 
@@ -2788,12 +2973,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
                 a.id === id ? { ...a, timelineStart: clipStart, duration: clipDur } : a,
               ),
             }
-          : {
-              ...project,
-              textClips: (project.textClips || []).map((t) =>
-                t.id === id ? { ...t, timelineStart: clipStart, duration: clipDur } : t,
-              ),
-            };
+          : kind === 'text'
+            ? {
+                ...project,
+                textClips: (project.textClips || []).map((t) =>
+                  t.id === id ? { ...t, timelineStart: clipStart, duration: clipDur } : t,
+                ),
+              }
+            : {
+                ...project,
+                overlayClips: (project.overlayClips || []).map((o) =>
+                  o.id === id ? { ...o, timelineStart: clipStart } : o,
+                ),
+              };
       set(replaceActiveProject(state, updated, project));
       scheduleAutoSave(updated, set);
       state.showToast('Alinhado aos cortes do clipe');
@@ -2806,17 +2998,33 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const layer =
         kind === 'adjustment'
           ? (project.adjustmentClips || []).find((a) => a.id === id)
-          : (project.textClips || []).find((t) => t.id === id);
+          : kind === 'text'
+            ? (project.textClips || []).find((t) => t.id === id)
+            : (project.overlayClips || []).find((o) => o.id === id);
       if (!layer) return;
 
-      const minDur = 0.25;
-      const curStart = layer.timelineStart;
-      const curEnd = layer.timelineStart + layer.duration;
-      const mid = (curStart + curEnd) * 0.5;
       const t = Math.max(0, Number(timeSec.toFixed(3)));
+      if (kind === 'overlay') {
+        const updated: Project = {
+          ...project,
+          overlayClips: (project.overlayClips || []).map((o) =>
+            o.id === id ? { ...o, timelineStart: t } : o,
+          ),
+        };
+        set(replaceActiveProject(state, updated, project));
+        scheduleAutoSave(updated, set);
+        state.showToast('Início alinhado na linha da timeline');
+        return;
+      }
+
+      const spanLayer = layer as AdjustmentLayerClip | TextOverlayClip;
+      const minDur = 0.25;
+      const curStart = spanLayer.timelineStart;
+      const curEnd = spanLayer.timelineStart + spanLayer.duration;
+      const mid = (curStart + curEnd) * 0.5;
 
       let nextStart = curStart;
-      let nextDur = layer.duration;
+      let nextDur = spanLayer.duration;
       if (t <= mid) {
         if (curEnd - t >= minDur) {
           nextStart = t;
@@ -2877,7 +3085,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (!project) return;
 
       let updated: Project;
-      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+      if (state.adjustTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
+        const ovId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          overlayClips: (project.overlayClips || []).map((ov) =>
+            ov.id === ovId
+              ? { ...ov, adjustments: updater(ov.adjustments || createDefaultAdjustments()) }
+              : ov,
+          ),
+        };
+      } else if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
         const layerId = state.selectedLayer.id;
         updated = {
           ...project,
@@ -2909,7 +3127,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const project = getActiveProject(state);
       if (!project) return;
       let sourceAdj: ClipAdjustments | undefined;
-      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+      if (state.adjustTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
+        sourceAdj = (project.overlayClips || []).find(
+          (ov) => ov.id === state.selectedLayer?.id,
+        )?.adjustments;
+      } else if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
         sourceAdj = (project.adjustmentClips || []).find(
           (l) => l.id === state.selectedLayer?.id,
         )?.adjustments;
@@ -2932,6 +3154,29 @@ export const useEditorStore = create<EditorState>((set, get) => {
       state.showToast('Ajustes aplicados a todos os clipes');
     },
 
+    applyAdjustmentsToSameMedia: (mediaId, sourceAdj) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || !mediaId) return;
+      let count = 0;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.mediaId !== mediaId) return c;
+          count++;
+          return { ...c, adjustments: cloneAdjustments(sourceAdj) };
+        }),
+        overlayClips: (project.overlayClips || []).map((ov) => {
+          if (ov.mediaId !== mediaId) return ov;
+          count++;
+          return { ...ov, adjustments: cloneAdjustments(sourceAdj) };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(`Match Ajuste aplicado em ${count} corte(s) deste vídeo`);
+    },
+
     resetActiveAdjustments: () => {
       const state = get();
       const project = getActiveProject(state);
@@ -2939,7 +3184,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const def = createDefaultAdjustments();
 
       let updated: Project;
-      if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
+      if (state.adjustTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
+        const ovId = state.selectedLayer.id;
+        updated = {
+          ...project,
+          overlayClips: (project.overlayClips || []).map((ov) =>
+            ov.id === ovId ? { ...ov, adjustments: def } : ov,
+          ),
+        };
+      } else if (state.adjustTarget === 'layer' && state.selectedLayer?.kind === 'adjustment') {
         const layerId = state.selectedLayer.id;
         updated = {
           ...project,

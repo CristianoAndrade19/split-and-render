@@ -942,6 +942,25 @@ export class Mp4HardwareVideoStepper {
     if (this.decoderError) return null;
     drainObsoleteFrames();
 
+    if (
+      !this.currentFrame &&
+      this.frameQueue.length === 0 &&
+      !this.flushedEof &&
+      this.decoder &&
+      this.decoder.state === 'configured'
+    ) {
+      this.flushedEof = true;
+      try {
+        await Promise.race([
+          this.decoder.flush(),
+          new Promise<void>((r) => setTimeout(r, 800)),
+        ]);
+      } catch {
+        // ignore
+      }
+      drainObsoleteFrames();
+    }
+
     // If targetUs was slightly before the very first decoded frame, use that first frame cleanly
     if (!this.currentFrame && this.frameQueue.length > 0) {
       const first = this.frameQueue.shift()!;

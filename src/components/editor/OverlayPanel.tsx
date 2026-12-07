@@ -1,5 +1,19 @@
-import React, { useRef } from 'react';
-import { Check, Layers, Scissors, Trash2, Upload } from 'lucide-react';
+import React, { useMemo, useRef } from 'react';
+import {
+  ArrowUpToLine,
+  Check,
+  Layers,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Scissors,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  Volume2,
+  VolumeX,
+  Wand2,
+} from 'lucide-react';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { BlendModeType } from '../../types/editor';
@@ -21,12 +35,16 @@ const BLEND_MODES: { id: BlendModeType; label: string }[] = [
 
 export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
+  const mediaMap = useEditorStore((s) => s.mediaMap);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
   const selectedLayer = useEditorStore((s) => s.selectedLayer);
 
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
   const setMaskTarget = useEditorStore((s) => s.setMaskTarget);
   const addOverlayFilesToActiveProject = useEditorStore((s) => s.addOverlayFilesToActiveProject);
+  const addProjectMediaAsOverlay = useEditorStore((s) => s.addProjectMediaAsOverlay);
+  const promoteOverlayToMainTrack = useEditorStore((s) => s.promoteOverlayToMainTrack);
+  const splitSelectedOverlayAtTime = useEditorStore((s) => s.splitSelectedOverlayAtTime);
   const updateOverlayClip = useEditorStore((s) => s.updateOverlayClip);
   const deleteOverlayClip = useEditorStore((s) => s.deleteOverlayClip);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
@@ -34,8 +52,26 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
+  const projectVisualMedias = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { id: string; name: string; kind: 'video' | 'image'; thumb?: string }[] = [];
+    for (const c of project?.clips || []) {
+      const a = mediaMap[c.mediaId];
+      if (!a || a.kind === 'audio' || c.isFreezeFrame || seen.has(a.id)) continue;
+      seen.add(a.id);
+      list.push({ id: a.id, name: a.name, kind: a.kind === 'image' ? 'image' : 'video', thumb: a.thumbnails?.[0] });
+    }
+    for (const a of Object.values(mediaMap)) {
+      if (!a || a.kind === 'audio' || seen.has(a.id)) continue;
+      seen.add(a.id);
+      list.push({ id: a.id, name: a.name, kind: a.kind === 'image' ? 'image' : 'video', thumb: a.thumbnails?.[0] });
+    }
+    return list;
+  }, [project?.clips, mediaMap]);
+
   if (!project || activeDrawer !== 'overlay') return null;
 
+  const overlayCount = (project.overlayClips || []).length;
   const activeOverlay =
     selectedLayer?.kind === 'overlay'
       ? (project.overlayClips || []).find((ov) => ov.id === selectedLayer.id) ?? null
@@ -87,8 +123,23 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Layers size={15} color="#38bdf8" />
           <span style={{ fontSize: 13, fontWeight: 700 }}>
-            {activeOverlay ? activeOverlay.name : 'Sobreposição (PiP)'}
+            {activeOverlay ? activeOverlay.name : 'Camadas de Vídeo (PiP)'}
           </span>
+          {overlayCount > 0 && (
+            <span
+              className="tabular-nums"
+              style={{
+                fontSize: 10,
+                fontWeight: 700,
+                background: 'rgba(56, 189, 248, 0.18)',
+                color: '#7dd3fc',
+                borderRadius: 999,
+                padding: '1px 7px',
+              }}
+            >
+              {overlayCount}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -100,19 +151,19 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
         </button>
       </div>
 
-      {/* Add Overlay Upload Button */}
+      {/* Add Overlay Upload Button + Quick Reuse Existing Project Media */}
       <button
         type="button"
         data-testid="upload-overlay-btn"
         onClick={() => fileInputRef.current?.click()}
         style={{
           width: '100%',
-          padding: '9px 12px',
+          padding: '8px 12px',
           borderRadius: 10,
           background: 'rgba(56, 189, 248, 0.14)',
           border: '1px dashed rgba(56, 189, 248, 0.72)',
           color: '#38bdf8',
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: 700,
           display: 'flex',
           alignItems: 'center',
@@ -121,12 +172,118 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
           cursor: 'pointer',
         }}
       >
-        <Upload size={15} />
-        <span>Adicionar vídeo ou imagem (Sobreposição)</span>
+        <Upload size={14} />
+        <span>Importar novo vídeo / foto para Camada 2+</span>
       </button>
+
+      {projectVisualMedias.length > 0 && (
+        <div>
+          <div style={{ fontSize: 10, color: '#9ca3af', fontWeight: 600, marginBottom: 4 }}>
+            Adicionar mídia já aberta no projeto na agulha:
+          </div>
+          <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
+            {projectVisualMedias.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                data-testid={`add-proj-media-overlay-${m.id}`}
+                onClick={() => addProjectMediaAsOverlay(m.id, playback.getTime(), false)}
+                style={{
+                  flexShrink: 0,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '4px 8px',
+                  borderRadius: 8,
+                  background: '#1b1b22',
+                  border: '1px solid rgba(56, 189, 248, 0.35)',
+                  color: '#e0f2fe',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {m.thumb && (
+                  <img
+                    src={m.thumb}
+                    alt=""
+                    style={{ width: 18, height: 18, borderRadius: 3, objectFit: 'cover' }}
+                  />
+                )}
+                <Plus size={11} color="#38bdf8" />
+                <span>{m.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {activeOverlay ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {/* Quick Framing + Split + Color Match + Promote Actions */}
+          <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
+            <button
+              type="button"
+              data-testid="overlay-fullscreen-btn"
+              onClick={() =>
+                updateOverlayClip(activeOverlay.id, { scale: 1, x: 0.5, y: 0.5, rotationDeg: 0 }, true)
+              }
+              style={miniActionStyle}
+            >
+              <Maximize2 size={12} color="#38bdf8" />
+              <span>Tela cheia</span>
+            </button>
+            <button
+              type="button"
+              data-testid="overlay-pip-btn"
+              onClick={() =>
+                updateOverlayClip(activeOverlay.id, { scale: 0.45, x: 0.72, y: 0.28 }, true)
+              }
+              style={miniActionStyle}
+            >
+              <Minimize2 size={12} color="#38bdf8" />
+              <span>PiP canto</span>
+            </button>
+            <button
+              type="button"
+              data-testid="overlay-split-btn"
+              onClick={() => splitSelectedOverlayAtTime(playback.getTime())}
+              style={miniActionStyle}
+            >
+              <Scissors size={12} color="#e5e7eb" />
+              <span>Dividir</span>
+            </button>
+            <button
+              type="button"
+              data-testid="overlay-adjust-btn"
+              onClick={() => setActiveDrawer('adjust', 'overlay')}
+              style={miniActionStyle}
+            >
+              <SlidersHorizontal size={12} color="#00E5DF" />
+              <span>Ajustar</span>
+            </button>
+            <button
+              type="button"
+              data-testid="overlay-color-match-btn"
+              onClick={() => setActiveDrawer('color-match', 'overlay')}
+              style={miniActionStyle}
+            >
+              <Wand2 size={12} color="#00E5DF" />
+              <span>Match Cor</span>
+            </button>
+            {activeOverlay.kind === 'video' && (
+              <button
+                type="button"
+                data-testid="overlay-promote-btn"
+                onClick={() => promoteOverlayToMainTrack(activeOverlay.id)}
+                style={miniActionStyle}
+              >
+                <ArrowUpToLine size={12} color="#34d399" />
+                <span>Faixa principal</span>
+              </button>
+            )}
+          </div>
+
           {/* Blend Modes */}
           <div>
             <div style={{ fontSize: 10, color: '#9ca3af', fontWeight: 600, marginBottom: 4 }}>
@@ -196,6 +353,49 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
             onChange={(v) => updateOverlayClip(activeOverlay.id, { rotationDeg: v })}
           />
 
+          {activeOverlay.kind === 'video' && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() =>
+                  updateOverlayClip(activeOverlay.id, { muted: !activeOverlay.muted }, true)
+                }
+                style={{
+                  background: '#1c1c22',
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  borderRadius: 7,
+                  padding: '5px 8px',
+                  color: activeOverlay.muted ? '#ff453a' : '#38bdf8',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                {activeOverlay.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                <span>{activeOverlay.muted ? 'Mudo' : 'Som'}</span>
+              </button>
+              <div style={{ flex: 1 }}>
+                <CapCutSlider
+                  label="Volume (%)"
+                  value={Math.round(activeOverlay.volume * 100)}
+                  min={0}
+                  max={200}
+                  step={5}
+                  defaultValue={80}
+                  onCommitStart={startCommit}
+                  onCommitEnd={endCommit}
+                  onChange={(v) =>
+                    updateOverlayClip(activeOverlay.id, { volume: v / 100, muted: v === 0 })
+                  }
+                />
+              </div>
+            </div>
+          )}
+
           <div style={{ fontSize: 10, color: '#6b7280', textAlign: 'center' }}>
             Arraste diretamente a caixa azul no vídeo para posicionar o PiP.
           </div>
@@ -256,4 +456,19 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({ playback }) => {
       )}
     </div>
   );
+};
+
+const miniActionStyle: React.CSSProperties = {
+  flexShrink: 0,
+  background: '#1b1b22',
+  border: '1px solid rgba(255,255,255,0.1)',
+  borderRadius: 8,
+  padding: '5px 8px',
+  color: '#e5e7eb',
+  fontSize: 10.5,
+  fontWeight: 600,
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 4,
+  cursor: 'pointer',
 };

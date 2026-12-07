@@ -26,6 +26,7 @@ import {
 } from '../audio/mp4AudioExtractor';
 import { buildVarispeedAudioBuffer } from '../audio/varispeedResampler';
 import {
+  clampSafeSourceSeekTime,
   computeClipAnimationPose,
   evaluateClipKeyframes,
   findActiveTransitionAtTime,
@@ -34,6 +35,7 @@ import {
   getAudioClipDuration,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
+  getOverlayClipDuration,
   getTotalProjectDuration,
   resolveEffectiveFrameInterpolation,
 } from '../math/timelineOps';
@@ -156,8 +158,13 @@ function seekVideoExact(video: HTMLVideoElement, timeSec: number): Promise<boole
       resolve(false);
       return;
     }
-    const target = timeSec === 0 && video.readyState < 2 ? 0.001 : timeSec;
-    if (video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.002) {
+    const maxSafe =
+      Number.isFinite(video.duration) && video.duration > 0.06
+        ? Math.max(0.001, video.duration - 0.02)
+        : Number.MAX_SAFE_INTEGER;
+    const rawTarget = Math.max(0, Math.min(maxSafe, timeSec));
+    const target = rawTarget === 0 && video.readyState < 2 ? 0.001 : rawTarget;
+    if (video.readyState >= 2 && video.videoWidth > 0 && Math.abs(video.currentTime - target) < 0.002) {
       resolve(true);
       return;
     }
@@ -170,7 +177,25 @@ function seekVideoExact(video: HTMLVideoElement, timeSec: number): Promise<boole
       clearTimeout(timer);
       resolve(ok);
     };
-    const onSeeked = () => finish(!video.error);
+    const onSeeked = () => {
+      if (video.error) {
+        finish(false);
+        return;
+      }
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        finish(true);
+        return;
+      }
+      // Wait briefly for first decoded pixel buffer so WebGL never samples an empty pre-frame
+      let subSettled = false;
+      const onLoadedData = () => {
+        if (subSettled) return;
+        subSettled = true;
+        finish(video.readyState >= 2 && video.videoWidth > 0);
+      };
+      video.addEventListener('loadeddata', onLoadedData, { once: true });
+      window.setTimeout(onLoadedData, 120);
+    };
     const onError = () => finish(false);
     const timer = window.setTimeout(() => finish(false), 1200);
     video.addEventListener('seeked', onSeeked, { once: true });
@@ -601,6 +626,32 @@ async function renderMixedAudioBuffer(
     scheduledAny = true;
   }
 
+  // 3. Video Overlay (PiP / Multi-Layer Video) audio tracks!
+  for (const ov of project.overlayClips || []) {
+    if (signal?.aborted) {
+      throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
+    }
+    if (ov.kind !== 'video' || ov.muted || ov.volume <= 0.001) continue;
+    const asset = mediaMap[ov.mediaId];
+    if (!asset || asset.kind === 'image') continue;
+    const rangeDecoded = await decodeClipAudioRangeSafe(asset, ov.trimStart, ov.trimEnd);
+    if (!rangeDecoded) continue;
+
+    const decoded = rangeDecoded.buffer;
+    const relTrimStart = Math.max(0, ov.trimStart - rangeDecoded.bufferOffsetSec);
+    const dur = Math.min(getOverlayClipDuration(ov), Math.max(0.01, decoded.duration - relTrimStart));
+    if (dur <= 0.01) continue;
+
+    const src = offlineCtx.createBufferSource();
+    src.buffer = decoded;
+    const gainNode = offlineCtx.createGain();
+    gainNode.gain.setValueAtTime(Math.max(0, Math.min(2, ov.volume)), ov.timelineStart);
+    src.connect(gainNode);
+    gainNode.connect(offlineCtx.destination);
+    src.start(ov.timelineStart, relTrimStart, dur);
+    scheduledAny = true;
+  }
+
   decodedCache.clear();
   mp4TrackCache.clear();
   if (!scheduledAny) return null;
@@ -876,14 +927,12 @@ interface ExportSceneResources {
   loadedA: { current: string | null };
   decoderB: HTMLVideoElement | null;
   loadedB: { current: string | null };
-  overlayDecoder: HTMLVideoElement | null;
-  loadedOverlay: { current: string | null };
+  overlayDecoders: Map<string, { video: HTMLVideoElement; loadedRef: { current: string | null } }>;
   stepperA: Mp4HardwareVideoStepper | null;
   stepperAId: string | null;
   stepperB: Mp4HardwareVideoStepper | null;
   stepperBId: string | null;
-  overlayStepper: Mp4HardwareVideoStepper | null;
-  overlayStepperId: string | null;
+  overlaySteppers: Map<string, { stepper: Mp4HardwareVideoStepper; mediaId: string }>;
   stepperUnsupportedAssets: Set<string>;
   vdFramesUsed: number;
   fallbackFramesUsed: number;
@@ -893,6 +942,7 @@ interface ExportSceneResources {
   lastSlotAPtsUs: number;
   lastSlotAMediaId: string | null;
   lastStepperReason: string;
+  hasRenderedValidFrame: boolean;
   imageCache: Map<string, HTMLImageElement | null>;
 }
 
@@ -902,14 +952,12 @@ function createEmptyExportResources(): ExportSceneResources {
     loadedA: { current: null },
     decoderB: null,
     loadedB: { current: null },
-    overlayDecoder: null,
-    loadedOverlay: { current: null },
+    overlayDecoders: new Map(),
     stepperA: null,
     stepperAId: null,
     stepperB: null,
     stepperBId: null,
-    overlayStepper: null,
-    overlayStepperId: null,
+    overlaySteppers: new Map(),
     stepperUnsupportedAssets: new Set<string>(),
     vdFramesUsed: 0,
     fallbackFramesUsed: 0,
@@ -919,6 +967,7 @@ function createEmptyExportResources(): ExportSceneResources {
     lastSlotAPtsUs: -1,
     lastSlotAMediaId: null,
     lastStepperReason: '',
+    hasRenderedValidFrame: false,
     imageCache: new Map(),
   };
 }
@@ -930,9 +979,10 @@ function disposeExportResources(res: ExportSceneResources) {
   res.stepperB?.dispose();
   res.stepperB = null;
   res.stepperBId = null;
-  res.overlayStepper?.dispose();
-  res.overlayStepper = null;
-  res.overlayStepperId = null;
+  for (const item of res.overlaySteppers.values()) {
+    item.stepper.dispose();
+  }
+  res.overlaySteppers.clear();
 
   disposeExportDecoderVideo(res.decoderA);
   res.decoderA = null;
@@ -940,15 +990,86 @@ function disposeExportResources(res: ExportSceneResources) {
   disposeExportDecoderVideo(res.decoderB);
   res.decoderB = null;
   res.loadedB.current = null;
-  disposeExportDecoderVideo(res.overlayDecoder);
-  res.overlayDecoder = null;
-  res.loadedOverlay.current = null;
+  for (const item of res.overlayDecoders.values()) {
+    disposeExportDecoderVideo(item.video);
+  }
+  res.overlayDecoders.clear();
   res.imageCache.clear();
+}
+
+async function getOrCreateOverlayStepper(
+  res: ExportSceneResources,
+  overlayClipId: string,
+  asset: MediaAsset,
+): Promise<Mp4HardwareVideoStepper | null> {
+  if (res.stepperUnsupportedAssets.has(asset.id)) return null;
+  const existing = res.overlaySteppers.get(overlayClipId);
+  if (existing && existing.mediaId === asset.id) return existing.stepper;
+  if (existing) {
+    existing.stepper.dispose();
+    res.overlaySteppers.delete(overlayClipId);
+  }
+  const created = await Mp4HardwareVideoStepper.create(asset.blob, (reason) => {
+    res.lastStepperReason = reason;
+  });
+  if (!created) {
+    res.stepperUnsupportedAssets.add(asset.id);
+    return null;
+  }
+  res.overlaySteppers.set(overlayClipId, { stepper: created, mediaId: asset.id });
+  return created;
+}
+
+async function seekOverlayFallbackVideo(
+  res: ExportSceneResources,
+  overlayClipId: string,
+  asset: MediaAsset,
+  sourceTime: number,
+): Promise<HTMLVideoElement> {
+  let entry = res.overlayDecoders.get(overlayClipId);
+  if (!entry) {
+    entry = { video: createExportDecoderVideo(), loadedRef: { current: null } };
+    res.overlayDecoders.set(overlayClipId, entry);
+  }
+  await ensureDecoderVideoLoaded(entry.video, entry.loadedRef, asset);
+  const ok = await seekVideoExact(entry.video, sourceTime);
+  if (ok) return entry.video;
+
+  disposeExportDecoderVideo(entry.video);
+  entry.loadedRef.current = null;
+  entry.video = createExportDecoderVideo();
+  await ensureDecoderVideoLoaded(entry.video, entry.loadedRef, asset);
+  await seekVideoExact(entry.video, sourceTime);
+  return entry.video;
+}
+
+function pruneFinishedOverlayResources(
+  project: Project,
+  res: ExportSceneResources,
+  t: number,
+) {
+  const activeOrUpcomingIds = new Set(
+    (project.overlayClips || [])
+      .filter((ov) => t <= ov.timelineStart + getOverlayClipDuration(ov) + 0.25)
+      .map((ov) => ov.id),
+  );
+  for (const [id, item] of res.overlaySteppers.entries()) {
+    if (!activeOrUpcomingIds.has(id)) {
+      item.stepper.dispose();
+      res.overlaySteppers.delete(id);
+    }
+  }
+  for (const [id, item] of res.overlayDecoders.entries()) {
+    if (!activeOrUpcomingIds.has(id)) {
+      disposeExportDecoderVideo(item.video);
+      res.overlayDecoders.delete(id);
+    }
+  }
 }
 
 async function getOrCreateSlotStepper(
   res: ExportSceneResources,
-  slot: 'A' | 'B' | 'overlay',
+  slot: 'A' | 'B',
   asset: MediaAsset,
 ): Promise<Mp4HardwareVideoStepper | null> {
   if (res.stepperUnsupportedAssets.has(asset.id)) return null;
@@ -964,23 +1085,16 @@ async function getOrCreateSlotStepper(
     return res.stepperA;
   }
   if (slot === 'B' && res.stepperB && res.stepperBId === asset.id) return res.stepperB;
-  if (slot === 'overlay' && res.overlayStepper && res.overlayStepperId === asset.id) {
-    return res.overlayStepper;
-  }
 
   // Dispose previous asset's stepper in this slot before opening a new one
   if (slot === 'A') {
     res.stepperA?.dispose();
     res.stepperA = null;
     res.stepperAId = null;
-  } else if (slot === 'B') {
+  } else {
     res.stepperB?.dispose();
     res.stepperB = null;
     res.stepperBId = null;
-  } else {
-    res.overlayStepper?.dispose();
-    res.overlayStepper = null;
-    res.overlayStepperId = null;
   }
 
   const created = await Mp4HardwareVideoStepper.create(asset.blob, (reason) => {
@@ -994,19 +1108,16 @@ async function getOrCreateSlotStepper(
   if (slot === 'A') {
     res.stepperA = created;
     res.stepperAId = asset.id;
-  } else if (slot === 'B') {
+  } else {
     res.stepperB = created;
     res.stepperBId = asset.id;
-  } else {
-    res.overlayStepper = created;
-    res.overlayStepperId = asset.id;
   }
   return created;
 }
 
 function invalidateSlotStepper(
   res: ExportSceneResources,
-  slot: 'A' | 'B' | 'overlay',
+  slot: 'A' | 'B',
   assetId: string,
 ) {
   res.stepperUnsupportedAssets.add(assetId);
@@ -1014,14 +1125,10 @@ function invalidateSlotStepper(
     res.stepperA?.dispose();
     res.stepperA = null;
     res.stepperAId = null;
-  } else if (slot === 'B') {
+  } else {
     res.stepperB?.dispose();
     res.stepperB = null;
     res.stepperBId = null;
-  } else {
-    res.overlayStepper?.dispose();
-    res.overlayStepper = null;
-    res.overlayStepperId = null;
   }
 }
 
@@ -1032,7 +1139,7 @@ function invalidateSlotStepper(
  */
 async function seekFallbackVideoWithWatchdog(
   res: ExportSceneResources,
-  slot: 'A' | 'B' | 'overlay',
+  slot: 'A' | 'B',
   asset: MediaAsset,
   sourceTime: number,
 ): Promise<HTMLVideoElement> {
@@ -1041,15 +1148,10 @@ async function seekFallbackVideoWithWatchdog(
       if (!res.decoderA) res.decoderA = createExportDecoderVideo();
       return res.decoderA;
     }
-    if (slot === 'B') {
-      if (!res.decoderB) res.decoderB = createExportDecoderVideo();
-      return res.decoderB;
-    }
-    if (!res.overlayDecoder) res.overlayDecoder = createExportDecoderVideo();
-    return res.overlayDecoder;
+    if (!res.decoderB) res.decoderB = createExportDecoderVideo();
+    return res.decoderB;
   };
-  const getLoadedRef = () =>
-    slot === 'A' ? res.loadedA : slot === 'B' ? res.loadedB : res.loadedOverlay;
+  const getLoadedRef = () => (slot === 'A' ? res.loadedA : res.loadedB);
 
   const vid = getVideo();
   const loadedRef = getLoadedRef();
@@ -1062,8 +1164,7 @@ async function seekFallbackVideoWithWatchdog(
   loadedRef.current = null;
   const fresh = createExportDecoderVideo();
   if (slot === 'A') res.decoderA = fresh;
-  else if (slot === 'B') res.decoderB = fresh;
-  else res.overlayDecoder = fresh;
+  else res.decoderB = fresh;
 
   await ensureDecoderVideoLoaded(fresh, loadedRef, asset);
   await seekVideoExact(fresh, sourceTime);
@@ -1103,6 +1204,7 @@ async function resolveClipParamsForExport(
     sourceHeight = img.naturalHeight;
   } else {
     const slot = useSlotB ? 'B' : 'A';
+    const safeDecoderTime = clampSafeSourceSeekTime(sourceTime, asset.duration || clip.sourceDuration);
     const effectiveInterp = resolveEffectiveFrameInterpolation(
       clip.frameInterpolation,
       project.exportSettings.frameInterpolation,
@@ -1111,7 +1213,7 @@ async function resolveClipParamsForExport(
     if (!clip.reversed) {
       const stepper = await getOrCreateSlotStepper(res, slot, asset);
       if (stepper) {
-        const pair = await stepper.getFramePairAt(sourceTime, effectiveInterp !== 'none');
+        const pair = await stepper.getFramePairAt(safeDecoderTime, effectiveInterp !== 'none');
         if (pair && pair.frameA.codedWidth > 0 && pair.frameA.codedHeight > 0) {
           decodedFrame = pair.frameA;
           sourceRotation = stepper.track.displayRotationDeg;
@@ -1148,7 +1250,7 @@ async function resolveClipParamsForExport(
       sourceHeight = decodedFrame.displayHeight || decodedFrame.codedHeight;
     } else {
       res.fallbackFramesUsed++;
-      const vid = await seekFallbackVideoWithWatchdog(res, slot, asset, sourceTime);
+      const vid = await seekFallbackVideoWithWatchdog(res, slot, asset, safeDecoderTime);
       source = vid;
       sourceWidth = vid.videoWidth || asset.width;
       sourceHeight = vid.videoHeight || asset.height;
@@ -1208,6 +1310,7 @@ async function resolveOverlaysForExport(
   res: ExportSceneResources,
   t: number,
 ): Promise<RenderOverlayParams[]> {
+  pruneFinishedOverlayResources(project, res, t);
   const active = getActiveOverlaysAtTime(project.overlayClips, t);
   const list: RenderOverlayParams[] = [];
 
@@ -1233,19 +1336,21 @@ async function resolveOverlaysForExport(
         opacity: clip.opacity,
         blendMode: clip.blendMode,
         mask: clip.mask,
+        adjustments: clip.adjustments,
       });
     } else {
       let decodedFrame: VideoFrame | null = null;
       let extraRotDeg = 0;
       const hasOverlayMask = Boolean(clip.mask && clip.mask.type !== 'none');
-      const stepper = await getOrCreateSlotStepper(res, 'overlay', asset);
+      const stepper = await getOrCreateOverlayStepper(res, clip.id, asset);
       if (stepper && (stepper.track.displayRotationDeg === 0 || !hasOverlayMask)) {
         decodedFrame = await stepper.getFrameAt(sourceTime);
         if (decodedFrame && decodedFrame.codedWidth > 0 && decodedFrame.codedHeight > 0) {
           extraRotDeg = stepper.track.displayRotationDeg;
         } else {
           decodedFrame = null;
-          invalidateSlotStepper(res, 'overlay', asset.id);
+          stepper.dispose();
+          res.overlaySteppers.delete(clip.id);
         }
       }
 
@@ -1261,9 +1366,10 @@ async function resolveOverlaysForExport(
           opacity: clip.opacity,
           blendMode: clip.blendMode,
           mask: clip.mask,
+          adjustments: clip.adjustments,
         });
       } else {
-        const vid = await seekFallbackVideoWithWatchdog(res, 'overlay', asset, sourceTime);
+        const vid = await seekOverlayFallbackVideo(res, clip.id, asset, sourceTime);
         list.push({
           source: vid,
           sourceWidth: vid.videoWidth || asset.width,
@@ -1275,6 +1381,7 @@ async function resolveOverlaysForExport(
           opacity: clip.opacity,
           blendMode: clip.blendMode,
           mask: clip.mask,
+          adjustments: clip.adjustments,
         });
       }
     }
@@ -1319,9 +1426,14 @@ async function renderExportFrameToComposite(
     );
     if (paramsA && paramsB) {
       renderer.renderTransitionFrame(paramsA, paramsB, tr.transition.type, tr.progress, overlays);
+      res.hasRenderedValidFrame = true;
     } else if (paramsA) {
       renderer.renderFrame(paramsA, overlays);
-    } else {
+      res.hasRenderedValidFrame = true;
+    } else if (paramsB) {
+      renderer.renderFrame(paramsB, overlays);
+      res.hasRenderedValidFrame = true;
+    } else if (!res.hasRenderedValidFrame) {
       renderer.clearBlack();
     }
   } else {
@@ -1337,9 +1449,13 @@ async function renderExportFrameToComposite(
         t,
         false,
       );
-      if (params) renderer.renderFrame(params, overlays);
-      else renderer.clearBlack();
-    } else {
+      if (params) {
+        renderer.renderFrame(params, overlays);
+        res.hasRenderedValidFrame = true;
+      } else if (!res.hasRenderedValidFrame) {
+        renderer.clearBlack();
+      }
+    } else if (!res.hasRenderedValidFrame) {
       renderer.clearBlack();
     }
   }

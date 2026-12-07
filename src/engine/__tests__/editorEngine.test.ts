@@ -5,8 +5,13 @@ import {
   shouldPreferDirectDownloadForSize,
 } from '../../components/editor/ExportModal';
 import { createDefaultAdjustments, createDefaultCurves } from '../../constants/adjustments';
+import {
+  computeColorMatchAdjustments,
+  extractFrameColorStats,
+  simulatePass1Scalars,
+} from '../math/colorMatch';
 import { resolveBackAction } from '../../store/useEditorStore';
-import type { AudioTrackClip, Project, TimelineClip } from '../../types/editor';
+import type { AudioTrackClip, OverlayClip, Project, TimelineClip } from '../../types/editor';
 import {
   computeDuckingGainEnvelope,
   evaluateAudioClipGainAtTime,
@@ -87,6 +92,8 @@ import {
   evaluateClipKeyframes,
   extractKeyframePoseSnapshot,
   findActiveTransitionAtTime,
+  findClipAtTime,
+  clampSafeSourceSeekTime,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
   getMissingMediaRefs,
@@ -106,6 +113,7 @@ import {
   snapTrimSpanToTargets,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
+  splitOverlayClipAtTime,
   trimAudioClipFromSnapshot,
   trimClipEdge,
   trimClipFromSnapshot,
@@ -2288,5 +2296,121 @@ describe('Copy & Paste Clipboard Layer Actions', () => {
       panY: 0,
       rotationDeg: 0,
     });
+  });
+});
+
+describe('Zero Black Frames, Multi-Layer Video & Color Match (v1.13.0)', () => {
+  it('never leaves dead black seams at cut boundaries and clamps sourceTime away from EOF black frame', () => {
+    const c1 = makeClip('c1', 4);
+    const c2 = makeClip('c2', 4);
+    c2.mediaId = 'vid2';
+    const clips = recomputeTimelineStarts([c1, c2]);
+
+    // Exact cut boundaries must NEVER return null
+    expect(findClipAtTime(clips, 0)?.clip.id).toBe('c1');
+    expect(findClipAtTime(clips, 3.99995)?.clip.id).toBe('c1');
+    expect(findClipAtTime(clips, 4.0)?.clip.id).toBe('c2');
+    expect(findClipAtTime(clips, 4.00005)?.clip.id).toBe('c2');
+    // Slight tail overshoot up to +50ms still resolves last clip cleanly
+    expect(findClipAtTime(clips, 8.03)?.clip.id).toBe('c2');
+
+    // Near EOF source time clamped via clampSafeSourceSeekTime stays strictly < sourceDuration so decoders don't emit EOF black frame
+    const rawRes = resolveClipSourceTime(c1, 4.0);
+    expect(rawRes.sourceTime).toBeCloseTo(4.0, 3);
+    const safeSeek = clampSafeSourceSeekTime(rawRes.sourceTime, c1.sourceDuration);
+    expect(safeSeek).toBeLessThan(c1.sourceDuration);
+    expect(safeSeek).toBeCloseTo(c1.sourceDuration - 0.015, 3);
+  });
+
+  it('splits overlapping multi-layer video clips cleanly and stacks N lanes without losing color adjustments', () => {
+    const ov1: OverlayClip = {
+      id: 'ov1',
+      mediaId: 'camB',
+      kind: 'video',
+      name: 'Cam B',
+      sourceDuration: 10,
+      trimStart: 0,
+      trimEnd: 6,
+      timelineStart: 1.0,
+      x: 0.5,
+      y: 0.5,
+      scale: 1,
+      rotationDeg: 0,
+      opacity: 1,
+      blendMode: 'normal',
+      mask: createDefaultMask('cutout'),
+      adjustments: { ...createDefaultAdjustments(), exposure: 18, temp: 12 },
+      volume: 0.8,
+      muted: false,
+    };
+    const ov2: OverlayClip = { ...structuredClone(ov1), id: 'ov2', timelineStart: 2.0, trimEnd: 5 };
+    const ov3: OverlayClip = { ...structuredClone(ov1), id: 'ov3', timelineStart: 3.0, trimEnd: 4 };
+
+    const lanes = assignTimelineLanes(
+      [ov1, ov2, ov3].map((o) => ({
+        id: o.id,
+        start: o.timelineStart,
+        end: o.timelineStart + (o.trimEnd - o.trimStart),
+      })),
+    );
+    expect(lanes.laneCount).toBe(3);
+
+    let seq = 10;
+    const split = splitOverlayClipAtTime([ov1], 'ov1', 3.5, () => `ov_r_${seq++}`);
+    expect(split).not.toBeNull();
+    expect(split!.clips).toHaveLength(2);
+    expect(split!.clips[0].trimEnd).toBeCloseTo(2.5, 3);
+    expect(split!.clips[1].timelineStart).toBeCloseTo(3.5, 3);
+    expect(split!.clips[1].trimStart).toBeCloseTo(2.5, 3);
+    expect(split!.clips[1].adjustments?.exposure).toBe(18);
+    expect(split!.clips[1].adjustments?.temp).toBe(12);
+  });
+
+  it('matches Phone B (darker, cooler, lower contrast) to Phone A reference and cuts RGB/luma distance strongly', () => {
+    // Generate synthetic 64x64 Phone A (brighter, warmer, punchier) vs Phone B (darker, cooler, flatter) buffers
+    const w = 64;
+    const h = 64;
+    const rgbaA = new Uint8ClampedArray(w * h * 4);
+    const rgbaB = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const grad = (x + y) / (w + h - 2);
+        // Phone A: rich warm lit court (R higher, higher contrast, stronger saturation)
+        rgbaA[idx] = Math.round(70 + grad * 165);
+        rgbaA[idx + 1] = Math.round(58 + grad * 150);
+        rgbaA[idx + 2] = Math.round(40 + grad * 115);
+        rgbaA[idx + 3] = 255;
+        // Phone B: same scene darker, cooler/greener, lower contrast
+        rgbaB[idx] = Math.round(45 + grad * 95);
+        rgbaB[idx + 1] = Math.round(52 + grad * 100);
+        rgbaB[idx + 2] = Math.round(62 + grad * 105);
+        rgbaB[idx + 3] = 255;
+      }
+    }
+
+    const statsA = extractFrameColorStats(rgbaA, w, h);
+    const statsB = extractFrameColorStats(rgbaB, w, h);
+
+    // Zero strength yields completely neutral adjustments
+    const zeroMatch = computeColorMatchAdjustments(statsB, statsA, 0);
+    expect(zeroMatch).toEqual(createDefaultAdjustments());
+
+    // Full match should push exposure up, contrast up, temp warmer (+), saturation up (+)
+    const matched = computeColorMatchAdjustments(statsB, statsA, 1);
+    expect(matched.exposure).toBeGreaterThan(0);
+    expect(matched.contrast).toBeGreaterThan(0);
+    expect(matched.temp).toBeGreaterThan(0);
+    expect(matched.saturation).toBeGreaterThan(0);
+
+    // Simulate Pass 1 scalars on Phone B pixels and verify distance to Phone A shrinks dramatically!
+    const distBefore = Math.hypot(
+      statsB.meanR - statsA.meanR,
+      statsB.meanG - statsA.meanG,
+      statsB.meanB - statsA.meanB,
+    );
+    const [simR, simG, simB] = simulatePass1Scalars(statsB.meanR, statsB.meanG, statsB.meanB, matched);
+    const distAfter = Math.hypot(simR - statsA.meanR, simG - statsA.meanG, simB - statsA.meanB);
+    expect(distAfter).toBeLessThan(distBefore * 0.35);
   });
 });
