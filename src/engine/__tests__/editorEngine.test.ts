@@ -66,6 +66,7 @@ import {
   mapLocalTimeToSourceOffset,
 } from '../math/speedRamp';
 import {
+  MAX_KEYFRAME_ZOOM,
   MIN_TIMELINE_PX_PER_SEC,
   assignTimelineLanes,
   clampTimelinePxPerSec,
@@ -84,6 +85,7 @@ import {
   deleteClipWithJunction,
   encodeEffectPresetsBitmask,
   evaluateClipKeyframes,
+  extractKeyframePoseSnapshot,
   findActiveTransitionAtTime,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
@@ -2215,5 +2217,76 @@ describe('Copy & Paste Clipboard Layer Actions', () => {
     expect(p3.updatedProject.clips).toHaveLength(2);
     expect(p3.updatedProject.clips[1].id).toBe('clip_copy');
     expect(p3.updatedProject.clips[1].timelineStart).toBe(3);
+  });
+
+  it('extracts and pastes exact zoom keyframe pin poses without drift across hold/return sequences', () => {
+    // 1. Validate clamping & preservation in extractKeyframePoseSnapshot
+    const cornerSnap = extractKeyframePoseSnapshot(
+      { zoom: 2.8, panX: -1.8, panY: 1.8, rotationDeg: 0 },
+      'linear',
+      'pin_b',
+      1.25,
+    );
+    expect(cornerSnap).toEqual({
+      zoom: 2.8,
+      panX: -1.8,
+      panY: 1.8,
+      rotationDeg: 0,
+      easing: 'linear',
+      sourcePinId: 'pin_b',
+      sourceTime: 1.25,
+    });
+
+    const overClamped = extractKeyframePoseSnapshot(
+      { zoom: MAX_KEYFRAME_ZOOM + 2, panX: 99, panY: -99, rotationDeg: 220 },
+      'ease-out',
+    );
+    expect(overClamped.zoom).toBe(MAX_KEYFRAME_ZOOM);
+    expect(overClamped.panX).toBe(MAX_KEYFRAME_ZOOM - 1);
+    expect(overClamped.panY).toBe(-(MAX_KEYFRAME_ZOOM - 1));
+    expect(overClamped.rotationDeg).toBe(180);
+
+    // 2. Simulate A (1.0x) -> B (2.8x corner) -> B (pasted hold) -> A (pasted exact return)
+    const pinA = {
+      id: 'kf_a',
+      time: 0.0,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      rotationDeg: 0,
+      easing: 'linear' as const,
+    };
+    const pinB = {
+      id: 'kf_b',
+      time: 1.0,
+      ...extractKeyframePoseSnapshot({ zoom: 2.8, panX: -1.8, panY: 1.8, rotationDeg: 0 }, 'linear'),
+    };
+    const pastedB = {
+      id: 'kf_b_hold',
+      time: 2.0,
+      ...extractKeyframePoseSnapshot(pinB, pinB.easing, pinB.id, pinB.time),
+    };
+    const pastedReturnA = {
+      id: 'kf_a_return',
+      time: 3.0,
+      ...extractKeyframePoseSnapshot(pinA, pinA.easing, pinA.id, pinA.time),
+    };
+    const seq = [pinA, pinB, pastedB, pastedReturnA];
+
+    // During hold window (1.0s..2.0s), pose stays locked identically on B with 0 drift
+    expect(evaluateClipKeyframes(seq, 1.5)).toEqual({
+      zoom: 2.8,
+      panX: -1.8,
+      panY: 1.8,
+      rotationDeg: 0,
+    });
+
+    // At 3.0s (pasted return to A), returns to exact 1.0x framing
+    expect(evaluateClipKeyframes(seq, 3.0)).toEqual({
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      rotationDeg: 0,
+    });
   });
 });

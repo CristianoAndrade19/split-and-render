@@ -61,6 +61,7 @@ import type {
   EffectPresetId,
   ExportSettings,
   FrameInterpolationMode,
+  KeyframePoseClipboard,
   MaskConfig,
   MediaAsset,
   MediaReferenceMeta,
@@ -152,6 +153,7 @@ interface EditorState {
   selectedClipId: string | null;
   selectedLayer: SelectedLayer;
   clipboardLayer: ClipboardLayerItem | null;
+  copiedKeyframePose: KeyframePoseClipboard | null;
   activeDrawer: ActiveDrawer;
   activeAdjustTool: AdjustToolKey;
   adjustTarget: 'clip' | 'global' | 'layer';
@@ -203,6 +205,7 @@ interface EditorState {
   setMaskTarget: (target: 'clip' | 'layer' | 'global' | 'overlay') => void;
   setShowMaskOverlay: (show: boolean) => void;
   setKeyframeViewMode: (mode: 'frame' | 'preview') => void;
+  setCopiedKeyframePose: (pose: KeyframePoseClipboard | null) => void;
   setPxPerSec: (pxPerSec: number) => void;
 
   // Video Timeline editing
@@ -696,6 +699,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     selectedClipId: null,
     selectedLayer: null,
     clipboardLayer: null,
+    copiedKeyframePose: null,
     activeDrawer: null,
     activeAdjustTool: 'brightness',
     adjustTarget: 'clip',
@@ -1385,6 +1389,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     setMaskTarget: (target) => set({ maskTarget: target }),
     setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
     setKeyframeViewMode: (mode) => set({ keyframeViewMode: mode }),
+    setCopiedKeyframePose: (pose) => set({ copiedKeyframePose: pose }),
     setPxPerSec: (pxPerSec) => set({ pxPerSec: clampTimelinePxPerSec(pxPerSec) }),
 
     splitAtTime: (playheadSec) => {

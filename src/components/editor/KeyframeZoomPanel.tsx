@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Diamond, Eye, Frame, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, Diamond, Eye, Frame, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import {
   MAX_KEYFRAME_ZOOM,
+  extractKeyframePoseSnapshot,
   getClipDuration,
   keyframePoseToViewportRect,
   resolveEditableKeyframePose,
@@ -9,7 +10,7 @@ import {
 } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
-import type { KeyframeEasing, Project } from '../../types/editor';
+import type { KeyframeEasing, Project, TransformKeyframe } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
 
 interface KeyframeZoomPanelProps {
@@ -33,6 +34,9 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
   const upsertClipKeyframe = useEditorStore((s) => s.upsertClipKeyframe);
   const deleteClipKeyframe = useEditorStore((s) => s.deleteClipKeyframe);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
+  const copiedKeyframePose = useEditorStore((s) => s.copiedKeyframePose);
+  const setCopiedKeyframePose = useEditorStore((s) => s.setCopiedKeyframePose);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const [playheadSec, setPlayheadSec] = useState(playback.getTime());
   const sliderSnapRef = useRef<Project | undefined>(undefined);
@@ -109,6 +113,38 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
     const next = keyframes.find((k) => k.time > localTime + 0.06);
     if (next) seekLocal(next.time);
     else seekLocal(clipDur);
+  };
+
+  const copyPinPose = (kf: TransformKeyframe) => {
+    const snap = extractKeyframePoseSnapshot(kf, kf.easing, kf.id, kf.time);
+    setCopiedKeyframePose(snap);
+    showToast(`Pin ${kf.time.toFixed(2)}s (${snap.zoom.toFixed(2)}x) copiado`);
+  };
+
+  const copyCurrentPose = () => {
+    if (activeKf) {
+      copyPinPose(activeKf);
+      return;
+    }
+    const snap = extractKeyframePoseSnapshot(basePose, currentEasing, undefined, localTime);
+    setCopiedKeyframePose(snap);
+    showToast(`Quadro ${snap.zoom.toFixed(2)}x copiado`);
+  };
+
+  const pasteCopiedPose = () => {
+    if (!copiedKeyframePose) return;
+    handleSetField(
+      {
+        zoom: copiedKeyframePose.zoom,
+        panX: copiedKeyframePose.panX,
+        panY: copiedKeyframePose.panY,
+        rotationDeg: copiedKeyframePose.rotationDeg,
+        easing: copiedKeyframePose.easing,
+      },
+      true,
+    );
+    const targetTime = activeKf ? activeKf.time : localTime;
+    showToast(`Estado ${copiedKeyframePose.zoom.toFixed(2)}x colado em ${targetTime.toFixed(2)}s`);
   };
 
   return (
@@ -229,37 +265,74 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
         })}
       </div>
 
-      {/* Vegas Timestamp Chips */}
+      {/* Vegas Timestamp Chips with 1-tap per-pin Copy */}
       {keyframes.length > 0 && (
         <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
-          {keyframes.map((kf) => {
+          {keyframes.map((kf, idx) => {
             const isCurrent = activeKf?.id === kf.id;
+            const isCopied = copiedKeyframePose?.sourcePinId === kf.id;
             return (
-              <button
+              <div
                 key={kf.id}
-                type="button"
-                onClick={() => seekLocal(kf.time)}
-                className="tabular-nums"
+                data-testid={`kf-chip-${idx}`}
                 style={{
                   flexShrink: 0,
+                  display: 'inline-flex',
+                  alignItems: 'center',
                   background: isCurrent ? 'rgba(0, 229, 223, 0.16)' : '#1a1a20',
-                  border: isCurrent ? '1px solid #00E5DF' : '1px solid rgba(255,255,255,0.08)',
-                  color: isCurrent ? '#00E5DF' : '#e5e7eb',
+                  border: isCurrent
+                    ? '1px solid #00E5DF'
+                    : isCopied
+                      ? '1px solid rgba(0, 229, 223, 0.45)'
+                      : '1px solid rgba(255,255,255,0.08)',
                   borderRadius: 999,
-                  padding: '3px 9px',
-                  fontSize: 10,
-                  fontWeight: 600,
-                  cursor: 'pointer',
+                  overflow: 'hidden',
                 }}
               >
-                ◆ {kf.time.toFixed(2)}s · {Math.round(kf.zoom * 100)}%
-              </button>
+                <button
+                  type="button"
+                  data-testid={`kf-chip-seek-${idx}`}
+                  onClick={() => seekLocal(kf.time)}
+                  className="tabular-nums"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: isCurrent ? '#00E5DF' : '#e5e7eb',
+                    padding: '3px 8px',
+                    fontSize: 10,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ◆ {kf.time.toFixed(2)}s · {Math.round(kf.zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  data-testid={`kf-chip-copy-${idx}`}
+                  onClick={() => copyPinPose(kf)}
+                  title="Copiar estado deste pin"
+                  aria-label={`Copiar pin ${idx + 1}`}
+                  style={{
+                    background: isCopied ? 'rgba(0, 229, 223, 0.18)' : 'transparent',
+                    border: 'none',
+                    borderLeft: '1px solid rgba(255,255,255,0.12)',
+                    color: isCopied ? '#00E5DF' : '#9ca3af',
+                    padding: '3px 7px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {isCopied ? <Check size={11} strokeWidth={2.6} /> : <Copy size={11} />}
+                </button>
+              </div>
             );
           })}
         </div>
       )}
 
-      {/* Direct Framing Toolbar: Retângulo vs Prévia + Reset 1x */}
+      {/* Direct Framing Toolbar Row 1: Retângulo vs Prévia + Hint */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <button
@@ -312,11 +385,65 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
           </button>
         </div>
 
-        <span style={{ fontSize: 10, color: '#9ca3af', flex: 1, textAlign: 'center', minWidth: 120 }}>
+        <span style={{ fontSize: 10, color: '#9ca3af', flex: 1, textAlign: 'right', minWidth: 120 }}>
           {keyframeViewMode === 'frame'
             ? 'Arraste o retângulo ou cantos no vídeo'
             : 'Arraste ou faça pinça no vídeo'}
         </span>
+      </div>
+
+      {/* Direct Framing Toolbar Row 2: Copiar estado do pin / Colar estado / Reset 1x */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1 }}>
+          <button
+            type="button"
+            data-testid="kf-copy-btn"
+            onClick={copyCurrentPose}
+            style={{
+              background: '#1a1a20',
+              border: '1px solid rgba(255,255,255,0.12)',
+              color: '#e5e7eb',
+              borderRadius: 7,
+              padding: '4px 9px',
+              fontSize: 10.5,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              cursor: 'pointer',
+            }}
+          >
+            <Copy size={11} />
+            <span>{activeKf ? 'Copiar pin' : 'Copiar quadro'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="kf-paste-btn"
+            disabled={!copiedKeyframePose}
+            onClick={pasteCopiedPose}
+            style={{
+              background: copiedKeyframePose ? 'rgba(0, 229, 223, 0.16)' : '#16161b',
+              border: copiedKeyframePose
+                ? '1px solid #00E5DF'
+                : '1px solid rgba(255,255,255,0.06)',
+              color: copiedKeyframePose ? '#00E5DF' : '#6b7280',
+              opacity: copiedKeyframePose ? 1 : 0.55,
+              borderRadius: 7,
+              padding: '4px 9px',
+              fontSize: 10.5,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              cursor: copiedKeyframePose ? 'pointer' : 'not-allowed',
+            }}
+          >
+            <ClipboardPaste size={11} />
+            <span>
+              {copiedKeyframePose ? `Colar ${copiedKeyframePose.zoom.toFixed(2)}x` : 'Colar estado'}
+            </span>
+          </button>
+        </div>
 
         <button
           type="button"
@@ -334,6 +461,7 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
             alignItems: 'center',
             gap: 4,
             cursor: 'pointer',
+            flexShrink: 0,
           }}
         >
           <RotateCcw size={11} />

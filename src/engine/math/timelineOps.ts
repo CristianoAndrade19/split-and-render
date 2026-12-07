@@ -14,6 +14,7 @@ import type {
   FrameInterpolationMode,
   HslChannelKey,
   KeyframeEasing,
+  KeyframePoseClipboard,
   MaskConfig,
   MediaAsset,
   MediaReferenceMeta,
@@ -775,6 +776,31 @@ export function viewportRectToKeyframePose(
     zoom: z,
     panX: Number((z * (1 - 2 * clampedCx)).toFixed(4)),
     panY: Number((z * (2 * clampedCy - 1)).toFixed(4)),
+  };
+}
+
+/**
+ * Extracts a clamped, drift-free copy of a zoom keyframe pose + easing for copy/paste across pins or clips.
+ */
+export function extractKeyframePoseSnapshot(
+  pose: Pick<KeyframeTransformState, 'zoom' | 'panX' | 'panY' | 'rotationDeg'>,
+  easing: KeyframeEasing = 'ease-in-out',
+  sourcePinId?: string,
+  sourceTime?: number,
+): KeyframePoseClipboard {
+  const zoom = Math.max(1, Math.min(MAX_KEYFRAME_ZOOM, Number((pose.zoom || 1).toFixed(3))));
+  const maxPan = Math.max(0, Number((zoom - 1).toFixed(4)));
+  const panX = Math.max(-maxPan, Math.min(maxPan, Number((pose.panX || 0).toFixed(4))));
+  const panY = Math.max(-maxPan, Math.min(maxPan, Number((pose.panY || 0).toFixed(4))));
+  const rotationDeg = Math.max(-180, Math.min(180, Math.round(pose.rotationDeg || 0)));
+  return {
+    zoom,
+    panX,
+    panY,
+    rotationDeg,
+    easing: easing || 'ease-in-out',
+    sourcePinId,
+    sourceTime,
   };
 }
 

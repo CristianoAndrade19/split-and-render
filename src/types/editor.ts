@@ -127,11 +127,21 @@ export type KeyframeEasing = 'linear' | 'ease-in-out' | 'ease-out' | 'ease-in';
 export interface TransformKeyframe {
   id: string;
   time: number; // local seconds inside the clip (0..clipDuration)
-  zoom: number; // 1.0..4.0
-  panX: number; // -1..1
-  panY: number; // -1..1
+  zoom: number; // 1.0..6.0
+  panX: number; // -MAX_KEYFRAME_ZOOM..MAX_KEYFRAME_ZOOM
+  panY: number; // -MAX_KEYFRAME_ZOOM..MAX_KEYFRAME_ZOOM
   rotationDeg: number; // -180..180
   easing: KeyframeEasing;
+}
+
+export interface KeyframePoseClipboard {
+  zoom: number;
+  panX: number;
+  panY: number;
+  rotationDeg: number;
+  easing: KeyframeEasing;
+  sourcePinId?: string;
+  sourceTime?: number;
 }
 
 export type CropPreset =
