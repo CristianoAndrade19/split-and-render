@@ -84,13 +84,16 @@ import {
   getEffectiveAdjustmentsAtTime,
   getMissingMediaRefs,
   getTotalTimelineDuration,
+  keyframePoseToViewportRect,
   matchFilesToMissingMedia,
   mergeAdjustments,
   normalizeProject,
   pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
   reorderVideoClips,
+  resizeViewportRectFromCorner,
   resolveClipSourceTime,
+  resolveEditableKeyframePose,
   resolveEffectiveFrameInterpolation,
   snapMoveSpanToTargets,
   snapTrimSpanToTargets,
@@ -100,6 +103,7 @@ import {
   trimClipEdge,
   trimClipFromSnapshot,
   trimOverlaySpan,
+  viewportRectToKeyframePose,
 } from '../math/timelineOps';
 
 function makeClip(id: string, duration = 4): TimelineClip {
@@ -202,6 +206,71 @@ describe('timelineOps', () => {
     expect(evaluateClipKeyframes(kfs, 1.0).panX).toBeCloseTo(0.2, 4);
     expect(evaluateClipKeyframes(kfs, 2.0).zoom).toBeCloseTo(1.5, 4);
     expect(evaluateClipKeyframes(kfs, 4.0).zoom).toBe(1.0);
+  });
+
+  it('prevents Linear keyframe zoom/axis drift and covers 100% of video edges via direct viewport rect', () => {
+    const kfs = [
+      { id: 'k0', time: 0, zoom: 1, panX: 0, panY: 0, rotationDeg: 0, easing: 'linear' as const },
+      { id: 'k5', time: 5.0, zoom: 2.8, panX: -1.2, panY: 0.9, rotationDeg: 0, easing: 'linear' as const },
+    ];
+    // Evaluating slightly off exact keyframe timestamp (4.94s within 0.08s snap tolerance) MUST return
+    // k5 exact values — never the interpolated lower zoom toward 1x or shifted other axes!
+    const editable = resolveEditableKeyframePose(kfs, 4.94);
+    expect(editable.activeKf?.id).toBe('k5');
+    expect(editable.pose.zoom).toBe(2.8);
+    expect(editable.pose.panX).toBe(-1.2);
+    expect(editable.pose.panY).toBe(0.9);
+    expect(editable.easing).toBe('linear');
+
+    // Edge-to-edge coverage at 4x and 6x zoom (old [-1, 1] clamp only reached part of the frame!)
+    for (const z of [2, 4, 6]) {
+      const half = 0.5 / z;
+      for (const [cx, cy] of [
+        [half, half],
+        [1 - half, half],
+        [half, 1 - half],
+        [1 - half, 1 - half],
+      ]) {
+        const pose = viewportRectToKeyframePose(cx, cy, z, true);
+        expect(Math.abs(pose.panX)).toBeCloseTo(z - 1, 3);
+        expect(Math.abs(pose.panY)).toBeCloseTo(z - 1, 3);
+        const back = keyframePoseToViewportRect(pose);
+        expect(back.cx).toBeCloseTo(cx, 3);
+        expect(back.cy).toBeCloseTo(cy, 3);
+        expect(back.zoom).toBeCloseTo(z, 2);
+        // Any linear intermediate frame between 1x and corner-clamped Zx must stay inside [0, 1] x [0, 1] (zero black bars!)
+        for (const t of [0.25, 0.5, 0.75, 1.0]) {
+          const interp = evaluateClipKeyframes(
+            [
+              { id: 'a', time: 0, zoom: 1, panX: 0, panY: 0, rotationDeg: 0, easing: 'linear' },
+              { id: 'b', time: 1, ...pose, rotationDeg: 0, easing: 'linear' },
+            ],
+            t,
+          );
+          const halfT = 0.5 / interp.zoom;
+          const cxT = 0.5 - interp.panX / (2 * interp.zoom);
+          const cyT = 0.5 + interp.panY / (2 * interp.zoom);
+          expect(cxT - halfT).toBeGreaterThanOrEqual(-1e-4);
+          expect(cxT + halfT).toBeLessThanOrEqual(1 + 1e-4);
+          expect(cyT - halfT).toBeGreaterThanOrEqual(-1e-4);
+          expect(cyT + halfT).toBeLessThanOrEqual(1 + 1e-4);
+        }
+      }
+    }
+
+    // Corner handle resizing anchors opposite corner cleanly and stays strictly within [0, 1] x [0, 1]
+    const fullRect = keyframePoseToViewportRect({ zoom: 1, panX: 0, panY: 0 });
+    for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
+      const targetX = corner === 'nw' || corner === 'sw' ? 0.6 : 0.4;
+      const targetY = corner === 'nw' || corner === 'ne' ? 0.6 : 0.4;
+      const resized = resizeViewportRectFromCorner(fullRect, corner, targetX, targetY);
+      const rRect = keyframePoseToViewportRect(resized);
+      expect(rRect.zoom).toBeCloseTo(2.5, 2);
+      expect(rRect.left).toBeGreaterThanOrEqual(0);
+      expect(rRect.top).toBeGreaterThanOrEqual(0);
+      expect(rRect.left + rRect.width).toBeLessThanOrEqual(1 + 1e-4);
+      expect(rRect.top + rRect.height).toBeLessThanOrEqual(1 + 1e-4);
+    }
   });
 
   it('trims color adjustment/text overlay spans and evaluates layered adjustments by timestamp', () => {

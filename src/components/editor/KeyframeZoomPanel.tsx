@@ -1,9 +1,15 @@
-import React, { useEffect, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Diamond, Plus, Trash2 } from 'lucide-react';
-import { evaluateClipKeyframes, getClipDuration } from '../../engine/math/timelineOps';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, ChevronLeft, ChevronRight, Diamond, Eye, Frame, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import {
+  MAX_KEYFRAME_ZOOM,
+  getClipDuration,
+  keyframePoseToViewportRect,
+  resolveEditableKeyframePose,
+  viewportRectToKeyframePose,
+} from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
-import type { KeyframeEasing } from '../../types/editor';
+import type { KeyframeEasing, Project } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
 
 interface KeyframeZoomPanelProps {
@@ -21,11 +27,15 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
   const project = useEditorStore(getActiveProjectFromStore);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
+  const keyframeViewMode = useEditorStore((s) => s.keyframeViewMode);
+  const setKeyframeViewMode = useEditorStore((s) => s.setKeyframeViewMode);
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
   const upsertClipKeyframe = useEditorStore((s) => s.upsertClipKeyframe);
   const deleteClipKeyframe = useEditorStore((s) => s.deleteClipKeyframe);
+  const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const [playheadSec, setPlayheadSec] = useState(playback.getTime());
+  const sliderSnapRef = useRef<Project | undefined>(undefined);
 
   useEffect(() => {
     if (activeDrawer !== 'keyframes') return;
@@ -47,25 +57,46 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
   const localTime = Math.max(0, Math.min(clipDur, playheadSec - clip.timelineStart));
   const keyframes = [...(clip.keyframes || [])].sort((a, b) => a.time - b.time);
 
-  const activeKf = keyframes.find((k) => Math.abs(k.time - localTime) < 0.08) ?? null;
-  const currentPose = evaluateClipKeyframes(keyframes, localTime);
-  const currentEasing: KeyframeEasing = activeKf?.easing ?? 'ease-in-out';
+  // Use exact keyframe pose when snapped so Linear/Easing transitions NEVER drift zoom or axes!
+  const { activeKf, pose: basePose, easing: currentEasing } = resolveEditableKeyframePose(
+    keyframes,
+    localTime,
+  );
+  const viewRect = keyframePoseToViewportRect(basePose);
 
   const seekLocal = (tLocal: number) => {
     const clamped = Math.max(0, Math.min(clipDur, tLocal));
     playback.seek(clip.timelineStart + clamped);
   };
 
-  const handleSetField = (patch: Partial<{ zoom: number; panX: number; panY: number; rotationDeg: number; easing: KeyframeEasing }>) => {
-    upsertClipKeyframe(clip.id, {
-      id: activeKf?.id,
-      time: activeKf ? activeKf.time : localTime,
-      zoom: patch.zoom ?? currentPose.zoom,
-      panX: patch.panX ?? currentPose.panX,
-      panY: patch.panY ?? currentPose.panY,
-      rotationDeg: patch.rotationDeg ?? currentPose.rotationDeg,
-      easing: patch.easing ?? currentEasing,
-    });
+  const handleSetField = (
+    patch: Partial<{ zoom: number; panX: number; panY: number; rotationDeg: number; easing: KeyframeEasing }>,
+    commit = true,
+  ) => {
+    let nextZoom = patch.zoom ?? basePose.zoom;
+    let nextPanX = patch.panX ?? basePose.panX;
+    let nextPanY = patch.panY ?? basePose.panY;
+
+    if (patch.zoom !== undefined && patch.panX === undefined && patch.panY === undefined) {
+      const framing = viewportRectToKeyframePose(viewRect.cx, viewRect.cy, patch.zoom, true);
+      nextZoom = framing.zoom;
+      nextPanX = framing.panX;
+      nextPanY = framing.panY;
+    }
+
+    upsertClipKeyframe(
+      clip.id,
+      {
+        id: activeKf?.id,
+        time: activeKf ? activeKf.time : localTime,
+        zoom: nextZoom,
+        panX: nextPanX,
+        panY: nextPanY,
+        rotationDeg: patch.rotationDeg ?? basePose.rotationDeg,
+        easing: patch.easing ?? currentEasing,
+      },
+      commit,
+    );
   };
 
   const jumpPrev = () => {
@@ -163,6 +194,7 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
       >
         <input
           type="range"
+          data-testid="kf-time-scrubber"
           min={0}
           max={clipDur}
           step={0.02}
@@ -227,19 +259,103 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
         </div>
       )}
 
-      {/* Zoom Slider + Quick Multipliers */}
+      {/* Direct Framing Toolbar: Retângulo vs Prévia + Reset 1x */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            data-testid="kf-view-frame-btn"
+            onClick={() => setKeyframeViewMode('frame')}
+            style={{
+              background: keyframeViewMode === 'frame' ? 'rgba(0, 229, 223, 0.18)' : '#1a1a20',
+              border:
+                keyframeViewMode === 'frame'
+                  ? '1px solid #00E5DF'
+                  : '1px solid rgba(255,255,255,0.08)',
+              color: keyframeViewMode === 'frame' ? '#00E5DF' : '#d1d5db',
+              borderRadius: 7,
+              padding: '4px 8px',
+              fontSize: 10.5,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              cursor: 'pointer',
+            }}
+          >
+            <Frame size={12} />
+            <span>Retângulo</span>
+          </button>
+          <button
+            type="button"
+            data-testid="kf-view-preview-btn"
+            onClick={() => setKeyframeViewMode('preview')}
+            style={{
+              background: keyframeViewMode === 'preview' ? 'rgba(0, 229, 223, 0.18)' : '#1a1a20',
+              border:
+                keyframeViewMode === 'preview'
+                  ? '1px solid #00E5DF'
+                  : '1px solid rgba(255,255,255,0.08)',
+              color: keyframeViewMode === 'preview' ? '#00E5DF' : '#d1d5db',
+              borderRadius: 7,
+              padding: '4px 8px',
+              fontSize: 10.5,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              cursor: 'pointer',
+            }}
+          >
+            <Eye size={12} />
+            <span>Prévia</span>
+          </button>
+        </div>
+
+        <span style={{ fontSize: 10, color: '#9ca3af', flex: 1, textAlign: 'center', minWidth: 120 }}>
+          {keyframeViewMode === 'frame'
+            ? 'Arraste o retângulo ou cantos no vídeo'
+            : 'Arraste ou faça pinça no vídeo'}
+        </span>
+
+        <button
+          type="button"
+          data-testid="kf-reset-btn"
+          onClick={() => handleSetField({ zoom: 1, panX: 0, panY: 0 }, true)}
+          style={{
+            background: '#1a1a20',
+            border: '1px solid rgba(255,255,255,0.1)',
+            color: '#e5e7eb',
+            borderRadius: 7,
+            padding: '4px 8px',
+            fontSize: 10.5,
+            fontWeight: 700,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            cursor: 'pointer',
+          }}
+        >
+          <RotateCcw size={11} />
+          <span>Reset 1x</span>
+        </button>
+      </div>
+
+      {/* Zoom Fine Slider + Quick Multipliers */}
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-          <span style={{ fontSize: 11, color: '#9ca3af', fontWeight: 600 }}>Zoom</span>
+          <span className="tabular-nums" style={{ fontSize: 11, color: '#9ca3af', fontWeight: 600 }}>
+            Zoom <strong style={{ color: '#00E5DF' }}>{basePose.zoom.toFixed(2)}x</strong>
+          </span>
           <div style={{ display: 'flex', gap: 4 }}>
-            {[1, 1.3, 1.6, 2, 3].map((z) => (
+            {[1, 1.5, 2, 3, 4, MAX_KEYFRAME_ZOOM].map((z) => (
               <button
                 key={z}
                 type="button"
-                onClick={() => handleSetField({ zoom: z })}
+                onClick={() => handleSetField({ zoom: z }, true)}
                 style={{
-                  background: Math.abs(currentPose.zoom - z) < 0.05 ? '#00E5DF' : '#1f1f26',
-                  color: Math.abs(currentPose.zoom - z) < 0.05 ? '#000' : '#d1d5db',
+                  background: Math.abs(basePose.zoom - z) < 0.05 ? '#00E5DF' : '#1f1f26',
+                  color: Math.abs(basePose.zoom - z) < 0.05 ? '#000' : '#d1d5db',
                   border: 'none',
                   borderRadius: 5,
                   padding: '2px 6px',
@@ -255,34 +371,21 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
         </div>
         <CapCutSlider
           testId="kf-zoom-slider"
-          value={Math.round(currentPose.zoom * 100)}
+          value={Math.round(basePose.zoom * 100)}
           min={100}
-          max={400}
+          max={MAX_KEYFRAME_ZOOM * 100}
           step={2}
           defaultValue={100}
-          onChange={(pct) => handleSetField({ zoom: pct / 100 })}
-        />
-      </div>
-
-      {/* Pan X, Pan Y & Easing */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-        <CapCutSlider
-          label="Posição X"
-          value={Math.round(currentPose.panX * 100)}
-          min={-100}
-          max={100}
-          step={2}
-          defaultValue={0}
-          onChange={(v) => handleSetField({ panX: v / 100 })}
-        />
-        <CapCutSlider
-          label="Posição Y"
-          value={Math.round(currentPose.panY * 100)}
-          min={-100}
-          max={100}
-          step={2}
-          defaultValue={0}
-          onChange={(v) => handleSetField({ panY: v / 100 })}
+          onCommitStart={() => {
+            sliderSnapRef.current = structuredClone(project);
+          }}
+          onChange={(pct) => handleSetField({ zoom: pct / 100 }, false)}
+          onCommitEnd={() => {
+            if (sliderSnapRef.current) {
+              commitHistorySnapshot(sliderSnapRef.current);
+              sliderSnapRef.current = undefined;
+            }
+          }}
         />
       </div>
 
@@ -293,7 +396,7 @@ export const KeyframeZoomPanel: React.FC<KeyframeZoomPanelProps> = ({ playback }
             <button
               key={opt.id}
               type="button"
-              onClick={() => handleSetField({ easing: opt.id })}
+              onClick={() => handleSetField({ easing: opt.id }, true)}
               style={{
                 background: currentEasing === opt.id ? '#262630' : 'transparent',
                 border:

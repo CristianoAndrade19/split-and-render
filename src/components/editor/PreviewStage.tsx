@@ -2,6 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Move, RotateCw, SplitSquareHorizontal } from 'lucide-react';
 import { hasAnyAdjustment } from '../../constants/adjustments';
 import { resolveAspectNumber } from '../../engine/export/VideoExporter';
+import {
+  MAX_KEYFRAME_ZOOM,
+  getClipDuration,
+  keyframePoseToViewportRect,
+  resizeViewportRectFromCorner,
+  resolveEditableKeyframePose,
+  viewportRectToKeyframePose,
+  type KeyframeViewportRect,
+} from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import {
   VideoRenderer,
@@ -22,9 +31,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const activeDrawer = useEditorStore((s) => s.activeDrawer);
   const maskTarget = useEditorStore((s) => s.maskTarget);
   const showMaskOverlay = useEditorStore((s) => s.showMaskOverlay);
+  const keyframeViewMode = useEditorStore((s) => s.keyframeViewMode);
   const isFullscreenPreview = useEditorStore((s) => s.isFullscreenPreview);
   const setIsFullscreenPreview = useEditorStore((s) => s.setIsFullscreenPreview);
   const updateClipCrop = useEditorStore((s) => s.updateClipCrop);
+  const upsertClipKeyframe = useEditorStore((s) => s.upsertClipKeyframe);
   const updateActiveMask = useEditorStore((s) => s.updateActiveMask);
   const updateOverlayClip = useEditorStore((s) => s.updateOverlayClip);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
@@ -43,6 +54,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const [renderMode, setRenderMode] = useState<'hardware' | 'webgl'>(playback.getRenderMode());
   const [turboMode, setTurboMode] = useState(playback.getTurboMode());
   const [isPlaying, setIsPlaying] = useState(playback.getIsPlaying());
+  const [playheadSec, setPlayheadSec] = useState(playback.getTime());
   const [canvasCssSize, setCanvasCssSize] = useState({ w: 200, h: 356 });
 
   const cropDragRef = useRef<{
@@ -70,6 +82,25 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     startY: number;
     initX: number;
     initY: number;
+    beforeSnap: NonNullable<typeof project>;
+  } | null>(null);
+
+  const kfPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const kfDragRef = useRef<{
+    mode: 'move-rect' | 'corner' | 'pan-preview' | 'pinch';
+    corner?: 'nw' | 'ne' | 'sw' | 'se';
+    clipId: string;
+    kfTime: number;
+    kfId?: string;
+    easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out';
+    rotationDeg: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    initRect: KeyframeViewportRect;
+    initPinchDist: number;
+    initMidX: number;
+    initMidY: number;
     beforeSnap: NonNullable<typeof project>;
   } | null>(null);
 
@@ -174,8 +205,30 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   }, [project, mediaMap, playback]);
 
   useEffect(() => {
+    if (activeDrawer !== 'keyframes') return;
+    setPlayheadSec(playback.getTime());
+    let lastUpdate = 0;
+    return playback.subscribe((t, playing) => {
+      const now = performance.now();
+      if (!playing || now - lastUpdate >= 66) {
+        lastUpdate = now;
+        setPlayheadSec(t);
+      }
+    });
+  }, [playback, activeDrawer]);
+
+  useEffect(() => {
     playback.setShowMaskOverlay(activeDrawer === 'mask' && showMaskOverlay);
   }, [activeDrawer, showMaskOverlay, playback]);
+
+  useEffect(() => {
+    playback.setBypassKeyframeTransform(
+      activeDrawer === 'keyframes' && keyframeViewMode === 'frame' && !isPlaying,
+    );
+    return () => {
+      playback.setBypassKeyframeTransform(false);
+    };
+  }, [activeDrawer, keyframeViewMode, isPlaying, playback]);
 
   const activeMask: MaskConfig | null = useMemo(() => {
     if (!project || activeDrawer !== 'mask') return null;
@@ -217,6 +270,16 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   }, [project?.canvasBackground, mediaMap]);
 
   const selectedClip = project?.clips.find((c) => c.id === selectedClipId);
+  const kfClipDur = selectedClip ? getClipDuration(selectedClip) : 0;
+  const isKfStageVisible =
+    activeDrawer === 'keyframes' && Boolean(selectedClip) && !isPlaying;
+  const kfLocalTime = selectedClip
+    ? Math.max(0, Math.min(kfClipDur, playheadSec - selectedClip.timelineStart))
+    : 0;
+  const kfEditState = isKfStageVisible && selectedClip
+    ? resolveEditableKeyframePose(selectedClip.keyframes, kfLocalTime)
+    : null;
+  const kfViewRect = kfEditState ? keyframePoseToViewportRect(kfEditState.pose) : null;
   const showCompareBtn =
     !!project &&
     (project.hasGlobalAdjustmentLayer ||
@@ -364,6 +427,212 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     overlayDragRef.current = null;
   };
 
+  // Direct Video Viewport & Pinch manipulation for Zoom / Keyframes
+  const startKfInteraction = (
+    e: React.PointerEvent<HTMLDivElement>,
+    mode: 'move-rect' | 'corner' | 'pan-preview',
+    corner?: 'nw' | 'ne' | 'sw' | 'se',
+  ) => {
+    if (!project || !selectedClip || !kfEditState || !kfViewRect) return;
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic pointers
+    }
+    kfPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (kfPointersRef.current.size === 2) {
+      const pts = Array.from(kfPointersRef.current.values());
+      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      kfDragRef.current = {
+        mode: 'pinch',
+        clipId: selectedClip.id,
+        kfTime: kfEditState.activeKf ? kfEditState.activeKf.time : kfLocalTime,
+        kfId: kfEditState.activeKf?.id,
+        easing: kfEditState.easing,
+        rotationDeg: kfEditState.pose.rotationDeg || 0,
+        startX: midX,
+        startY: midY,
+        moved: true,
+        initRect: kfViewRect,
+        initPinchDist: dist,
+        initMidX: midX,
+        initMidY: midY,
+        beforeSnap: kfDragRef.current?.beforeSnap ?? structuredClone(project),
+      };
+      return;
+    }
+
+    if (kfPointersRef.current.size === 1) {
+      kfDragRef.current = {
+        mode,
+        corner,
+        clipId: selectedClip.id,
+        kfTime: kfEditState.activeKf ? kfEditState.activeKf.time : kfLocalTime,
+        kfId: kfEditState.activeKf?.id,
+        easing: kfEditState.easing,
+        rotationDeg: kfEditState.pose.rotationDeg || 0,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+        initRect: kfViewRect,
+        initPinchDist: 1,
+        initMidX: e.clientX,
+        initMidY: e.clientY,
+        beforeSnap: structuredClone(project),
+      };
+    }
+  };
+
+  const moveKfInteraction = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!kfPointersRef.current.has(e.pointerId)) return;
+    kfPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const drag = kfDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+
+    const w = Math.max(80, canvasCssSize.w);
+    const h = Math.max(80, canvasCssSize.h);
+
+    if (drag.mode === 'pinch' && kfPointersRef.current.size >= 2) {
+      const pts = Array.from(kfPointersRef.current.values());
+      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const scaleFactor = dist / drag.initPinchDist;
+
+      let nextZoom = drag.initRect.zoom;
+      let dx = 0;
+      let dy = 0;
+      if (keyframeViewMode === 'frame') {
+        // Spreading fingers enlarges the rectangle (zoom out toward 1x); pinching shrinks it (zoom in)!
+        const nextSize = Math.max(1 / MAX_KEYFRAME_ZOOM, Math.min(1, drag.initRect.width * scaleFactor));
+        nextZoom = 1 / nextSize;
+        dx = (midX - drag.initMidX) / w;
+        dy = (midY - drag.initMidY) / h;
+      } else {
+        // Direct preview pinch: spreading fingers zooms IN on video!
+        nextZoom = Math.max(1, Math.min(MAX_KEYFRAME_ZOOM, drag.initRect.zoom * scaleFactor));
+        dx = -(midX - drag.initMidX) / (w * drag.initRect.zoom);
+        dy = -(midY - drag.initMidY) / (h * drag.initRect.zoom);
+      }
+      const next = viewportRectToKeyframePose(drag.initRect.cx + dx, drag.initRect.cy + dy, nextZoom, true);
+      upsertClipKeyframe(
+        drag.clipId,
+        {
+          id: drag.kfId,
+          time: drag.kfTime,
+          zoom: next.zoom,
+          panX: next.panX,
+          panY: next.panY,
+          rotationDeg: drag.rotationDeg,
+          easing: drag.easing,
+        },
+        false,
+      );
+      return;
+    }
+
+    if (drag.mode === 'pinch') return;
+
+    const rawDxPx = e.clientX - drag.startX;
+    const rawDyPx = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(rawDxPx, rawDyPx) > 3) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return;
+
+    if (drag.mode === 'move-rect') {
+      const dx = rawDxPx / w;
+      const dy = rawDyPx / h;
+      const next = viewportRectToKeyframePose(
+        drag.initRect.cx + dx,
+        drag.initRect.cy + dy,
+        drag.initRect.zoom,
+        true,
+      );
+      upsertClipKeyframe(
+        drag.clipId,
+        {
+          id: drag.kfId,
+          time: drag.kfTime,
+          zoom: next.zoom,
+          panX: next.panX,
+          panY: next.panY,
+          rotationDeg: drag.rotationDeg,
+          easing: drag.easing,
+        },
+        false,
+      );
+      return;
+    }
+
+    if (drag.mode === 'corner' && drag.corner) {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const next = resizeViewportRectFromCorner(drag.initRect, drag.corner, normX, normY);
+      upsertClipKeyframe(
+        drag.clipId,
+        {
+          id: drag.kfId,
+          time: drag.kfTime,
+          zoom: next.zoom,
+          panX: next.panX,
+          panY: next.panY,
+          rotationDeg: drag.rotationDeg,
+          easing: drag.easing,
+        },
+        false,
+      );
+      return;
+    }
+
+    if (drag.mode === 'pan-preview') {
+      // Dragging the zoomed video directly right reveals more of the left side of source (`cx` decreases)
+      const dx = -(rawDxPx / w) / Math.max(1, drag.initRect.zoom);
+      const dy = -(rawDyPx / h) / Math.max(1, drag.initRect.zoom);
+      const next = viewportRectToKeyframePose(
+        drag.initRect.cx + dx,
+        drag.initRect.cy + dy,
+        drag.initRect.zoom,
+        true,
+      );
+      upsertClipKeyframe(
+        drag.clipId,
+        {
+          id: drag.kfId,
+          time: drag.kfTime,
+          zoom: next.zoom,
+          panX: next.panX,
+          panY: next.panY,
+          rotationDeg: drag.rotationDeg,
+          easing: drag.easing,
+        },
+        false,
+      );
+    }
+  };
+
+  const endKfInteraction = (e: React.PointerEvent<HTMLDivElement>) => {
+    kfPointersRef.current.delete(e.pointerId);
+    const drag = kfDragRef.current;
+    if (!drag) return;
+    e.stopPropagation();
+    if (kfPointersRef.current.size === 0) {
+      if (drag.moved) {
+        commitHistorySnapshot(drag.beforeSnap);
+      } else if (drag.mode === 'pan-preview') {
+        playback.togglePlay();
+      }
+      kfDragRef.current = null;
+    }
+  };
+
   return (
     <div
       ref={stageRef}
@@ -411,7 +680,6 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           style={{
             position: 'absolute',
             inset: 0,
-            opacity: 0,
             pointerEvents: 'none',
             zIndex: 3,
             transform: 'translateZ(0)',
@@ -423,7 +691,6 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           style={{
             position: 'absolute',
             inset: 0,
-            opacity: 0,
             pointerEvents: 'none',
             zIndex: 3,
             transform: 'translateZ(0)',
@@ -434,7 +701,6 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           style={{
             position: 'absolute',
             inset: 0,
-            opacity: 0,
             pointerEvents: 'none',
             zIndex: 3,
             transform: 'translateZ(0)',
@@ -461,7 +727,6 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           style={{
             position: 'absolute',
             inset: 0,
-            opacity: 0,
             pointerEvents: 'none',
             zIndex: 5,
             transform: 'translateZ(0)',
@@ -637,6 +902,157 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
               <RotateCw size={11} strokeWidth={2.5} />
             </div>
           </div>
+        )}
+
+        {/* Interactive Zoom & Keyframe Viewport Rectangle (1x full source behind translucent mask) */}
+        {isKfStageVisible && kfViewRect && keyframeViewMode === 'frame' && (
+          <div
+            data-testid="kf-viewport-stage"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => startKfInteraction(e, 'move-rect')}
+            onPointerMove={moveKfInteraction}
+            onPointerUp={endKfInteraction}
+            onPointerCancel={endKfInteraction}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              overflow: 'hidden',
+              borderRadius: 4,
+              zIndex: 11,
+              touchAction: 'none',
+            }}
+          >
+            <div
+              data-testid="kf-viewport-rect"
+              onPointerDown={(e) => startKfInteraction(e, 'move-rect')}
+              onPointerMove={moveKfInteraction}
+              onPointerUp={endKfInteraction}
+              onPointerCancel={endKfInteraction}
+              title="Arraste para posicionar o enquadramento; puxe os cantos para ajustar o zoom"
+              style={{
+                position: 'absolute',
+                left: `${kfViewRect.left * 100}%`,
+                top: `${kfViewRect.top * 100}%`,
+                width: `${kfViewRect.width * 100}%`,
+                height: `${kfViewRect.height * 100}%`,
+                border: '2px solid #00E5DF',
+                boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.56)',
+                boxSizing: 'border-box',
+                cursor: 'move',
+                touchAction: 'none',
+              }}
+            >
+              {/* Rule of thirds guides */}
+              <div style={{ position: 'absolute', left: '33.33%', top: 0, bottom: 0, width: 1, background: 'rgba(255,255,255,0.22)', pointerEvents: 'none' }} />
+              <div style={{ position: 'absolute', left: '66.66%', top: 0, bottom: 0, width: 1, background: 'rgba(255,255,255,0.22)', pointerEvents: 'none' }} />
+              <div style={{ position: 'absolute', top: '33.33%', left: 0, right: 0, height: 1, background: 'rgba(255,255,255,0.22)', pointerEvents: 'none' }} />
+              <div style={{ position: 'absolute', top: '66.66%', left: 0, right: 0, height: 1, background: 'rgba(255,255,255,0.22)', pointerEvents: 'none' }} />
+
+              {/* Center crosshair + zoom readout */}
+              <div
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  top: '50%',
+                  width: 12,
+                  height: 12,
+                  transform: 'translate(-50%, -50%)',
+                  pointerEvents: 'none',
+                }}
+              >
+                <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1.5, background: '#00E5DF', transform: 'translateX(-50%)' }} />
+                <div style={{ position: 'absolute', top: '50%', left: 0, right: 0, height: 1.5, background: '#00E5DF', transform: 'translateY(-50%)' }} />
+              </div>
+
+              <div
+                className="tabular-nums"
+                style={{
+                  position: 'absolute',
+                  top: 4,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  background: 'rgba(0, 0, 0, 0.78)',
+                  border: '1px solid rgba(0, 229, 223, 0.5)',
+                  color: '#00E5DF',
+                  borderRadius: 999,
+                  padding: '1px 6px',
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  pointerEvents: 'none',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {kfViewRect.zoom.toFixed(2).replace(/\.00$/, '')}x
+              </div>
+
+              {/* 4 Interior Corner Handles (never clipped by overflow: hidden even at 1.0x) */}
+              {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
+                const isNorth = corner === 'nw' || corner === 'ne';
+                const isWest = corner === 'nw' || corner === 'sw';
+                return (
+                  <div
+                    key={corner}
+                    data-testid={`kf-handle-${corner}`}
+                    onPointerDown={(e) => startKfInteraction(e, 'corner', corner)}
+                    onPointerMove={moveKfInteraction}
+                    onPointerUp={endKfInteraction}
+                    onPointerCancel={endKfInteraction}
+                    style={{
+                      position: 'absolute',
+                      top: isNorth ? 0 : undefined,
+                      bottom: !isNorth ? 0 : undefined,
+                      left: isWest ? 0 : undefined,
+                      right: !isWest ? 0 : undefined,
+                      width: 28,
+                      height: 28,
+                      cursor: corner === 'nw' || corner === 'se' ? 'nwse-resize' : 'nesw-resize',
+                      touchAction: 'none',
+                      zIndex: 3,
+                      display: 'flex',
+                      alignItems: isNorth ? 'flex-start' : 'flex-end',
+                      justifyContent: isWest ? 'flex-start' : 'flex-end',
+                      padding: 2,
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 14,
+                        height: 14,
+                        borderTop: isNorth ? '3px solid #00E5DF' : undefined,
+                        borderBottom: !isNorth ? '3px solid #00E5DF' : undefined,
+                        borderLeft: isWest ? '3px solid #00E5DF' : undefined,
+                        borderRight: !isWest ? '3px solid #00E5DF' : undefined,
+                        borderRadius: corner === 'nw' ? '4px 0 0 0' : corner === 'ne' ? '0 4px 0 0' : corner === 'sw' ? '0 0 0 4px' : '0 0 4px 0',
+                        filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.85))',
+                      }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Direct Zoomed Video Pan/Pinch Stage when in Prévia mode */}
+        {isKfStageVisible && kfViewRect && keyframeViewMode === 'preview' && (
+          <div
+            data-testid="kf-direct-preview-stage"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => startKfInteraction(e, 'pan-preview')}
+            onPointerMove={moveKfInteraction}
+            onPointerUp={endKfInteraction}
+            onPointerCancel={endKfInteraction}
+            title="Arraste para mover o enquadramento ou use 2 dedos para zoom"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              borderRadius: 4,
+              border: '1.5px solid rgba(0, 229, 223, 0.55)',
+              zIndex: 11,
+              cursor: kfViewRect.zoom > 1.01 ? 'grab' : 'pointer',
+              touchAction: 'none',
+            }}
+          />
         )}
 
         {/* Interactive Overlay (Sobreposição / PiP) Drag Box */}

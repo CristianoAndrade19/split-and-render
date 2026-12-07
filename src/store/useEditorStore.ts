@@ -11,6 +11,7 @@ import {
 } from '../engine/media/thumbnailExtractor';
 import { createDefaultSpeedRamp } from '../engine/math/speedRamp';
 import {
+  MAX_KEYFRAME_ZOOM,
   clampTimelinePxPerSec,
   createDefaultAudioDucking,
   createDefaultCanvasBackground,
@@ -156,6 +157,7 @@ interface EditorState {
   adjustTarget: 'clip' | 'global' | 'layer';
   maskTarget: 'clip' | 'layer' | 'global' | 'overlay';
   showMaskOverlay: boolean;
+  keyframeViewMode: 'frame' | 'preview';
   activeTransitionClipId: string | null;
   isDetectingBeats: boolean;
   pxPerSec: number;
@@ -200,6 +202,7 @@ interface EditorState {
   setAdjustTarget: (target: 'clip' | 'global' | 'layer') => void;
   setMaskTarget: (target: 'clip' | 'layer' | 'global' | 'overlay') => void;
   setShowMaskOverlay: (show: boolean) => void;
+  setKeyframeViewMode: (mode: 'frame' | 'preview') => void;
   setPxPerSec: (pxPerSec: number) => void;
 
   // Video Timeline editing
@@ -222,7 +225,11 @@ interface EditorState {
   rotateClip: (clipId: string) => void;
   toggleClipScaleMode: (clipId: string) => void;
   updateClipCrop: (clipId: string, patch: Partial<ClipCrop>, commit?: boolean) => void;
-  upsertClipKeyframe: (clipId: string, kf: Omit<TransformKeyframe, 'id'> & { id?: string }) => void;
+  upsertClipKeyframe: (
+    clipId: string,
+    kf: Omit<TransformKeyframe, 'id'> & { id?: string },
+    commit?: boolean,
+  ) => void;
   deleteClipKeyframe: (clipId: string, kfId: string) => void;
   setClipSpeed: (clipId: string, speed: number, commit?: boolean) => void;
   updateClipSpeedRamp: (clipId: string, patch: Partial<SpeedRampConfig>, commit?: boolean) => void;
@@ -694,6 +701,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     adjustTarget: 'clip',
     maskTarget: 'clip',
     showMaskOverlay: false,
+    keyframeViewMode: 'frame',
     activeTransitionClipId: null,
     isDetectingBeats: false,
     pxPerSec: 64,
@@ -1368,6 +1376,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           adjustTarget: inferredTarget,
           maskTarget: drawer === 'mask' ? inferredMaskTarget : state.maskTarget,
           showMaskOverlay: drawer === 'mask' ? state.showMaskOverlay : false,
+          keyframeViewMode: drawer === 'keyframes' ? 'frame' : state.keyframeViewMode,
         };
       }),
 
@@ -1375,6 +1384,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     setAdjustTarget: (target) => set({ adjustTarget: target }),
     setMaskTarget: (target) => set({ maskTarget: target }),
     setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
+    setKeyframeViewMode: (mode) => set({ keyframeViewMode: mode }),
     setPxPerSec: (pxPerSec) => set({ pxPerSec: clampTimelinePxPerSec(pxPerSec) }),
 
     splitAtTime: (playheadSec) => {
@@ -1663,7 +1673,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       scheduleAutoSave(updated, set);
     },
 
-    upsertClipKeyframe: (clipId, kf) => {
+    upsertClipKeyframe: (clipId, kf, commit = true) => {
       const state = get();
       const project = getActiveProject(state);
       if (!project) return;
@@ -1678,12 +1688,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
             ? list.findIndex((x) => x.id === kf.id)
             : list.findIndex((x) => Math.abs(x.time - clampedTime) < 0.06);
 
+          const z = Math.max(1, Math.min(MAX_KEYFRAME_ZOOM, Number(kf.zoom.toFixed(3))));
           const nextItem: TransformKeyframe = {
             id: existingIdx !== -1 ? list[existingIdx].id : kf.id || makeId('kf'),
             time: clampedTime,
-            zoom: Math.max(1, Math.min(4, Number(kf.zoom.toFixed(2)))),
-            panX: Math.max(-1, Math.min(1, Number(kf.panX.toFixed(3)))),
-            panY: Math.max(-1, Math.min(1, Number(kf.panY.toFixed(3)))),
+            zoom: z,
+            panX: Math.max(-MAX_KEYFRAME_ZOOM, Math.min(MAX_KEYFRAME_ZOOM, Number(kf.panX.toFixed(4)))),
+            panY: Math.max(-MAX_KEYFRAME_ZOOM, Math.min(MAX_KEYFRAME_ZOOM, Number(kf.panY.toFixed(4)))),
             rotationDeg: Math.max(-180, Math.min(180, Math.round(kf.rotationDeg || 0))),
             easing: kf.easing || 'ease-in-out',
           };
@@ -1697,7 +1708,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           return { ...c, keyframes: list };
         }),
       };
-      set(replaceActiveProject(state, updated, project));
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
       scheduleAutoSave(updated, set);
     },
 

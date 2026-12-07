@@ -666,6 +666,145 @@ export function evaluateClipKeyframes(
   return { zoom: 1, panX: 0, panY: 0, rotationDeg: 0 };
 }
 
+export const MAX_KEYFRAME_ZOOM = 6;
+export const KEYFRAME_MATCH_TOLERANCE_SEC = 0.08;
+
+export interface KeyframeViewportRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  zoom: number;
+}
+
+/**
+ * Finds the nearest transform keyframe within `toleranceSec` of `localTime` (matching by smallest distance).
+ */
+export function findActiveKeyframeAtTime(
+  keyframes: TransformKeyframe[] | undefined,
+  localTime: number,
+  toleranceSec = KEYFRAME_MATCH_TOLERANCE_SEC,
+): TransformKeyframe | null {
+  if (!keyframes || keyframes.length === 0) return null;
+  let best: TransformKeyframe | null = null;
+  let bestDiff = toleranceSec;
+  for (let i = 0; i < keyframes.length; i++) {
+    const k = keyframes[i];
+    const diff = Math.abs(k.time - localTime);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = k;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolves the base pose & easing when editing at `localTime`.
+ * When snapped to an existing keyframe (`activeKf`), reads directly from `activeKf` instead of
+ * re-evaluating at `localTime` so Linear/Easing transitions never cause zoom or axis drift!
+ */
+export function resolveEditableKeyframePose(
+  keyframes: TransformKeyframe[] | undefined,
+  localTime: number,
+): { activeKf: TransformKeyframe | null; pose: KeyframeTransformState; easing: KeyframeEasing } {
+  const activeKf = findActiveKeyframeAtTime(keyframes, localTime);
+  if (activeKf) {
+    return {
+      activeKf,
+      pose: {
+        zoom: activeKf.zoom,
+        panX: activeKf.panX,
+        panY: activeKf.panY,
+        rotationDeg: activeKf.rotationDeg || 0,
+      },
+      easing: activeKf.easing || 'ease-in-out',
+    };
+  }
+  return {
+    activeKf: null,
+    pose: evaluateClipKeyframes(keyframes, localTime),
+    easing: 'ease-in-out',
+  };
+}
+
+/**
+ * Converts a keyframe `(zoom, panX, panY)` pose to a normalized `[0..1]` viewport framing rectangle
+ * (`left, top` top-left origin matching CSS & pointer coordinates).
+ */
+export function keyframePoseToViewportRect(
+  pose: Pick<KeyframeTransformState, 'zoom' | 'panX' | 'panY'>,
+): KeyframeViewportRect {
+  const zoom = Math.max(1, Math.min(MAX_KEYFRAME_ZOOM, pose.zoom || 1));
+  const size = 1 / zoom;
+  const half = size * 0.5;
+  const cx = Math.max(half, Math.min(1 - half, 0.5 - (pose.panX || 0) / (2 * zoom)));
+  const cy = Math.max(half, Math.min(1 - half, 0.5 + (pose.panY || 0) / (2 * zoom)));
+  return {
+    left: cx - half,
+    top: cy - half,
+    width: size,
+    height: size,
+    cx,
+    cy,
+    zoom,
+  };
+}
+
+/**
+ * Converts a normalized viewport framing rectangle `(cx, cy, zoom)` back to `(zoom, panX, panY)`
+ * covering 100% of the source video from edge to edge (`|pan| <= zoom - 1`) with zero black bars.
+ */
+export function viewportRectToKeyframePose(
+  cx: number,
+  cy: number,
+  zoom: number,
+  clampInsideFrame = true,
+): { zoom: number; panX: number; panY: number } {
+  const z = Math.max(1, Math.min(MAX_KEYFRAME_ZOOM, Number(zoom.toFixed(3))));
+  const half = 0.5 / z;
+  const clampedCx = clampInsideFrame
+    ? Math.max(half, Math.min(1 - half, cx))
+    : cx;
+  const clampedCy = clampInsideFrame
+    ? Math.max(half, Math.min(1 - half, cy))
+    : cy;
+  return {
+    zoom: z,
+    panX: Number((z * (1 - 2 * clampedCx)).toFixed(4)),
+    panY: Number((z * (2 * clampedCy - 1)).toFixed(4)),
+  };
+}
+
+/**
+ * Resizes a viewport framing rectangle from one of its four corners while keeping the opposite corner
+ * anchored and clamping strictly inside `[0, 1] x [0, 1]`.
+ */
+export function resizeViewportRectFromCorner(
+  initRect: KeyframeViewportRect,
+  corner: 'nw' | 'ne' | 'sw' | 'se',
+  pointerNormX: number,
+  pointerNormY: number,
+): { zoom: number; panX: number; panY: number } {
+  const ax = corner === 'nw' || corner === 'sw' ? initRect.left + initRect.width : initRect.left;
+  const ay = corner === 'nw' || corner === 'ne' ? initRect.top + initRect.height : initRect.top;
+
+  const dx = corner === 'nw' || corner === 'sw' ? ax - pointerNormX : pointerNormX - ax;
+  const dy = corner === 'nw' || corner === 'ne' ? ay - pointerNormY : pointerNormY - ay;
+
+  const maxW = corner === 'nw' || corner === 'sw' ? ax : 1 - ax;
+  const maxH = corner === 'nw' || corner === 'ne' ? ay : 1 - ay;
+  const maxSize = Math.max(1 / MAX_KEYFRAME_ZOOM, Math.min(1, maxW, maxH));
+  const minSize = 1 / MAX_KEYFRAME_ZOOM;
+  const size = Math.max(minSize, Math.min(maxSize, (dx + dy) * 0.5));
+
+  const cx = corner === 'nw' || corner === 'sw' ? ax - size * 0.5 : ax + size * 0.5;
+  const cy = corner === 'nw' || corner === 'ne' ? ay - size * 0.5 : ay + size * 0.5;
+  return viewportRectToKeyframePose(cx, cy, 1 / size, true);
+}
+
 export function evaluateVolumeKeyframes(
   baseVolume: number,
   keyframes: VolumeKeyframe[] | undefined,

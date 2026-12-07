@@ -729,6 +729,7 @@ export class PlaybackController {
   private currentTime = 0;
   private isPlaying = false;
   private bypassAdjustments = false;
+  private bypassKeyframeTransform = false;
   private showMaskOverlay = false;
 
   private rafId: number | null = null;
@@ -917,6 +918,11 @@ export class PlaybackController {
     this.vignetteOverlayEl = vignetteOverlayEl ?? null;
     this.webglCanvas = webglCanvas;
 
+    if (this.colorOverlayEl) this.colorOverlayEl.style.opacity = '0';
+    if (this.effectOverlayEl) this.effectOverlayEl.style.opacity = '0';
+    if (this.vignetteOverlayEl) this.vignetteOverlayEl.style.opacity = '0';
+    if (this.flashOverlayEl) this.flashOverlayEl.style.opacity = '0';
+
     const targetParent = stageEl || this.domHost;
     if (this.videoA.parentElement !== targetParent) targetParent.appendChild(this.videoA);
     if (this.videoB.parentElement !== targetParent) targetParent.appendChild(this.videoB);
@@ -957,6 +963,15 @@ export class PlaybackController {
     if (this.showMaskOverlay !== show) {
       this.showMaskOverlay = show;
       this.visualDirty = true;
+      if (!this.isPlaying) this.renderCurrentFrame();
+    }
+  }
+
+  public setBypassKeyframeTransform(bypass: boolean) {
+    if (this.bypassKeyframeTransform !== bypass) {
+      this.bypassKeyframeTransform = bypass;
+      this.visualDirty = true;
+      this.lastDirectStyleSig = '';
       if (!this.isPlaying) this.renderCurrentFrame();
     }
   }
@@ -2157,7 +2172,10 @@ export class PlaybackController {
       timeSec,
     );
     const pose = computeClipAnimationPose(clip, localTime);
-    const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
+    const keyframe =
+      this.bypassKeyframeTransform && !this.isPlaying
+        ? { zoom: 1, panX: 0, panY: 0, rotationDeg: 0 }
+        : evaluateClipKeyframes(clip.keyframes, localTime);
     const bgImg =
       this.project.canvasBackground?.mode === 'image'
         ? this.getImageForMedia(this.project.canvasBackground.imageMediaId)
@@ -2416,7 +2434,10 @@ export class PlaybackController {
         this.renderTextOverlayAt(timeSec);
         return;
       }
-      const kf = evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
+      const kf =
+        this.bypassKeyframeTransform && !this.isPlaying
+          ? { zoom: 1, panX: 0, panY: 0, rotationDeg: 0 }
+          : evaluateClipKeyframes(hit.clip.keyframes, hit.localTime);
       const crop = hit.clip.crop;
       const totalScale = Math.max(0.05, pose.scale * Math.max(0.1, kf.zoom));
       const txPct = (pose.translateX + kf.panX * 0.5) * 100;
