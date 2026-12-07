@@ -60,8 +60,12 @@ import {
   mapLocalTimeToSourceOffset,
 } from '../math/speedRamp';
 import {
+  MIN_TIMELINE_PX_PER_SEC,
+  clampTimelinePxPerSec,
   computeClipAnimationPose,
   computeCropForPreset,
+  computeFitTimelinePxPerSec,
+  computeTimelineTickStepSec,
   computeUniformTileDropIndex,
   computeUniformTileShiftPx,
   computeUniformTileStripLayout,
@@ -1790,5 +1794,29 @@ describe('60fps Exact Frame Stepping & Motion Interpolation Alpha', () => {
     const norm = normalizeProject(proj);
     expect(norm.clips[0].frameInterpolation).toBe('optical-flow');
     expect(norm.exportSettings.frameInterpolation).toBe('blend');
+  });
+});
+
+describe('CapCut Wide Zoom-Out & Adaptive Timeline Ruler', () => {
+  it('supports zooming all the way down to 0.25 px/s (~26min overview on iPhone) and fits any project cleanly', () => {
+    expect(clampTimelinePxPerSec(0.1)).toBe(MIN_TIMELINE_PX_PER_SEC);
+    expect(clampTimelinePxPerSec(0.5)).toBe(0.5);
+    expect(clampTimelinePxPerSec(5)).toBe(5);
+    expect(clampTimelinePxPerSec(500)).toBe(300);
+
+    // 10-minute match on 390px iPhone viewport fits comfortably in ~78% of screen width (< 1 px/s!)
+    const fit10Min = computeFitTimelinePxPerSec(600, 390);
+    expect(fit10Min).toBeLessThan(1.0);
+    expect(fit10Min).toBeGreaterThanOrEqual(MIN_TIMELINE_PX_PER_SEC);
+    expect(600 * fit10Min).toBeLessThan(390);
+  });
+
+  it('picks readable non-crowded ruler tick intervals from micro-zoom (0.5s) to macro-overview (180s)', () => {
+    for (const px of [0.25, 0.6, 1.5, 4, 12, 32, 64, 140]) {
+      const step = computeTimelineTickStepSec(px);
+      expect(step * px).toBeGreaterThanOrEqual(34);
+    }
+    expect(computeTimelineTickStepSec(0.25)).toBe(180);
+    expect(computeTimelineTickStepSec(140)).toBe(0.5);
   });
 });

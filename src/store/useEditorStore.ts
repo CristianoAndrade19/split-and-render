@@ -11,6 +11,7 @@ import {
 } from '../engine/media/thumbnailExtractor';
 import { createDefaultSpeedRamp } from '../engine/math/speedRamp';
 import {
+  clampTimelinePxPerSec,
   createDefaultAudioDucking,
   createDefaultCanvasBackground,
   createDefaultCrop,
@@ -1354,7 +1355,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     setAdjustTarget: (target) => set({ adjustTarget: target }),
     setMaskTarget: (target) => set({ maskTarget: target }),
     setShowMaskOverlay: (show) => set({ showMaskOverlay: show }),
-    setPxPerSec: (pxPerSec) => set({ pxPerSec: Math.max(20, Math.min(240, pxPerSec)) }),
+    setPxPerSec: (pxPerSec) => set({ pxPerSec: clampTimelinePxPerSec(pxPerSec) }),
 
     splitAtTime: (playheadSec) => {
       const state = get();

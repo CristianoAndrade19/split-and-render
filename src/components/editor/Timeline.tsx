@@ -3,6 +3,7 @@ import {
   Film,
   GripVertical,
   Layers,
+  Maximize2,
   Music,
   Plus,
   Snowflake,
@@ -14,6 +15,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  MIN_TIMELINE_PX_PER_SEC,
+  computeFitTimelinePxPerSec,
+  computeTimelineTickStepSec,
   computeUniformTileDropIndex,
   computeUniformTileShiftPx,
   computeUniformTileStripLayout,
@@ -204,7 +208,10 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     return playback.subscribe((t) => {
       applyTrackTransform(t);
       // Only re-window ruler ticks if scrolled far away (~15s buffer) so React stays 100% idle during playback!
-      const halfWindowSec = Math.max(15, (centerOffsetRef.current / Math.max(20, pxPerSecRef.current)) * 1.4);
+      const halfWindowSec = Math.max(
+        15,
+        (centerOffsetRef.current / Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSecRef.current)) * 1.4,
+      );
       if (Math.abs(t - rulerBucketRef.current) > halfWindowSec) {
         rulerBucketRef.current = t;
         setRulerCenterSec(t);
@@ -257,16 +264,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     [project],
   );
 
-  const tickStepSec = pxPerSec >= 110 ? 0.5 : pxPerSec >= 55 ? 1 : 2;
+  const tickStepSec = computeTimelineTickStepSec(pxPerSec);
   const ticks = useMemo(() => {
     const arr: { t: number; major: boolean }[] = [];
-    const maxT = Math.max(8, Math.ceil(totalDuration + 4));
-    const visibleSpan = Math.max(24, (containerWidth / Math.max(20, pxPerSec)) * 3.2);
+    const maxT = Math.max(8, Math.ceil(totalDuration + Math.max(4, tickStepSec)));
+    const visibleSpan = Math.max(
+      24,
+      (containerWidth / Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSec)) * 3.2,
+    );
     const startSec = Math.max(0, Math.floor((rulerCenterSec - visibleSpan) / tickStepSec) * tickStepSec);
     const endSec = Math.min(maxT, Math.ceil((rulerCenterSec + visibleSpan) / tickStepSec) * tickStepSec);
     for (let t = startSec; t <= endSec + 0.001; t += tickStepSec) {
       const rounded = Number(t.toFixed(2));
-      const major = Math.abs(rounded % (tickStepSec * 2)) < 0.01 || rounded === 0;
+      const major = Math.round(rounded / tickStepSec) % 2 === 0;
       arr.push({ t: rounded, major });
     }
     return arr;
@@ -516,8 +526,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       clearLongPress();
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      const ratio = dist / pinchStartRef.current.dist;
-      setPxPerSec(pinchStartRef.current.pxPerSec * ratio);
+      const ratio = Math.max(0.05, dist / pinchStartRef.current.dist);
+      const scaleFactor = ratio < 1 ? Math.pow(ratio, 1.45) : Math.pow(ratio, 1.2);
+      setPxPerSec(pinchStartRef.current.pxPerSec * scaleFactor);
       return;
     }
 
@@ -577,7 +588,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      setPxPerSec(pxPerSec * (e.deltaY < 0 ? 1.12 : 0.89));
+      setPxPerSec(pxPerSec * (e.deltaY < 0 ? 1.18 : 0.82));
       return;
     }
     const deltaX = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
@@ -889,16 +900,34 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           type="button"
           className="cc-icon-btn"
           style={{ padding: 3 }}
-          onClick={() => setPxPerSec(pxPerSec * 0.8)}
+          onClick={() => setPxPerSec(pxPerSec * 0.62)}
           aria-label="Diminuir zoom da timeline"
         >
           <ZoomOut size={12} color="#9ca3af" />
         </button>
         <button
           type="button"
+          data-testid="timeline-zoom-fit-btn"
           className="cc-icon-btn"
           style={{ padding: 3 }}
-          onClick={() => setPxPerSec(pxPerSec * 1.25)}
+          onClick={() => {
+            if (playback.getIsPlaying()) playback.pause();
+            const fitPx = computeFitTimelinePxPerSec(totalDuration, containerWidth);
+            setPxPerSec(fitPx);
+            if (totalDuration > 0) {
+              playback.seek(totalDuration * 0.5);
+            }
+          }}
+          title="Ajustar timeline inteira na tela"
+          aria-label="Ver timeline inteira"
+        >
+          <Maximize2 size={11} color="#00E5DF" />
+        </button>
+        <button
+          type="button"
+          className="cc-icon-btn"
+          style={{ padding: 3 }}
+          onClick={() => setPxPerSec(pxPerSec * 1.6)}
           aria-label="Aumentar zoom da timeline"
         >
           <ZoomIn size={12} color="#9ca3af" />
@@ -1029,12 +1058,13 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             {project.clips.map((clip, clipIdx) => {
               const dur = getClipDuration(clip);
               const left = clip.timelineStart * pxPerSec;
-              const width = Math.max(26, dur * pxPerSec);
+              const width = Math.max(3, dur * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'video' && selectedLayer.id === clip.id;
               const asset = mediaMap[clip.mediaId];
               const thumbs = asset?.thumbnails ?? [];
-              const thumbCount = Math.max(1, Math.ceil(width / 42));
+              const thumbCount =
+                width < 18 ? 1 : Math.max(1, Math.min(60, Math.ceil(width / 42)));
 
               const inWidth =
                 clip.animation.inType !== 'none'
@@ -1156,56 +1186,58 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   ))}
 
                   {/* Duration + Feature Badges */}
-                  <div
-                    className="tabular-nums"
-                    style={{
-                      position: 'absolute',
-                      top: 3,
-                      left: 5,
-                      background: 'rgba(0,0,0,0.72)',
-                      color: '#ffffff',
-                      fontSize: 9,
-                      fontWeight: 600,
-                      padding: '1px 5px',
-                      borderRadius: 4,
-                      pointerEvents: 'none',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 3,
-                    }}
-                  >
-                    {clip.isFreezeFrame && <Snowflake size={9} color="#38bdf8" />}
-                    <span>
-                      {dur.toFixed(1)}s
-                      {clip.speedRamp?.enabled
-                        ? ' · Curva'
-                        : clip.speed !== 1
-                          ? ` · ${clip.speed}x`
-                          : ''}
-                    </span>
-                    {clip.reversed && (
-                      <span style={{ color: '#fbbf24', fontWeight: 800 }}>REV</span>
-                    )}
-                    {clip.frameInterpolation && clip.frameInterpolation !== 'none' && (
-                      <span style={{ color: '#00E5DF', fontWeight: 800 }}>
-                        {clip.frameInterpolation === 'optical-flow' ? 'FO' : 'MS'}
+                  {width >= 34 && (
+                    <div
+                      className="tabular-nums"
+                      style={{
+                        position: 'absolute',
+                        top: 3,
+                        left: 5,
+                        background: 'rgba(0,0,0,0.72)',
+                        color: '#ffffff',
+                        fontSize: 9,
+                        fontWeight: 600,
+                        padding: '1px 5px',
+                        borderRadius: 4,
+                        pointerEvents: 'none',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 3,
+                      }}
+                    >
+                      {clip.isFreezeFrame && <Snowflake size={9} color="#38bdf8" />}
+                      <span>
+                        {dur.toFixed(1)}s
+                        {clip.speedRamp?.enabled
+                          ? ' · Curva'
+                          : clip.speed !== 1
+                            ? ` · ${clip.speed}x`
+                            : ''}
                       </span>
-                    )}
-                    {clip.mask?.type && clip.mask.type !== 'none' && (
-                      <span
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: '50%',
-                          background: '#f43f5e',
-                          display: 'inline-block',
-                        }}
-                      />
-                    )}
-                  </div>
+                      {clip.reversed && (
+                        <span style={{ color: '#fbbf24', fontWeight: 800 }}>REV</span>
+                      )}
+                      {clip.frameInterpolation && clip.frameInterpolation !== 'none' && (
+                        <span style={{ color: '#00E5DF', fontWeight: 800 }}>
+                          {clip.frameInterpolation === 'optical-flow' ? 'FO' : 'MS'}
+                        </span>
+                      )}
+                      {clip.mask?.type && clip.mask.type !== 'none' && (
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: '#f43f5e',
+                            display: 'inline-block',
+                          }}
+                        />
+                      )}
+                    </div>
+                  )}
 
                   {/* Drag-to-Reorder Handle on selected video clip when 2+ clips exist */}
-                  {isSelected && project.clips.length > 1 && (
+                  {isSelected && project.clips.length > 1 && width >= 46 && (
                     <div
                       data-reorder-grip="true"
                       data-grip-idx={clipIdx}
@@ -1270,7 +1302,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
             {/* Transition [|] Nodes between consecutive video clips */}
             {!uniformReorder &&
-              project.clips.slice(0, -1).map((clip) => {
+              project.clips.slice(0, -1).map((clip, idx) => {
+                const nextClip = project.clips[idx + 1];
+                const prevW = getClipDuration(clip) * pxPerSec;
+                const nextW = nextClip ? getClipDuration(nextClip) * pxPerSec : 0;
+                if (prevW < 24 || nextW < 24) return null;
                 const boundaryX = (clip.timelineStart + getClipDuration(clip)) * pxPerSec;
                 const hasTransition =
                   !!clip.transitionOut && clip.transitionOut.type !== 'none';
@@ -1362,7 +1398,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             {overlayClips.map((ov) => {
               const dur = getOverlayClipDuration(ov);
               const left = ov.timelineStart * pxPerSec;
-              const width = Math.max(28, dur * pxPerSec);
+              const width = Math.max(6, dur * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'overlay' && selectedLayer.id === ov.id;
               const thumb = mediaMap[ov.mediaId]?.thumbnails?.[0];
@@ -1495,7 +1531,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           >
             {adjClips.map((adj) => {
               const left = adj.timelineStart * pxPerSec;
-              const width = Math.max(28, adj.duration * pxPerSec);
+              const width = Math.max(6, adj.duration * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'adjustment' && selectedLayer.id === adj.id;
               return (
@@ -1609,7 +1645,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             {audioClips.map((aud) => {
               const dur = getAudioClipDuration(aud);
               const left = aud.timelineStart * pxPerSec;
-              const width = Math.max(28, dur * pxPerSec);
+              const width = Math.max(6, dur * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'audio' && selectedLayer.id === aud.id;
               const wave = mediaMap[aud.mediaId]?.waveform ?? [];
@@ -1825,7 +1861,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           >
             {textClips.map((txt) => {
               const left = txt.timelineStart * pxPerSec;
-              const width = Math.max(28, txt.duration * pxPerSec);
+              const width = Math.max(6, txt.duration * pxPerSec);
               const isSelected =
                 selectedLayer?.kind === 'text' && selectedLayer.id === txt.id;
 

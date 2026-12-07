@@ -30,6 +30,33 @@ import {
 } from './speedRamp';
 
 export const MIN_CLIP_DURATION_SEC = 0.1;
+export const MIN_TIMELINE_PX_PER_SEC = 0.25;
+export const MAX_TIMELINE_PX_PER_SEC = 300;
+
+export function clampTimelinePxPerSec(pxPerSec: number): number {
+  if (!Number.isFinite(pxPerSec)) return 64;
+  return Math.max(MIN_TIMELINE_PX_PER_SEC, Math.min(MAX_TIMELINE_PX_PER_SEC, pxPerSec));
+}
+
+export function computeFitTimelinePxPerSec(
+  totalDurationSec: number,
+  containerWidth: number,
+): number {
+  const safeWidth = Math.max(120, containerWidth || 390);
+  const safeDur = Math.max(1, totalDurationSec || 1);
+  return clampTimelinePxPerSec(Math.min(90, (safeWidth * 0.78) / safeDur));
+}
+
+const RULER_TICK_STEPS_SEC = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 180, 300, 600];
+
+export function computeTimelineTickStepSec(pxPerSec: number): number {
+  const safePx = Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSec || MIN_TIMELINE_PX_PER_SEC);
+  for (let i = 0; i < RULER_TICK_STEPS_SEC.length; i++) {
+    const step = RULER_TICK_STEPS_SEC[i];
+    if (step * safePx >= 34) return step;
+  }
+  return 600;
+}
 
 export function createDefaultCrop(): ClipCrop {
   return {
