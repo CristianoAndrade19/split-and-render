@@ -943,16 +943,16 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     expect(findNextJumpClip([c1, c2, c3], 0)).toBeNull();
   });
 
-  it('pre-stages jump cuts 750ms early with a 900ms pre-roll runway and steers standby rate via PLL without seeking', () => {
-    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.75s early (44.25s) with 0.90s pre-roll window
+  it('pre-stages jump cuts 160ms early with a short 220ms pre-roll runway (no dual-4K60 decoder saturation) and steers standby rate via PLL', () => {
+    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.16s early (44.84s) with 0.22s pre-roll window
     const stage1x = computePrerollStageTime(45.0, 1.0, false, 55.0);
-    expect(stage1x.stageTime).toBeCloseTo(44.25, 2);
-    expect(stage1x.prerollWindowSec).toBeCloseTo(0.9, 2);
+    expect(stage1x.stageTime).toBeCloseTo(44.84, 2);
+    expect(stage1x.prerollWindowSec).toBeCloseTo(0.22, 2);
     expect(stage1x.hasLongLead).toBe(true);
 
-    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.375s -> 44.625s)
+    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.08s -> 44.92s)
     const stageHalf = computePrerollStageTime(45.0, 0.5, false, 55.0);
-    expect(stageHalf.stageTime).toBeCloseTo(44.625, 3);
+    expect(stageHalf.stageTime).toBeCloseTo(44.92, 3);
     expect(stageHalf.hasLongLead).toBe(true);
 
     // Jump to a clip starting at 0:00 -> stages at 0.001s with short 85ms wake-up window
