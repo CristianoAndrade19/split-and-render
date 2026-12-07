@@ -424,6 +424,13 @@ export type SelectedLayer =
   | { kind: 'text'; id: string }
   | null;
 
+export type ClipboardLayerItem =
+  | { kind: 'video'; clip: TimelineClip }
+  | { kind: 'adjustment'; clip: AdjustmentLayerClip }
+  | { kind: 'text'; clip: TextOverlayClip }
+  | { kind: 'overlay'; clip: OverlayClip }
+  | { kind: 'audio'; clip: AudioTrackClip };
+
 export type ActiveDrawer =
   | null
   | 'adjust'

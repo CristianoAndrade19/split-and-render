@@ -4,6 +4,7 @@ import type {
   AudioDuckingConfig,
   AudioTrackClip,
   CanvasBackground,
+  ClipboardLayerItem,
   ClipAdjustments,
   ClipCrop,
   ClipTransition,
@@ -18,6 +19,7 @@ import type {
   MediaReferenceMeta,
   OverlayClip,
   Project,
+  SelectedLayer,
   TextOverlayClip,
   TimelineClip,
   TransformKeyframe,
@@ -1569,4 +1571,85 @@ export function getActiveTextClipsAtTime(
     }
   }
   return active;
+}
+
+/**
+ * Deep-clones and pastes a copied layer (effect, subtitle, overlay, audio, or video clip) at `timeSec`.
+ */
+export function pasteClipboardItemIntoProject(
+  project: Project,
+  item: ClipboardLayerItem,
+  timeSec: number,
+  newId: string,
+): { updatedProject: Project; pastedLayer: SelectedLayer } {
+  const safeTime = Math.max(0, Number(timeSec.toFixed(3)));
+
+  switch (item.kind) {
+    case 'adjustment': {
+      const cloned = structuredClone(item.clip);
+      cloned.id = newId;
+      cloned.timelineStart = safeTime;
+      return {
+        updatedProject: {
+          ...project,
+          adjustmentClips: [...(project.adjustmentClips || []), cloned],
+        },
+        pastedLayer: { kind: 'adjustment', id: newId },
+      };
+    }
+    case 'text': {
+      const cloned = structuredClone(item.clip);
+      cloned.id = newId;
+      cloned.timelineStart = safeTime;
+      return {
+        updatedProject: {
+          ...project,
+          textClips: [...(project.textClips || []), cloned],
+        },
+        pastedLayer: { kind: 'text', id: newId },
+      };
+    }
+    case 'overlay': {
+      const cloned = structuredClone(item.clip);
+      cloned.id = newId;
+      cloned.timelineStart = safeTime;
+      return {
+        updatedProject: {
+          ...project,
+          overlayClips: [...(project.overlayClips || []), cloned],
+        },
+        pastedLayer: { kind: 'overlay', id: newId },
+      };
+    }
+    case 'audio': {
+      const cloned = structuredClone(item.clip);
+      cloned.id = newId;
+      cloned.timelineStart = safeTime;
+      return {
+        updatedProject: {
+          ...project,
+          audioClips: [...(project.audioClips || []), cloned],
+        },
+        pastedLayer: { kind: 'audio', id: newId },
+      };
+    }
+    case 'video': {
+      const cloned = structuredClone(item.clip);
+      cloned.id = newId;
+      const hit = findClipAtTime(project.clips, safeTime);
+      const next = [...project.clips];
+      if (hit) {
+        next.splice(hit.index + 1, 0, cloned);
+      } else {
+        next.push(cloned);
+      }
+      return {
+        updatedProject: {
+          ...project,
+          clips: recomputeTimelineStarts(next),
+        },
+        pastedLayer: { kind: 'video', id: newId },
+      };
+    }
+  }
 }

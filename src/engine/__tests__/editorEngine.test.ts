@@ -87,6 +87,7 @@ import {
   matchFilesToMissingMedia,
   mergeAdjustments,
   normalizeProject,
+  pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
   reorderVideoClips,
   resolveClipSourceTime,
@@ -1955,5 +1956,91 @@ describe('Multi-Layer Timeline Lanes, Magnetic Cut/Playhead Snap & Stacked Live 
     expect(ov.backgroundImage).toContain('radial-gradient');
     expect(ov.backgroundImage).toContain('repeating-linear-gradient');
     expect(ov.boxShadow).toContain('rgba(0,229,223');
+  });
+});
+
+describe('Copy & Paste Clipboard Layer Actions', () => {
+  it('deep-clones and pastes adjustment effects, subtitles, and video clips cleanly at playhead', () => {
+    const c1 = makeClip('c1', 3);
+    const baseProj: Project = {
+      id: 'p_clip',
+      name: 'Clip',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [c1],
+      overlayClips: [],
+      adjustmentClips: [
+        {
+          id: 'adj1',
+          name: 'Brilho Cinema',
+          timelineStart: 0.4,
+          duration: 1.8,
+          adjustments: { ...createDefaultAdjustments(), contrast: 35 },
+          effectPreset: 'cinema-glow',
+          mask: createDefaultMask('adjustment'),
+        },
+      ],
+      audioClips: [],
+      textClips: [
+        {
+          id: 'txt1',
+          text: 'Ponto!',
+          timelineStart: 0.5,
+          duration: 2.0,
+          x: 0.5,
+          y: 0.75,
+          fontSize: 40,
+          stylePreset: 'yellow-sub',
+          fadeIn: 0.1,
+          fadeOut: 0.1,
+        },
+      ],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+
+    const p1 = pasteClipboardItemIntoProject(
+      baseProj,
+      { kind: 'adjustment', clip: structuredClone(baseProj.adjustmentClips[0]) },
+      2.5,
+      'adj_copy',
+    );
+    expect(p1.updatedProject.adjustmentClips).toHaveLength(2);
+    expect(p1.updatedProject.adjustmentClips[1]).toMatchObject({
+      id: 'adj_copy',
+      timelineStart: 2.5,
+      duration: 1.8,
+      effectPreset: 'cinema-glow',
+    });
+    expect(p1.updatedProject.adjustmentClips[1].adjustments.contrast).toBe(35);
+
+    const p2 = pasteClipboardItemIntoProject(
+      p1.updatedProject,
+      { kind: 'text', clip: structuredClone(p1.updatedProject.textClips[0]) },
+      2.2,
+      'txt_copy',
+    );
+    expect(p2.updatedProject.textClips).toHaveLength(2);
+    expect(p2.updatedProject.textClips[1]).toMatchObject({
+      id: 'txt_copy',
+      text: 'Ponto!',
+      timelineStart: 2.2,
+      stylePreset: 'yellow-sub',
+    });
+
+    const p3 = pasteClipboardItemIntoProject(
+      p2.updatedProject,
+      { kind: 'video', clip: structuredClone(p2.updatedProject.clips[0]) },
+      1.0,
+      'clip_copy',
+    );
+    expect(p3.updatedProject.clips).toHaveLength(2);
+    expect(p3.updatedProject.clips[1].id).toBe('clip_copy');
+    expect(p3.updatedProject.clips[1].timelineStart).toBe(3);
   });
 });

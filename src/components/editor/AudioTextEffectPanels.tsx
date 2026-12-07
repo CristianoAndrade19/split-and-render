@@ -4,6 +4,8 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
+  Copy,
   Diamond,
   Disc3,
   Loader2,
@@ -74,6 +76,9 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const selectLayer = useEditorStore((s) => s.selectLayer);
   const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
   const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
+  const clipboardLayer = useEditorStore((s) => s.clipboardLayer);
+  const copySelectedLayer = useEditorStore((s) => s.copySelectedLayer);
+  const pasteClipboardAt = useEditorStore((s) => s.pasteClipboardAt);
 
   const addTextClipAt = useEditorStore((s) => s.addTextClipAt);
   const updateTextClip = useEditorStore((s) => s.updateTextClip);
@@ -536,6 +541,28 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {clipboardLayer?.kind === 'adjustment' && (
+              <button
+                type="button"
+                data-testid="drawer-paste-adj-btn"
+                onClick={() => pasteClipboardAt(playback.getTime())}
+                style={{
+                  background: 'rgba(0, 229, 223, 0.18)',
+                  border: '1px solid #00E5DF',
+                  borderRadius: 999,
+                  padding: '4px 10px',
+                  color: '#00E5DF',
+                  fontSize: 11,
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                <ClipboardPaste size={12} /> Colar
+              </button>
+            )}
             <button
               type="button"
               data-testid="new-adj-layer-btn"
@@ -700,6 +727,15 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
               </button>
               <button
                 type="button"
+                data-testid="drawer-copy-adj-btn"
+                onClick={() => copySelectedLayer()}
+                style={{ ...subBtnStyle, flex: '0 0 auto' }}
+                title="Copiar camada de efeito/ajuste"
+              >
+                <Copy size={13} /> Copiar
+              </button>
+              <button
+                type="button"
                 onClick={() => deleteAdjustmentClip(activeLayer.id)}
                 style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
               >
@@ -730,6 +766,28 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {clipboardLayer?.kind === 'text' && (
+              <button
+                type="button"
+                data-testid="drawer-paste-text-btn"
+                onClick={() => pasteClipboardAt(playback.getTime())}
+                style={{
+                  background: 'rgba(0, 229, 223, 0.18)',
+                  border: '1px solid #00E5DF',
+                  borderRadius: 999,
+                  padding: '4px 10px',
+                  color: '#00E5DF',
+                  fontSize: 11,
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                <ClipboardPaste size={12} /> Colar
+              </button>
+            )}
             <button
               type="button"
               data-testid="new-text-layer-btn"
@@ -887,13 +945,23 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => deleteTextClip(activeText.id)}
-              style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
-            >
-              <Trash2 size={13} /> Excluir legenda
-            </button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                data-testid="drawer-copy-text-btn"
+                onClick={() => copySelectedLayer()}
+                style={{ ...subBtnStyle, flex: '0 0 auto' }}
+              >
+                <Copy size={13} /> Copiar
+              </button>
+              <button
+                type="button"
+                onClick={() => deleteTextClip(activeText.id)}
+                style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+              >
+                <Trash2 size={13} /> Excluir legenda
+              </button>
+            </div>
           </div>
         ) : (
           <div style={{ fontSize: 12, color: '#9ca3af', textAlign: 'center', padding: '10px 0' }}>

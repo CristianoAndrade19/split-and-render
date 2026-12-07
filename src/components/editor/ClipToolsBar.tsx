@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Check,
   ChevronLeft,
+  ClipboardPaste,
   Copy,
   Crop,
   Diamond,
@@ -70,6 +71,9 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
   const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
   const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
+  const clipboardLayer = useEditorStore((s) => s.clipboardLayer);
+  const copySelectedLayer = useEditorStore((s) => s.copySelectedLayer);
+  const pasteClipboardAt = useEditorStore((s) => s.pasteClipboardAt);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
@@ -207,6 +211,26 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           </button>
           <button
             type="button"
+            data-testid="copy-layer-btn"
+            onClick={() => copySelectedLayer()}
+            style={toolBtnStyle}
+          >
+            <Copy size={19} color="#e5e7eb" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Copiar</span>
+          </button>
+          {clipboardLayer && (
+            <button
+              type="button"
+              data-testid="paste-layer-btn"
+              onClick={() => pasteClipboardAt(playback.getTime())}
+              style={toolBtnStyle}
+            >
+              <ClipboardPaste size={19} color="#00E5DF" />
+              <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Colar</span>
+            </button>
+          )}
+          <button
+            type="button"
             onClick={() => deleteOverlayClip(selectedLayer.id)}
             style={toolBtnStyle}
           >
@@ -272,6 +296,26 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           </button>
           <button
             type="button"
+            data-testid="copy-layer-btn"
+            onClick={() => copySelectedLayer()}
+            style={toolBtnStyle}
+          >
+            <Copy size={19} color="#e5e7eb" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Copiar</span>
+          </button>
+          {clipboardLayer && (
+            <button
+              type="button"
+              data-testid="paste-layer-btn"
+              onClick={() => pasteClipboardAt(playback.getTime())}
+              style={toolBtnStyle}
+            >
+              <ClipboardPaste size={19} color="#00E5DF" />
+              <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Colar</span>
+            </button>
+          )}
+          <button
+            type="button"
             onClick={() => deleteAdjustmentClip(selectedLayer.id)}
             style={toolBtnStyle}
           >
@@ -303,6 +347,26 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
             <Scissors size={19} color="#ffffff" />
             <span style={{ fontSize: 10, color: '#d1d5db' }}>Dividir</span>
           </button>
+          <button
+            type="button"
+            data-testid="copy-layer-btn"
+            onClick={() => copySelectedLayer()}
+            style={toolBtnStyle}
+          >
+            <Copy size={19} color="#e5e7eb" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Copiar</span>
+          </button>
+          {clipboardLayer && (
+            <button
+              type="button"
+              data-testid="paste-layer-btn"
+              onClick={() => pasteClipboardAt(playback.getTime())}
+              style={toolBtnStyle}
+            >
+              <ClipboardPaste size={19} color="#00E5DF" />
+              <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Colar</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => deleteAudioClip(selectedLayer.id)}
@@ -352,6 +416,26 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
             <Diamond size={19} color="#00E5DF" />
             <span style={{ fontSize: 10, color: '#00E5DF' }}>Na linha</span>
           </button>
+          <button
+            type="button"
+            data-testid="copy-layer-btn"
+            onClick={() => copySelectedLayer()}
+            style={toolBtnStyle}
+          >
+            <Copy size={19} color="#e5e7eb" />
+            <span style={{ fontSize: 10, color: '#d1d5db' }}>Copiar</span>
+          </button>
+          {clipboardLayer && (
+            <button
+              type="button"
+              data-testid="paste-layer-btn"
+              onClick={() => pasteClipboardAt(playback.getTime())}
+              style={toolBtnStyle}
+            >
+              <ClipboardPaste size={19} color="#00E5DF" />
+              <span style={{ fontSize: 10, color: '#00E5DF', fontWeight: 700 }}>Colar</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => deleteTextClip(selectedLayer.id)}
@@ -482,6 +566,23 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         onClick: () => setActiveDrawer('volume', 'clip'),
       },
       {
+        id: 'copy',
+        label: 'Copiar',
+        icon: Copy,
+        onClick: () => copySelectedLayer(),
+      },
+      ...(clipboardLayer
+        ? [
+            {
+              id: 'paste',
+              label: 'Colar',
+              icon: ClipboardPaste,
+              accent: '#00E5DF',
+              onClick: () => pasteClipboardAt(playback.getTime()),
+            },
+          ]
+        : []),
+      {
         id: 'duplicate',
         label: 'Duplicar',
         icon: Copy,
@@ -522,7 +623,13 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
               <button
                 key={tool.id}
                 type="button"
-                data-testid={`tool-${tool.id}`}
+                data-testid={
+                  tool.id === 'copy'
+                    ? 'copy-layer-btn'
+                    : tool.id === 'paste'
+                      ? 'paste-layer-btn'
+                      : `tool-${tool.id}`
+                }
                 onClick={tool.onClick}
                 style={toolBtnStyle}
               >
@@ -549,6 +656,17 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
 
   // Root Mode (CapCut Main Bottom Bar)
   const rootTools = [
+    ...(clipboardLayer
+      ? [
+          {
+            id: 'paste',
+            label: 'Colar',
+            icon: ClipboardPaste,
+            accent: '#00E5DF',
+            onClick: () => pasteClipboardAt(playback.getTime()),
+          },
+        ]
+      : []),
     {
       id: 'edit',
       label: 'Editar',
@@ -620,16 +738,17 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
       <div className="no-scrollbar" style={carouselStyle}>
         {rootTools.map((tool) => {
           const Icon = tool.icon;
+          const accent = 'accent' in tool ? tool.accent : undefined;
           return (
             <button
               key={tool.id}
               type="button"
-              data-testid={`root-tool-${tool.id}`}
+              data-testid={tool.id === 'paste' ? 'root-paste-btn' : `root-tool-${tool.id}`}
               onClick={tool.onClick}
               style={toolBtnStyle}
             >
-              <Icon size={19} color="#ffffff" />
-              <span style={{ fontSize: 10, fontWeight: 500, color: '#d1d5db' }}>
+              <Icon size={19} color={accent || '#ffffff'} />
+              <span style={{ fontSize: 10, fontWeight: accent ? 700 : 500, color: accent || '#d1d5db' }}>
                 {tool.label}
               </span>
             </button>

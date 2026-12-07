@@ -24,6 +24,7 @@ import {
   getTotalProjectDuration,
   matchFilesToMissingMedia,
   normalizeProject,
+  pasteClipboardItemIntoProject,
   recomputeTimelineStarts,
   reorderVideoClips,
   splitAudioClipAtTime,
@@ -55,6 +56,7 @@ import type {
   ClipAnimation,
   ClipCrop,
   ClipTransition,
+  ClipboardLayerItem,
   EffectPresetId,
   ExportSettings,
   FrameInterpolationMode,
@@ -148,6 +150,7 @@ interface EditorState {
   activeProjectId: string | null;
   selectedClipId: string | null;
   selectedLayer: SelectedLayer;
+  clipboardLayer: ClipboardLayerItem | null;
   activeDrawer: ActiveDrawer;
   activeAdjustTool: AdjustToolKey;
   adjustTarget: 'clip' | 'global' | 'layer';
@@ -212,6 +215,8 @@ interface EditorState {
   commitHistorySnapshot: (beforeProject?: Project) => void;
   deleteSelectedClip: () => { updatedProject: Project; junctionTime: number } | null;
   duplicateSelectedClip: () => void;
+  copySelectedLayer: () => boolean;
+  pasteClipboardAt: (timeSec: number) => SelectedLayer;
   toggleClipMirror: (clipId: string) => void;
   toggleClipMirrorV: (clipId: string) => void;
   rotateClip: (clipId: string) => void;
@@ -683,6 +688,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     activeProjectId: null,
     selectedClipId: null,
     selectedLayer: null,
+    clipboardLayer: null,
     activeDrawer: null,
     activeAdjustTool: 'brightness',
     adjustTarget: 'clip',
@@ -1483,6 +1489,92 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
       scheduleAutoSave(updated, set);
       state.showToast('Clipe duplicado');
+    },
+
+    copySelectedLayer: () => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return false;
+
+      const sel = state.selectedLayer;
+      let item: ClipboardLayerItem | null = null;
+      let toastLabel = '';
+
+      if (sel?.kind === 'adjustment') {
+        const found = (project.adjustmentClips || []).find((a) => a.id === sel.id);
+        if (found) {
+          item = { kind: 'adjustment', clip: structuredClone(found) };
+          toastLabel = 'Efeito/Ajuste copiado';
+        }
+      } else if (sel?.kind === 'text') {
+        const found = (project.textClips || []).find((t) => t.id === sel.id);
+        if (found) {
+          item = { kind: 'text', clip: structuredClone(found) };
+          toastLabel = 'Legenda copiada';
+        }
+      } else if (sel?.kind === 'overlay') {
+        const found = (project.overlayClips || []).find((o) => o.id === sel.id);
+        if (found) {
+          item = { kind: 'overlay', clip: structuredClone(found) };
+          toastLabel = 'Sobreposição copiada';
+        }
+      } else if (sel?.kind === 'audio') {
+        const found = (project.audioClips || []).find((a) => a.id === sel.id);
+        if (found) {
+          item = { kind: 'audio', clip: structuredClone(found) };
+          toastLabel = 'Áudio copiado';
+        }
+      } else if (sel?.kind === 'video' || state.selectedClipId) {
+        const vidId = sel?.kind === 'video' ? sel.id : state.selectedClipId;
+        const found = project.clips.find((c) => c.id === vidId);
+        if (found) {
+          item = { kind: 'video', clip: structuredClone(found) };
+          toastLabel = 'Clipe copiado';
+        }
+      }
+
+      if (!item) return false;
+      set({ clipboardLayer: item });
+      state.showToast(toastLabel);
+      return true;
+    },
+
+    pasteClipboardAt: (timeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || !state.clipboardLayer) return null;
+
+      const item = state.clipboardLayer;
+      const prefixMap: Record<ClipboardLayerItem['kind'], string> = {
+        video: 'clip',
+        adjustment: 'adj',
+        text: 'txt',
+        overlay: 'ov',
+        audio: 'aud',
+      };
+      const { updatedProject, pastedLayer } = pasteClipboardItemIntoProject(
+        project,
+        item,
+        timeSec,
+        makeId(prefixMap[item.kind]),
+      );
+
+      set({
+        ...replaceActiveProject(state, updatedProject, project),
+        selectedLayer: pastedLayer,
+        selectedClipId: pastedLayer?.kind === 'video' ? pastedLayer.id : null,
+      });
+      scheduleAutoSave(updatedProject, set);
+
+      const pastedLabelMap: Record<ClipboardLayerItem['kind'], string> = {
+        video: 'Clipe colado',
+        adjustment: 'Efeito/Ajuste colado na linha',
+        text: 'Legenda colada na linha',
+        overlay: 'Sobreposição colada na linha',
+        audio: 'Áudio colado na linha',
+      };
+      state.showToast(pastedLabelMap[item.kind]);
+      return pastedLayer;
     },
 
     toggleClipMirror: (clipId) => {
