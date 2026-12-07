@@ -679,6 +679,11 @@ export class PlaybackController {
   private slotBBlobUrl: string | null = null;
   private playPendingA = false;
   private playPendingB = false;
+  private playPendingAtA = 0;
+  private playPendingAtB = 0;
+  private autoplayMutedFallback = false;
+  private lastObservedVideoCt = -1;
+  private lastVideoAdvancePerf = 0;
 
   // Image cache (for Freeze Frames, Image Overlays, and Canvas Background Image)
   private imageCache = new Map<string, HTMLImageElement>();
@@ -1356,8 +1361,17 @@ export class PlaybackController {
       video.src = srcUrl;
       video.load();
       disablePitchPreservation(video);
-      if (slot === 'A') this.loadedMediaA = mediaId;
-      else this.loadedMediaB = mediaId;
+      if (slot === 'A') {
+        this.loadedMediaA = mediaId;
+        this.unlockedSlotA = false;
+        this.playPendingA = false;
+        this.playPendingAtA = 0;
+      } else {
+        this.loadedMediaB = mediaId;
+        this.unlockedSlotB = false;
+        this.playPendingB = false;
+        this.playPendingAtB = 0;
+      }
     }
   }
 
@@ -1382,12 +1396,9 @@ export class PlaybackController {
       this.ensureSlotMedia(standbySlot, nextClip.mediaId);
     }
 
-    // Never leave standby silently muted on iOS: keep its mute flag matching the upcoming clip!
-    const nextClipMuted = Boolean(
-      this.project.globalMuted || nextClip.muted || nextClip.volume <= 0.001,
-    );
-    if (standbyVideo.muted !== nextClipMuted) {
-      standbyVideo.muted = nextClipMuted;
+    // Keep iOS standby muted while idle/staged so concurrent pre-roll never interrupts active unmuted audio.
+    if (IS_APPLE_MOBILE && !standbyVideo.muted) {
+      standbyVideo.muted = true;
     }
 
     // If standby is already pre-rolled for this exact clip, don't disturb it!
@@ -1404,7 +1415,6 @@ export class PlaybackController {
         nextClip.speed,
         nextClip.reversed,
         nextClip.trimEnd,
-        IS_APPLE_MOBILE,
       );
       if (Math.abs(standbyVideo.currentTime - stageTime) > 0.06) {
         if (standbyVideo.seeking) {
@@ -1428,9 +1438,6 @@ export class PlaybackController {
    * `nextClip.trimStart` already decoding at a locked 60fps with ZERO seek on the cut!
    */
   private maybePrerollNextClip(currentIndex: number) {
-    // On iPhone/iPad, avoid muted silent pre-roll that competes with the active 4K60 decoder
-    // and avoids unmuting standbyVideo outside a user gesture when crossing a cut.
-    if (IS_APPLE_MOBILE) return;
     if (!this.project || !this.isPlaying) return;
     const jump = findNextJumpClip(this.project.clips, currentIndex);
     if (!jump) return;
@@ -1454,7 +1461,7 @@ export class PlaybackController {
 
     const nextRate = Math.max(0.25, Math.min(4, nextClip.speed || 1));
     const desiredRate =
-      hasLongLead && standbyVideo.readyState >= 2 && !standbyVideo.paused
+      !IS_APPLE_MOBILE && hasLongLead && standbyVideo.readyState >= 2 && !standbyVideo.paused
         ? computePrerollPlaybackRate(standbyVideo.currentTime, nextClip.trimStart, remaining, nextRate)
         : nextRate;
 
@@ -1463,9 +1470,15 @@ export class PlaybackController {
       standbyVideo.playbackRate = desiredRate;
     }
 
-    // Keep standby silent via volume = 0 while keeping muted = false on Desktop/Android!
-    if (standbyVideo.muted) standbyVideo.muted = false;
-    if (standbyVideo.volume > 0.001) standbyVideo.volume = 0;
+    // Keep standby silent during short pre-roll (<= 0.22s):
+    // - On iOS/iPadOS: muted = true allows concurrent warm GOP pre-roll without taking audio focus from active slot!
+    // - On Desktop/Android: volume = 0 with muted = false.
+    if (IS_APPLE_MOBILE) {
+      if (!standbyVideo.muted) standbyVideo.muted = true;
+    } else {
+      if (standbyVideo.muted) standbyVideo.muted = false;
+      if (standbyVideo.volume > 0.001) standbyVideo.volume = 0;
+    }
 
     if (this.prerollingClipId === nextClip.id && !standbyVideo.paused) return;
 
@@ -1474,8 +1487,8 @@ export class PlaybackController {
   }
 
   /**
-   * Unlocks the standby <video> element unmuted inside the user's Play tap gesture so iOS Safari
-   * permanently authorizes native unmuted playback on BOTH slots without any mute-switch dependency.
+   * Unlocks the standby <video> element inside the user's Play tap gesture BEFORE starting the active slot
+   * so iOS Safari grants unmuted privilege to BOTH slots without taking audio focus away from the active video!
    */
   private unlockStandbySlotInUserGesture() {
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
@@ -1487,21 +1500,27 @@ export class PlaybackController {
     standbyVideo.muted = false;
     if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
     const p = standbyVideo.play();
+    standbyVideo.pause();
     if (IS_APPLE_MOBILE) {
-      // Calling play() + immediate pause() synchronously inside the tap gesture clears WebKit's
-      // unmuted user-gesture lock without emitting audible bleed or dual-4K60 contention.
-      standbyVideo.pause();
-      if (standbySlot === 'A') this.unlockedSlotA = true;
-      else this.unlockedSlotB = true;
+      // Leave standby muted until handoff so concurrent pre-roll never interrupts active unmuted playback!
+      standbyVideo.muted = true;
+    } else {
+      standbyVideo.muted = false;
+      standbyVideo.volume = 0;
     }
+    if (standbySlot === 'A') this.unlockedSlotA = true;
+    else this.unlockedSlotB = true;
+
     if (p && typeof p.then === 'function') {
       p.then(() => {
-        if (standbySlot === 'A') this.unlockedSlotA = true;
-        else this.unlockedSlotB = true;
         if (this.prerollingClipId === null && this.activeSlot !== standbySlot) {
           standbyVideo.pause();
-          standbyVideo.muted = false;
-          if (!IS_APPLE_MOBILE) standbyVideo.volume = 0;
+          if (IS_APPLE_MOBILE) {
+            standbyVideo.muted = true;
+          } else {
+            standbyVideo.muted = false;
+            standbyVideo.volume = 0;
+          }
           if (Math.abs(standbyVideo.currentTime - prevStageTime) > 0.25) {
             this.lastPreloadedForClipId = null;
           }
@@ -1525,6 +1544,15 @@ export class PlaybackController {
       this.prewarmVarispeedAudioIfNeeded(this.project);
     }
     this.isPlaying = true;
+    this.isSeeking = false;
+    this.pendingSeekTime = null;
+    this.playPendingA = false;
+    this.playPendingB = false;
+    this.playPendingAtA = 0;
+    this.playPendingAtB = 0;
+    this.autoplayMutedFallback = false;
+    this.lastObservedVideoCt = -1;
+    this.lastVideoAdvancePerf = performance.now();
     this.visualDirty = true;
     this.prerollingClipId = null;
     this.cutClockOffsetSec = 0;
@@ -1534,16 +1562,19 @@ export class PlaybackController {
     this.renderer?.setLivePlaying(true);
     this.lastPerfNow = performance.now();
 
-    this.syncActiveClipForPlayback(true);
     const hitNow = findClipAtTime(this.project.clips, this.currentTime);
     if (hitNow && !hitNow.clip.isFreezeFrame) {
+      const jumpNow = findNextJumpClip(this.project.clips, hitNow.index);
       const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
       const standbyVideo = this.getStandbyVideo();
       if (!standbyVideo.src) {
-        this.ensureSlotMedia(standbySlot, hitNow.clip.mediaId);
+        this.ensureSlotMedia(standbySlot, jumpNow?.clip.mediaId ?? hitNow.clip.mediaId);
       }
+      // MUST unlock standby BEFORE starting active video so iOS never pauses the active slot!
+      this.unlockStandbySlotInUserGesture();
     }
-    this.unlockStandbySlotInUserGesture();
+
+    this.syncActiveClipForPlayback(true);
     this.syncOverlayVideosPlayback(true);
     this.syncExternalAudioClips(true);
     this.notifyListeners();
@@ -1557,6 +1588,8 @@ export class PlaybackController {
     this.isPlaying = false;
     this.prerollingClipId = null;
     this.cutClockOffsetSec = 0;
+    this.isSeeking = false;
+    this.pendingSeekTime = null;
     this.renderer?.setLivePlaying(false);
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -1567,11 +1600,14 @@ export class PlaybackController {
     this.stopLiveVarispeedAudio();
     this.playPendingA = false;
     this.playPendingB = false;
+    this.playPendingAtA = 0;
+    this.playPendingAtB = 0;
     for (const entry of this.audioElements.values()) entry.el.pause();
     for (const entry of this.overlayVideos.values()) entry.el.pause();
     this.notifyListeners();
     this.visualDirty = true;
-    this.renderAtTime(this.currentTime, true);
+    // Render already-decoded paused frame with ZERO seek (avoids 4K60 HEVC seeking lock on Pause/Resume!)
+    this.renderAtTime(this.currentTime, false);
   }
 
   public togglePlay() {
@@ -1665,6 +1701,10 @@ export class PlaybackController {
 
     const drawWhenReady = () => {
       this.isSeeking = false;
+      if (this.isPlaying) {
+        this.pendingSeekTime = null;
+        return;
+      }
       this.renderSceneAt(timeSec);
       if (this.pendingSeekTime !== null) {
         const nextT = this.pendingSeekTime;
@@ -1727,27 +1767,51 @@ export class PlaybackController {
   }
 
   private safePlayVideo(slot: 'A' | 'B', video: HTMLVideoElement, allowMuteFallback: boolean) {
+    const nowPerf = performance.now();
     const isPending = slot === 'A' ? this.playPendingA : this.playPendingB;
-    if (isPending || !video.paused) return;
-    if (slot === 'A') this.playPendingA = true;
-    else this.playPendingB = true;
+    const pendingAt = slot === 'A' ? this.playPendingAtA : this.playPendingAtB;
+    if ((isPending && nowPerf - pendingAt < 350) || !video.paused) return;
+    if (slot === 'A') {
+      this.playPendingA = true;
+      this.playPendingAtA = nowPerf;
+    } else {
+      this.playPendingB = true;
+      this.playPendingAtB = nowPerf;
+    }
 
     const p = video.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
-        if (slot === 'A') this.playPendingA = false;
-        else this.playPendingB = false;
+        if (slot === 'A') {
+          this.playPendingA = false;
+          this.playPendingAtA = 0;
+        } else {
+          this.playPendingB = false;
+          this.playPendingAtB = 0;
+        }
       }).catch((err) => {
-        if (slot === 'A') this.playPendingA = false;
-        else this.playPendingB = false;
+        if (slot === 'A') {
+          this.playPendingA = false;
+          this.playPendingAtA = 0;
+        } else {
+          this.playPendingB = false;
+          this.playPendingAtB = 0;
+        }
+        if (err?.name === 'AbortError') return;
         if (allowMuteFallback && err?.name === 'NotAllowedError' && !video.muted) {
+          this.autoplayMutedFallback = true;
           video.muted = true;
           video.play().catch(() => {});
         }
       });
     } else {
-      if (slot === 'A') this.playPendingA = false;
-      else this.playPendingB = false;
+      if (slot === 'A') {
+        this.playPendingA = false;
+        this.playPendingAtA = 0;
+      } else {
+        this.playPendingB = false;
+        this.playPendingAtB = 0;
+      }
     }
   }
 
@@ -1815,9 +1879,10 @@ export class PlaybackController {
           this.ensureSlotMedia(this.activeSlot, clip.mediaId);
         }
 
-        // IMMEDIATELY pause outgoing 4K60 decoder on cut (do NOT flip muted = true so iOS preserves unmuted permission!)
+        // IMMEDIATELY pause outgoing 4K60 decoder on cut; on iOS mute outgoing slot so incoming unmuted audio claims session cleanly!
         if (this.activeSlot !== prevSlot) {
           prevVideo.pause();
+          if (IS_APPLE_MOBILE) prevVideo.muted = true;
         }
 
         this.currentClipId = clip.id;
@@ -1890,7 +1955,8 @@ export class PlaybackController {
     disablePitchPreservation(video);
 
     const targetRate = Math.max(0.25, Math.min(4, instantSpeed));
-    const muteVideoEl = shouldMute || drivenByWebAudio;
+    const muteVideoEl =
+      shouldMute || drivenByWebAudio || (!forceSeek && this.autoplayMutedFallback);
     if (video.muted !== muteVideoEl) {
       video.muted = muteVideoEl;
     }
@@ -1949,7 +2015,7 @@ export class PlaybackController {
     }
 
     if (video.paused) {
-      this.safePlayVideo(this.activeSlot, video, true);
+      this.safePlayVideo(this.activeSlot, video, !forceSeek);
     }
     if (this.activeSlot === 'A') this.unlockedSlotA = true;
     else this.unlockedSlotB = true;
@@ -2084,6 +2150,15 @@ export class PlaybackController {
         this.cutClockOffsetSec = 0;
         this.currentTime = clipEnd + 0.001;
       } else if (!video.paused && !video.seeking && video.readyState >= 2) {
+        // Detect if AVPlayer stalled after pause/resume or cut and gently nudge playback!
+        if (Math.abs(video.currentTime - this.lastObservedVideoCt) > 0.001) {
+          this.lastObservedVideoCt = video.currentTime;
+          this.lastVideoAdvancePerf = now;
+        } else if (now - this.lastVideoAdvancePerf > 900) {
+          this.lastVideoAdvancePerf = now;
+          video.pause();
+          this.safePlayVideo(this.activeSlot, video, false);
+        }
         // Master A/V Clock Lock with smooth decay of any tiny pre-roll phase delta (no playhead stall at cuts!)
         const adjustedVideoTime = video.currentTime + this.cutClockOffsetSec;
         this.cutClockOffsetSec =
