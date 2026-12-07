@@ -274,6 +274,12 @@ interface EditorState {
     totalDeltaSec: number,
   ) => void;
   moveAdjustmentClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  setAdjustmentClipSpan: (
+    id: string,
+    timelineStart: number,
+    duration: number,
+    commit?: boolean,
+  ) => void;
   deleteAdjustmentClip: (id: string) => void;
 
   // Audio Layer clips
@@ -312,6 +318,14 @@ interface EditorState {
     totalDeltaSec: number,
   ) => void;
   moveTextClipAbsolute: (id: string, initialStart: number, totalDeltaSec: number) => void;
+  setTextClipSpan: (
+    id: string,
+    timelineStart: number,
+    duration: number,
+    commit?: boolean,
+  ) => void;
+  alignLayerToClipAtTime: (kind: 'adjustment' | 'text', id: string, refTimeSec: number) => void;
+  snapLayerEdgeToTime: (kind: 'adjustment' | 'text', id: string, timeSec: number) => void;
   deleteTextClip: (id: string) => void;
 
   // Adjustments & Animations
@@ -2139,9 +2153,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const total = Math.max(3, getTotalProjectDuration(project));
       const start = Math.max(0, Math.min(Math.max(0, total - 0.5), Number(timeSec.toFixed(2))));
       const duration = Number(Math.min(3.0, Math.max(1.0, total - start)).toFixed(2));
+      const labelMap: Record<EffectPresetId, string> = {
+        none: 'Ajuste de Cor',
+        'cinema-glow': 'Brilho Cinema',
+        'retro-vhs': 'VHS Retrô',
+        'rgb-glitch': 'Glitch RGB',
+        'blur-dream': 'Sonho Blur',
+        'noir-grain': 'Noir Filme',
+      };
       const newLayer: AdjustmentLayerClip = {
         id: makeId('adj'),
-        name: effectPreset === 'none' ? 'Ajuste de Cor' : `Efeito`,
+        name: labelMap[effectPreset] || 'Efeito',
         timelineStart: start,
         duration,
         adjustments: createDefaultAdjustments(),
@@ -2208,6 +2230,22 @@ export const useEditorStore = create<EditorState>((set, get) => {
         ),
       };
       set(replaceActiveProject(state, updated));
+      scheduleAutoSave(updated, set);
+    },
+
+    setAdjustmentClipSpan: (id, timelineStart, duration, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const safeStart = Math.max(0, Number(timelineStart.toFixed(3)));
+      const safeDur = Math.max(0.25, Number(duration.toFixed(3)));
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).map((a) =>
+          a.id === id ? { ...a, timelineStart: safeStart, duration: safeDur } : a,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
       scheduleAutoSave(updated, set);
     },
 
@@ -2521,13 +2559,18 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const total = Math.max(3, getTotalProjectDuration(project));
       const start = Math.max(0, Math.min(Math.max(0, total - 0.5), Number(timeSec.toFixed(2))));
       const duration = Number(Math.min(3.0, Math.max(1.2, total - start)).toFixed(2));
+      const existing = project.textClips || [];
+      const overlapCount = existing.filter(
+        (t) => start < t.timelineStart + t.duration && start + duration > t.timelineStart,
+      ).length;
+      const ySlots = [0.82, 0.68, 0.22, 0.36, 0.52];
       const newText: TextOverlayClip = {
         id: makeId('txt'),
         text: initialText,
         timelineStart: start,
         duration,
         x: 0.5,
-        y: 0.82,
+        y: ySlots[overlapCount % ySlots.length],
         fontSize: 34,
         stylePreset: 'classic-outline',
         fadeIn: 0.2,
@@ -2593,6 +2636,114 @@ export const useEditorStore = create<EditorState>((set, get) => {
       };
       set(replaceActiveProject(state, updated));
       scheduleAutoSave(updated, set);
+    },
+
+    setTextClipSpan: (id, timelineStart, duration, commit = false) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const safeStart = Math.max(0, Number(timelineStart.toFixed(3)));
+      const safeDur = Math.max(0.25, Number(duration.toFixed(3)));
+      const updated: Project = {
+        ...project,
+        textClips: (project.textClips || []).map((t) =>
+          t.id === id ? { ...t, timelineStart: safeStart, duration: safeDur } : t,
+        ),
+      };
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
+      scheduleAutoSave(updated, set);
+    },
+
+    alignLayerToClipAtTime: (kind, id, refTimeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project || project.clips.length === 0) return;
+      const layer =
+        kind === 'adjustment'
+          ? (project.adjustmentClips || []).find((a) => a.id === id)
+          : (project.textClips || []).find((t) => t.id === id);
+      if (!layer) return;
+
+      const hit =
+        findClipAtTime(project.clips, refTimeSec) ||
+        findClipAtTime(project.clips, layer.timelineStart + layer.duration * 0.5) ||
+        findClipAtTime(project.clips, layer.timelineStart);
+      if (!hit) return;
+
+      const clipStart = Number(hit.clip.timelineStart.toFixed(3));
+      const clipDur = Math.max(0.25, Number(getClipDuration(hit.clip).toFixed(3)));
+      const updated: Project =
+        kind === 'adjustment'
+          ? {
+              ...project,
+              adjustmentClips: (project.adjustmentClips || []).map((a) =>
+                a.id === id ? { ...a, timelineStart: clipStart, duration: clipDur } : a,
+              ),
+            }
+          : {
+              ...project,
+              textClips: (project.textClips || []).map((t) =>
+                t.id === id ? { ...t, timelineStart: clipStart, duration: clipDur } : t,
+              ),
+            };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Alinhado aos cortes do clipe');
+    },
+
+    snapLayerEdgeToTime: (kind, id, timeSec) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const layer =
+        kind === 'adjustment'
+          ? (project.adjustmentClips || []).find((a) => a.id === id)
+          : (project.textClips || []).find((t) => t.id === id);
+      if (!layer) return;
+
+      const minDur = 0.25;
+      const curStart = layer.timelineStart;
+      const curEnd = layer.timelineStart + layer.duration;
+      const mid = (curStart + curEnd) * 0.5;
+      const t = Math.max(0, Number(timeSec.toFixed(3)));
+
+      let nextStart = curStart;
+      let nextDur = layer.duration;
+      if (t <= mid) {
+        if (curEnd - t >= minDur) {
+          nextStart = t;
+          nextDur = Number((curEnd - t).toFixed(3));
+        } else {
+          nextStart = t;
+          nextDur = minDur;
+        }
+      } else {
+        if (t - curStart >= minDur) {
+          nextStart = curStart;
+          nextDur = Number((t - curStart).toFixed(3));
+        } else {
+          nextStart = Math.max(0, Number((t - minDur).toFixed(3)));
+          nextDur = Math.max(minDur, Number((t - nextStart).toFixed(3)));
+        }
+      }
+
+      const updated: Project =
+        kind === 'adjustment'
+          ? {
+              ...project,
+              adjustmentClips: (project.adjustmentClips || []).map((a) =>
+                a.id === id ? { ...a, timelineStart: nextStart, duration: nextDur } : a,
+              ),
+            }
+          : {
+              ...project,
+              textClips: (project.textClips || []).map((txt) =>
+                txt.id === id ? { ...txt, timelineStart: nextStart, duration: nextDur } : txt,
+              ),
+            };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Encaixado na linha da timeline');
     },
 
     deleteTextClip: (id) => {

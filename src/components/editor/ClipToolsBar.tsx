@@ -68,6 +68,8 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const deleteAudioClip = useEditorStore((s) => s.deleteAudioClip);
   const addTextClipAt = useEditorStore((s) => s.addTextClipAt);
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
+  const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
+  const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
 
@@ -246,6 +248,30 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           </button>
           <button
             type="button"
+            onClick={() => addAdjustmentLayerAt(playback.getTime(), 'none', false)}
+            style={toolBtnStyle}
+          >
+            <Layers size={19} color="#c084fc" />
+            <span style={{ fontSize: 10, color: '#e9d5ff' }}>+ Camada</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => alignLayerToClipAtTime('adjustment', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Scissors size={19} color="#34d399" />
+            <span style={{ fontSize: 10, color: '#6ee7b7' }}>No clipe</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => snapLayerEdgeToTime('adjustment', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Diamond size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF' }}>Na linha</span>
+          </button>
+          <button
+            type="button"
             onClick={() => deleteAdjustmentClip(selectedLayer.id)}
             style={toolBtnStyle}
           >
@@ -301,6 +327,30 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           <button type="button" onClick={() => setActiveDrawer('text')} style={toolBtnStyle}>
             <Type size={19} color="#f59e0b" />
             <span style={{ fontSize: 10, color: '#fde68a', fontWeight: 600 }}>Editar texto</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => addTextClipAt(playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Layers size={19} color="#fbbf24" />
+            <span style={{ fontSize: 10, color: '#fde68a' }}>+ Legenda</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => alignLayerToClipAtTime('text', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Scissors size={19} color="#34d399" />
+            <span style={{ fontSize: 10, color: '#6ee7b7' }}>No clipe</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => snapLayerEdgeToTime('text', selectedLayer.id, playback.getTime())}
+            style={toolBtnStyle}
+          >
+            <Diamond size={19} color="#00E5DF" />
+            <span style={{ fontSize: 10, color: '#00E5DF' }}>Na linha</span>
           </button>
           <button
             type="button"

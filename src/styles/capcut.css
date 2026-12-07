@@ -211,8 +211,8 @@ body,
   position: relative;
   width: 100%;
   flex: 1;
-  min-height: 184px;
-  max-height: 274px;
+  min-height: 196px;
+  max-height: 308px;
   background: #08080a;
   overflow: hidden;
   touch-action: none;

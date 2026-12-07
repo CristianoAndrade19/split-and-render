@@ -71,6 +71,9 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
+  const selectLayer = useEditorStore((s) => s.selectLayer);
+  const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
+  const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
 
   const addTextClipAt = useEditorStore((s) => s.addTextClipAt);
   const updateTextClip = useEditorStore((s) => s.updateTextClip);
@@ -517,9 +520,10 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
 
   // ---- EFFECTS / ADJUSTMENT LAYER DRAWER ----
   if (activeDrawer === 'effects') {
+    const adjList = project.adjustmentClips || [];
     const activeLayer =
       selectedLayer?.kind === 'adjustment'
-        ? (project.adjustmentClips || []).find((a) => a.id === selectedLayer.id) ?? null
+        ? adjList.find((a) => a.id === selectedLayer.id) ?? null
         : null;
 
     return (
@@ -527,12 +531,15 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
         <div style={headerStyle}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Sparkles size={15} color="#a855f7" />
-            <span style={{ fontSize: 13, fontWeight: 700 }}>Camadas de Efeito & Cor</span>
+            <span style={{ fontSize: 13, fontWeight: 700 }}>
+              Efeitos & Ajustes ({adjList.length})
+            </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
-              onClick={() => addAdjustmentLayerAt(playback.getTime(), 'none', false)}
+              data-testid="new-adj-layer-btn"
+              onClick={() => addAdjustmentLayerAt(playback.getTime(), 'cinema-glow', false)}
               style={{
                 background: 'rgba(168, 85, 247, 0.2)',
                 border: '1px solid rgba(168, 85, 247, 0.6)',
@@ -559,6 +566,34 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             </button>
           </div>
         </div>
+
+        {adjList.length > 1 && (
+          <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
+            {adjList.map((layer, idx) => {
+              const sel = activeLayer?.id === layer.id;
+              return (
+                <button
+                  key={layer.id}
+                  type="button"
+                  onClick={() => selectLayer({ kind: 'adjustment', id: layer.id })}
+                  style={{
+                    flexShrink: 0,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    background: sel ? 'rgba(168, 85, 247, 0.26)' : '#191920',
+                    border: sel ? '1px solid #a855f7' : '1px solid rgba(255,255,255,0.08)',
+                    color: sel ? '#f3e8ff' : '#9ca3af',
+                    fontSize: 10,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  #{idx + 1} · {layer.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="no-scrollbar" style={{ display: 'flex', gap: 8, overflowX: 'auto' }}>
           {EFFECT_PRESETS.map((eff) => {
@@ -610,38 +645,67 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
         </div>
 
         {activeLayer && (
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setActiveDrawer('adjust', 'layer')}
-              style={{
-                ...subBtnStyle,
-                background: 'rgba(0, 229, 223, 0.16)',
-                borderColor: 'rgba(0, 229, 223, 0.5)',
-                color: '#00E5DF',
-              }}
-            >
-              <SlidersHorizontal size={13} /> Ajustar Cor
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveDrawer('mask', 'layer')}
-              style={{
-                ...subBtnStyle,
-                background: 'rgba(244, 63, 94, 0.14)',
-                borderColor: 'rgba(244, 63, 94, 0.45)',
-                color: '#fda4af',
-              }}
-            >
-              <Disc3 size={13} /> Máscara
-            </button>
-            <button
-              type="button"
-              onClick={() => deleteAdjustmentClip(activeLayer.id)}
-              style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
-            >
-              <Trash2 size={13} />
-            </button>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                data-testid="align-adj-clip-btn"
+                onClick={() =>
+                  alignLayerToClipAtTime('adjustment', activeLayer.id, playback.getTime())
+                }
+                style={{
+                  ...subBtnStyle,
+                  background: 'rgba(0, 229, 223, 0.14)',
+                  borderColor: 'rgba(0, 229, 223, 0.4)',
+                  color: '#00E5DF',
+                }}
+              >
+                Alinhar ao clipe
+              </button>
+              <button
+                type="button"
+                data-testid="align-adj-playhead-btn"
+                onClick={() =>
+                  snapLayerEdgeToTime('adjustment', activeLayer.id, playback.getTime())
+                }
+                style={subBtnStyle}
+              >
+                Encaixar na linha
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                onClick={() => setActiveDrawer('adjust', 'layer')}
+                style={{
+                  ...subBtnStyle,
+                  background: 'rgba(0, 229, 223, 0.16)',
+                  borderColor: 'rgba(0, 229, 223, 0.5)',
+                  color: '#00E5DF',
+                }}
+              >
+                <SlidersHorizontal size={13} /> Ajustar Cor
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDrawer('mask', 'layer')}
+                style={{
+                  ...subBtnStyle,
+                  background: 'rgba(244, 63, 94, 0.14)',
+                  borderColor: 'rgba(244, 63, 94, 0.45)',
+                  color: '#fda4af',
+                }}
+              >
+                <Disc3 size={13} /> Máscara
+              </button>
+              <button
+                type="button"
+                onClick={() => deleteAdjustmentClip(activeLayer.id)}
+                style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -650,9 +714,10 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
 
   // ---- TEXT / SUBTITLES DRAWER ----
   if (activeDrawer === 'text') {
+    const textList = project.textClips || [];
     const activeText =
       selectedLayer?.kind === 'text'
-        ? (project.textClips || []).find((t) => t.id === selectedLayer.id) ?? null
+        ? textList.find((t) => t.id === selectedLayer.id) ?? null
         : null;
 
     return (
@@ -660,11 +725,14 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
         <div style={headerStyle}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Type size={15} color="#f59e0b" />
-            <span style={{ fontSize: 13, fontWeight: 700 }}>Legendas & Texto</span>
+            <span style={{ fontSize: 13, fontWeight: 700 }}>
+              Legendas & Texto ({textList.length})
+            </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
+              data-testid="new-text-layer-btn"
               onClick={() => addTextClipAt(playback.getTime())}
               style={{
                 background: 'rgba(245, 158, 11, 0.2)',
@@ -692,6 +760,38 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             </button>
           </div>
         </div>
+
+        {textList.length > 1 && (
+          <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
+            {textList.map((txt, idx) => {
+              const sel = activeText?.id === txt.id;
+              return (
+                <button
+                  key={txt.id}
+                  type="button"
+                  onClick={() => selectLayer({ kind: 'text', id: txt.id })}
+                  style={{
+                    flexShrink: 0,
+                    maxWidth: 130,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    background: sel ? 'rgba(245, 158, 11, 0.24)' : '#191920',
+                    border: sel ? '1px solid #f59e0b' : '1px solid rgba(255,255,255,0.08)',
+                    color: sel ? '#fde68a' : '#9ca3af',
+                    fontSize: 10,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  #{idx + 1} · {txt.text || 'Texto'}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {activeText ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -757,6 +857,34 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                 defaultValue={82}
                 onChange={(v) => updateTextClip(activeText.id, { y: v / 100 })}
               />
+            </div>
+
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                data-testid="align-text-clip-btn"
+                onClick={() =>
+                  alignLayerToClipAtTime('text', activeText.id, playback.getTime())
+                }
+                style={{
+                  ...subBtnStyle,
+                  background: 'rgba(0, 229, 223, 0.14)',
+                  borderColor: 'rgba(0, 229, 223, 0.4)',
+                  color: '#00E5DF',
+                }}
+              >
+                Alinhar ao clipe
+              </button>
+              <button
+                type="button"
+                data-testid="align-text-playhead-btn"
+                onClick={() =>
+                  snapLayerEdgeToTime('text', activeText.id, playback.getTime())
+                }
+                style={subBtnStyle}
+              >
+                Encaixar na linha
+              </button>
             </div>
 
             <button

@@ -1294,19 +1294,211 @@ export function mergeAdjustments(
 }
 
 /**
- * Evaluates effective color adjustments, effect preset, AND Lightroom-style mask (per clip, active adjustment layer, or whole video).
+ * Evaluates effective color adjustments, stacked effect presets, AND Lightroom-style mask
+ * (per clip, N overlapping adjustment/effect layers, or whole video).
  */
+export const EFFECT_PRESET_BIT: Record<EffectPresetId, number> = {
+  none: 0,
+  'cinema-glow': 1,
+  'retro-vhs': 2,
+  'rgb-glitch': 4,
+  'blur-dream': 8,
+  'noir-grain': 16,
+};
+
+export function encodeEffectPresetsBitmask(presets: EffectPresetId[] | undefined): number {
+  if (!presets || presets.length === 0) return 0;
+  let mask = 0;
+  for (let i = 0; i < presets.length; i++) {
+    mask |= EFFECT_PRESET_BIT[presets[i]] ?? 0;
+  }
+  return mask;
+}
+
+export interface TimelineLaneItem {
+  id: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Assigns non-overlapping vertical sub-track lanes (`0..N-1`) for CapCut-style multi-layer stacks.
+ */
+export function assignTimelineLanes(items: TimelineLaneItem[]): {
+  laneById: Record<string, number>;
+  laneCount: number;
+} {
+  const laneById: Record<string, number> = {};
+  if (items.length === 0) return { laneById, laneCount: 1 };
+
+  const ordered = items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => a.item.start - b.item.start || a.idx - b.idx);
+  const laneEnds: number[] = [];
+
+  for (const { item } of ordered) {
+    let assigned = -1;
+    for (let l = 0; l < laneEnds.length; l++) {
+      if (laneEnds[l] <= item.start + 0.015) {
+        assigned = l;
+        laneEnds[l] = Math.max(laneEnds[l], item.end);
+        break;
+      }
+    }
+    if (assigned === -1) {
+      assigned = laneEnds.length;
+      laneEnds.push(item.end);
+    }
+    laneById[item.id] = assigned;
+  }
+
+  return { laneById, laneCount: Math.max(1, laneEnds.length) };
+}
+
+/**
+ * Collects magnetic snap targets from the current playhead line and all clip/cut/layer boundaries.
+ */
+export function collectTimelineSnapTargets(
+  project: Project,
+  playheadSec: number,
+  excludeId?: string,
+): number[] {
+  const raw: number[] = [0, Math.max(0, playheadSec)];
+  for (const c of project.clips || []) {
+    if (c.id === excludeId) continue;
+    raw.push(c.timelineStart, c.timelineStart + getClipDuration(c));
+  }
+  for (const adj of project.adjustmentClips || []) {
+    if (adj.id === excludeId) continue;
+    raw.push(adj.timelineStart, adj.timelineStart + adj.duration);
+  }
+  for (const txt of project.textClips || []) {
+    if (txt.id === excludeId) continue;
+    raw.push(txt.timelineStart, txt.timelineStart + txt.duration);
+  }
+  for (const ov of project.overlayClips || []) {
+    if (ov.id === excludeId) continue;
+    raw.push(ov.timelineStart, ov.timelineStart + getOverlayClipDuration(ov));
+  }
+  for (const aud of project.audioClips || []) {
+    if (aud.id === excludeId) continue;
+    raw.push(aud.timelineStart, aud.timelineStart + getAudioClipDuration(aud));
+  }
+
+  raw.sort((a, b) => a - b);
+  const unique: number[] = [];
+  for (const t of raw) {
+    if (unique.length === 0 || Math.abs(t - unique[unique.length - 1]) > 0.002) {
+      unique.push(Number(t.toFixed(3)));
+    }
+  }
+  return unique;
+}
+
+export function snapTimeToTargets(
+  rawTimeSec: number,
+  targets: number[],
+  pxPerSec: number,
+  snapRadiusPx = 11,
+): { time: number; snappedTo: number | null } {
+  const safePx = Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSec || MIN_TIMELINE_PX_PER_SEC);
+  const threshold = Math.max(0.04, snapRadiusPx / safePx);
+  let bestTarget: number | null = null;
+  let bestDist = threshold;
+  for (let i = 0; i < targets.length; i++) {
+    const d = Math.abs(rawTimeSec - targets[i]);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestTarget = targets[i];
+    }
+  }
+  return {
+    time: bestTarget !== null ? bestTarget : Math.max(0, Number(rawTimeSec.toFixed(3))),
+    snappedTo: bestTarget,
+  };
+}
+
+export function snapMoveSpanToTargets(
+  rawStartSec: number,
+  durationSec: number,
+  targets: number[],
+  pxPerSec: number,
+  snapRadiusPx = 11,
+): { start: number; snappedTo: number | null } {
+  const clampedRaw = Math.max(0, rawStartSec);
+  const safePx = Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSec || MIN_TIMELINE_PX_PER_SEC);
+  const threshold = Math.max(0.04, snapRadiusPx / safePx);
+  let bestStart = clampedRaw;
+  let snappedTo: number | null = null;
+  let bestDist = threshold;
+
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const distStart = Math.abs(clampedRaw - t);
+    if (distStart <= bestDist) {
+      bestDist = distStart;
+      bestStart = Math.max(0, t);
+      snappedTo = t;
+    }
+    const distEnd = Math.abs(clampedRaw + durationSec - t);
+    if (distEnd <= bestDist && t - durationSec >= -0.001) {
+      bestDist = distEnd;
+      bestStart = Math.max(0, Number((t - durationSec).toFixed(3)));
+      snappedTo = t;
+    }
+  }
+  return { start: Number(bestStart.toFixed(3)), snappedTo };
+}
+
+export function snapTrimSpanToTargets(
+  initialStart: number,
+  initialDuration: number,
+  edge: 'start' | 'end',
+  rawDeltaSec: number,
+  targets: number[],
+  pxPerSec: number,
+  minDuration = 0.25,
+): { timelineStart: number; duration: number; snappedTo: number | null } {
+  const end = initialStart + initialDuration;
+  if (edge === 'start') {
+    const rawStart = Math.max(0, Math.min(end - minDuration, initialStart + rawDeltaSec));
+    const snap = snapTimeToTargets(rawStart, targets, pxPerSec);
+    const nextStart = Math.max(0, Math.min(end - minDuration, snap.time));
+    const snapped = snap.snappedTo !== null && Math.abs(nextStart - snap.snappedTo) < 0.005;
+    return {
+      timelineStart: Number(nextStart.toFixed(3)),
+      duration: Number((end - nextStart).toFixed(3)),
+      snappedTo: snapped ? snap.snappedTo : null,
+    };
+  }
+  const rawEnd = Math.max(initialStart + minDuration, end + rawDeltaSec);
+  const snap = snapTimeToTargets(rawEnd, targets, pxPerSec);
+  const nextEnd = Math.max(initialStart + minDuration, snap.time);
+  const snapped = snap.snappedTo !== null && Math.abs(nextEnd - snap.snappedTo) < 0.005;
+  return {
+    timelineStart: Number(initialStart.toFixed(3)),
+    duration: Number((nextEnd - initialStart).toFixed(3)),
+    snappedTo: snapped ? snap.snappedTo : null,
+  };
+}
+
 export function getEffectiveAdjustmentsAtTime(
   clip: TimelineClip,
   project: Project,
   timeSec: number,
-): { adjustments: ClipAdjustments; effectPreset: EffectPresetId; mask: MaskConfig } {
+): {
+  adjustments: ClipAdjustments;
+  effectPreset: EffectPresetId;
+  effectPresets: EffectPresetId[];
+  mask: MaskConfig;
+} {
   let combined = mergeAdjustments(
     clip.adjustments,
     project.globalAdjustments,
     project.hasGlobalAdjustmentLayer,
   );
   let effectPreset: EffectPresetId = 'none';
+  const effectPresets: EffectPresetId[] = [];
   let activeMask: MaskConfig =
     clip.mask && clip.mask.type !== 'none'
       ? clip.mask
@@ -1323,6 +1515,9 @@ export function getEffectiveAdjustmentsAtTime(
       combined = mergeAdjustments(combined, layer.adjustments, true);
       if (layer.effectPreset && layer.effectPreset !== 'none') {
         effectPreset = layer.effectPreset;
+        if (!effectPresets.includes(layer.effectPreset)) {
+          effectPresets.push(layer.effectPreset);
+        }
       }
       if (layer.mask && layer.mask.type !== 'none') {
         activeMask = layer.mask;
@@ -1330,7 +1525,7 @@ export function getEffectiveAdjustmentsAtTime(
     }
   }
 
-  return { adjustments: combined, effectPreset, mask: activeMask };
+  return { adjustments: combined, effectPreset, effectPresets, mask: activeMask };
 }
 
 export function getActiveOverlaysAtTime(

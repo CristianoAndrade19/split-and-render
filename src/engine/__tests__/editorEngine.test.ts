@@ -38,6 +38,7 @@ import {
 import { ChunkedBlobMp4Sink } from '../export/opfsExportSink';
 import {
   buildDirectColorOverlayCss,
+  buildDirectEffectOverlayCss,
   buildDirectHardwareCssFilter,
   buildDirectVignetteCss,
   canUseDirectHardwareVideo,
@@ -61,7 +62,9 @@ import {
 } from '../math/speedRamp';
 import {
   MIN_TIMELINE_PX_PER_SEC,
+  assignTimelineLanes,
   clampTimelinePxPerSec,
+  collectTimelineSnapTargets,
   computeClipAnimationPose,
   computeCropForPreset,
   computeFitTimelinePxPerSec,
@@ -74,6 +77,7 @@ import {
   createDefaultCrop,
   createDefaultMask,
   deleteClipWithJunction,
+  encodeEffectPresetsBitmask,
   evaluateClipKeyframes,
   findActiveTransitionAtTime,
   getClipDuration,
@@ -87,6 +91,8 @@ import {
   reorderVideoClips,
   resolveClipSourceTime,
   resolveEffectiveFrameInterpolation,
+  snapMoveSpanToTargets,
+  snapTrimSpanToTargets,
   splitAudioClipAtTime,
   splitClipAtPlayhead,
   trimAudioClipFromSnapshot,
@@ -1818,5 +1824,136 @@ describe('CapCut Wide Zoom-Out & Adaptive Timeline Ruler', () => {
     }
     expect(computeTimelineTickStepSec(0.25)).toBe(180);
     expect(computeTimelineTickStepSec(140)).toBe(0.5);
+  });
+});
+
+describe('Multi-Layer Timeline Lanes, Magnetic Cut/Playhead Snap & Stacked Live Effects', () => {
+  it('stacks N overlapping effect and subtitle layers into separate lanes and reuses lane 0 when non-overlapping', () => {
+    const layout = assignTimelineLanes([
+      { id: 'e1', start: 0, end: 3 },
+      { id: 'e2', start: 1, end: 4 },
+      { id: 'e3', start: 1.5, end: 5 },
+      { id: 'e4', start: 3.1, end: 6 }, // fits right after e1 on lane 0!
+      { id: 'e5', start: 2, end: 2.8 },
+    ]);
+    expect(layout.laneCount).toBe(4);
+    expect(layout.laneById.e1).toBe(0);
+    expect(layout.laneById.e2).toBe(1);
+    expect(layout.laneById.e3).toBe(2);
+    expect(layout.laneById.e4).toBe(0);
+    expect(layout.laneById.e5).toBe(3);
+  });
+
+  it('snaps adjustment/text moves and trims cleanly to video cuts and the paused playhead line', () => {
+    const c1 = makeClip('c1', 3);
+    const c2 = { ...makeClip('c2', 4), timelineStart: 3 };
+    const project: Project = {
+      id: 'p_snap',
+      name: 'Snap',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [c1, c2],
+      overlayClips: [],
+      adjustmentClips: [
+        {
+          id: 'adj1',
+          name: 'FX',
+          timelineStart: 1.0,
+          duration: 2.0,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'cinema-glow',
+          mask: createDefaultMask('adjustment'),
+        },
+      ],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+
+    // Paused playhead at 4.75s -> targets contain 0, 3 (cut), 4.75 (playhead), 7 (end)
+    const targets = collectTimelineSnapTargets(project, 4.75, 'adj1');
+    expect(targets).toEqual([0, 3, 4.75, 7]);
+
+    // Drag start near cut at 3.0s -> snaps magnetically to 3.0!
+    const snapCut = snapMoveSpanToTargets(2.91, 2.0, targets, 64, 11);
+    expect(snapCut).toEqual({ start: 3, snappedTo: 3 });
+
+    // Drag end near paused playhead at 4.75s -> snaps magnetically so layer ends at 4.75!
+    const snapPlayhead = snapMoveSpanToTargets(2.68, 2.0, targets, 64, 11);
+    expect(snapPlayhead).toEqual({ start: 2.75, snappedTo: 4.75 });
+
+    // Trim end handle onto cut at 3.0s -> locks exact duration 2.0!
+    const trimEnd = snapTrimSpanToTargets(1.0, 1.5, 'end', 0.45, targets, 64);
+    expect(trimEnd).toEqual({ timelineStart: 1, duration: 2, snappedTo: 3 });
+  });
+
+  it('stacks N overlapping effect presets & renders visible live CSS overlays + bitmask for WebGL2', () => {
+    const clip = makeClip('c1', 5);
+    const project: Project = {
+      id: 'p_stack',
+      name: 'Stack',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '9:16',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [clip],
+      overlayClips: [],
+      adjustmentClips: [
+        {
+          id: 'a1',
+          name: 'Glow',
+          timelineStart: 0.5,
+          duration: 3.0,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'cinema-glow',
+          mask: createDefaultMask('adjustment'),
+        },
+        {
+          id: 'a2',
+          name: 'VHS',
+          timelineStart: 1.0,
+          duration: 2.0,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'retro-vhs',
+          mask: createDefaultMask('adjustment'),
+        },
+        {
+          id: 'a3',
+          name: 'Glitch',
+          timelineStart: 1.2,
+          duration: 1.5,
+          adjustments: createDefaultAdjustments(),
+          effectPreset: 'rgb-glitch',
+          mask: createDefaultMask('adjustment'),
+        },
+      ],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+
+    const eff = getEffectiveAdjustmentsAtTime(clip, project, 1.5);
+    expect(eff.effectPresets).toEqual(['cinema-glow', 'retro-vhs', 'rgb-glitch']);
+    expect(encodeEffectPresetsBitmask(eff.effectPresets)).toBe(1 | 2 | 4);
+
+    const cssFilter = buildDirectHardwareCssFilter(eff.adjustments, false, 0, eff.effectPresets);
+    expect(cssFilter).toContain('contrast(');
+    expect(cssFilter).toContain('sepia(');
+
+    const ov = buildDirectEffectOverlayCss(eff.adjustments, eff.effectPresets, false, 1.5);
+    expect(ov.opacity).toBe(1);
+    expect(ov.backgroundImage).toContain('radial-gradient');
+    expect(ov.backgroundImage).toContain('repeating-linear-gradient');
+    expect(ov.boxShadow).toContain('rgba(0,229,223');
   });
 });

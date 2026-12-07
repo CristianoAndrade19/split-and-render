@@ -11,7 +11,11 @@ import type {
   TransitionType,
 } from '../../types/editor';
 import { buildCurvesRgbaLut } from '../math/curvesLut';
-import type { AnimationPose, KeyframeTransformState } from '../math/timelineOps';
+import {
+  encodeEffectPresetsBitmask,
+  type AnimationPose,
+  type KeyframeTransformState,
+} from '../math/timelineOps';
 import {
   FULLSCREEN_VERTEX_SHADER,
   OVERLAY_FRAGMENT_SHADER,
@@ -161,6 +165,7 @@ export interface RenderFrameParams {
   sourceRotation?: 0 | 90 | 180 | 270;
   adjustments: ClipAdjustments;
   effectPreset?: EffectPresetId;
+  effectPresets?: EffectPresetId[];
   mask?: MaskConfig;
   showMaskOverlay?: boolean;
   canvasBackground?: CanvasBackground;
@@ -188,15 +193,6 @@ export interface RenderOverlayParams {
   blendMode: BlendModeType;
   mask?: MaskConfig;
 }
-
-const EFFECT_INDEX: Record<EffectPresetId, number> = {
-  none: 0,
-  'cinema-glow': 1,
-  'retro-vhs': 2,
-  'rgb-glitch': 3,
-  'blur-dream': 4,
-  'noir-grain': 5,
-};
 
 const MASK_TYPE_INDEX: Record<MaskShapeType, number> = {
   none: 0,
@@ -487,7 +483,7 @@ export class VideoRenderer {
       'u_fineRotRad',
       'u_kfZoom',
       'u_kfPan',
-      'u_effectPreset',
+      'u_effectMask',
       'u_animScale',
       'u_animTranslate',
       'u_animOpacity',
@@ -738,6 +734,7 @@ export class VideoRenderer {
       sourceRotation = 0,
       adjustments,
       effectPreset = 'none',
+      effectPresets,
       mask,
       showMaskOverlay = false,
       canvasBackground,
@@ -967,7 +964,9 @@ export class VideoRenderer {
     gl.uniform1f(this.p2Locs.u_fineRotRad, (totalRotDeg * Math.PI) / 180);
     gl.uniform1f(this.p2Locs.u_kfZoom, keyframe?.zoom ?? 1);
     gl.uniform2f(this.p2Locs.u_kfPan, (keyframe?.panX ?? 0) * 0.5, (keyframe?.panY ?? 0) * 0.5);
-    gl.uniform1i(this.p2Locs.u_effectPreset, EFFECT_INDEX[effectPreset] ?? 0);
+    const activePresets =
+      effectPresets && effectPresets.length > 0 ? effectPresets : [effectPreset];
+    gl.uniform1i(this.p2Locs.u_effectMask, encodeEffectPresetsBitmask(activePresets));
 
     gl.uniform1f(this.p2Locs.u_animScale, pose.scale);
     gl.uniform2f(this.p2Locs.u_animTranslate, pose.translateX, pose.translateY);

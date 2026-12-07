@@ -487,7 +487,7 @@ uniform vec4 u_cropRect;
 uniform float u_fineRotRad;
 uniform float u_kfZoom;
 uniform vec2 u_kfPan;
-uniform int u_effectPreset;
+uniform int u_effectMask; // Bitmask: 1=cinema-glow, 2=retro-vhs, 4=rgb-glitch, 8=blur-dream, 16=noir-grain
 
 // Animacao entrada/saida
 uniform float u_animScale;
@@ -623,7 +623,7 @@ void main() {
     return;
   }
 
-  if (u_bypassAdjust == 0 && u_effectPreset == 3) {
+  if (u_bypassAdjust == 0 && (u_effectMask & 4) != 0) {
     float band = floor(v_uv.y * 24.0);
     float rnd = hash12(vec2(band, floor(u_time * 12.0)));
     if (rnd > 0.72) {
@@ -635,7 +635,7 @@ void main() {
   vec3 col = sampled.rgb;
   float fgAlpha = sampled.a;
 
-  float totalBlur = max(u_animBlur, (u_bypassAdjust == 0 && u_effectPreset == 4) ? 0.42 : 0.0);
+  float totalBlur = max(u_animBlur, (u_bypassAdjust == 0 && (u_effectMask & 8) != 0) ? 0.42 : 0.0);
   if (totalBlur > 0.005) {
     float r = totalBlur * 10.0;
     vec3 acc = col * 0.2;
@@ -651,7 +651,7 @@ void main() {
   }
 
   if (u_bypassAdjust == 0) {
-    if (u_effectPreset == 1) {
+    if ((u_effectMask & 1) != 0) {
       vec2 stepGlow = u_texelSize * 7.0;
       vec3 glow = (
         sampleVideoSafe(uv + vec2(stepGlow.x, 0.0)).rgb +
@@ -662,20 +662,20 @@ void main() {
       col = clamp(col + max(vec3(0.0), glow - 0.58) * 0.65, 0.0, 1.0);
     }
 
-    if (u_effectPreset == 2) {
+    if ((u_effectMask & 2) != 0) {
       float shiftX = 0.005 + 0.002 * sin(u_time * 9.0);
       col.r = sampleVideoSafe(uv + vec2(shiftX, 0.0)).r;
       col.b = sampleVideoSafe(uv - vec2(shiftX, 0.0)).b;
       col *= 0.94 + 0.06 * sin(gl_FragCoord.y * 1.4);
     }
 
-    if (u_effectPreset == 3) {
+    if ((u_effectMask & 4) != 0) {
       float gShift = 0.012 * (0.5 + 0.5 * sin(u_time * 18.0));
       col.r = sampleVideoSafe(uv + vec2(gShift, 0.0)).r;
       col.b = sampleVideoSafe(uv - vec2(gShift, 0.0)).b;
     }
 
-    if (u_effectPreset == 5) {
+    if ((u_effectMask & 16) != 0) {
       float l = dot(col, LUMA_W);
       col = vec3(clamp((l - 0.48) * 1.35 + 0.48, 0.0, 1.0));
     }
@@ -722,7 +722,7 @@ void main() {
       }
     }
 
-    float effGrain = max(u_grain, u_effectPreset == 5 ? 0.35 : (u_effectPreset == 2 ? 0.22 : 0.0));
+    float effGrain = max(u_grain, ((u_effectMask & 16) != 0) ? 0.35 : (((u_effectMask & 2) != 0) ? 0.22 : 0.0));
     if (effGrain > 0.005) {
       float n = hash12(floor(gl_FragCoord.xy * 0.75) + fract(u_time * 37.0) * 100.0) - 0.5;
       float l = dot(col, LUMA_W);

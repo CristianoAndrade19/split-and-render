@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import {
   MIN_TIMELINE_PX_PER_SEC,
+  assignTimelineLanes,
+  collectTimelineSnapTargets,
   computeFitTimelinePxPerSec,
   computeTimelineTickStepSec,
   computeUniformTileDropIndex,
@@ -27,6 +29,9 @@ import {
   getTotalProjectDuration,
   getTotalTimelineDuration,
   reorderVideoClips,
+  snapMoveSpanToTargets,
+  snapTimeToTargets,
+  snapTrimSpanToTargets,
 } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
@@ -148,11 +153,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const openTransitionForClip = useEditorStore((s) => s.openTransitionForClip);
   const trimOverlayClipAbsolute = useEditorStore((s) => s.trimOverlayClipAbsolute);
   const moveOverlayClipAbsolute = useEditorStore((s) => s.moveOverlayClipAbsolute);
-  const trimAdjustmentClipAbsolute = useEditorStore((s) => s.trimAdjustmentClipAbsolute);
+  const setAdjustmentClipSpan = useEditorStore((s) => s.setAdjustmentClipSpan);
   const moveAdjustmentClipAbsolute = useEditorStore((s) => s.moveAdjustmentClipAbsolute);
   const trimAudioClipAbsolute = useEditorStore((s) => s.trimAudioClipAbsolute);
   const moveAudioClipAbsolute = useEditorStore((s) => s.moveAudioClipAbsolute);
-  const trimTextClipAbsolute = useEditorStore((s) => s.trimTextClipAbsolute);
+  const setTextClipSpan = useEditorStore((s) => s.setTextClipSpan);
   const moveTextClipAbsolute = useEditorStore((s) => s.moveTextClipAbsolute);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
   const toggleGlobalMuted = useEditorStore((s) => s.toggleGlobalMuted);
@@ -165,6 +170,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const [containerWidth, setContainerWidth] = useState(390);
   const [rulerCenterSec, setRulerCenterSec] = useState(() => playback.getTime());
   const [uniformReorder, setUniformReorder] = useState<UniformReorderState | null>(null);
+  const [activeSnapSec, setActiveSnapSec] = useState<number | null>(null);
+  const lastSnapSecRef = useRef<number | null>(null);
 
   // Direct GPU-composited refs for 60fps zero-re-render timeline scrolling during playback!
   const stripRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -608,6 +615,20 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     dragOpRef.current = op;
   };
 
+  const updateSnapGuide = (snappedTo: number | null) => {
+    if (snappedTo !== lastSnapSecRef.current) {
+      lastSnapSecRef.current = snappedTo;
+      setActiveSnapSec(snappedTo);
+      if (snappedTo !== null) {
+        try {
+          navigator.vibrate?.(7);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const moveDragOp = (e: React.PointerEvent<HTMLElement>) => {
     const op = dragOpRef.current;
     if (!op) return;
@@ -615,58 +636,117 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     const totalDx = e.clientX - op.startX;
     const totalDeltaSec = totalDx / pxPerSec;
 
+    if (op.kind === 'video-trim') {
+      updateSnapGuide(null);
+      trimClipAbsolute(op.clipId, op.edge, op.initTrimStart, op.initTrimEnd, totalDeltaSec);
+      return;
+    }
+
+    const targets = collectTimelineSnapTargets(project, playback.getTime(), op.clipId);
+
     switch (op.kind) {
-      case 'video-trim':
-        trimClipAbsolute(op.clipId, op.edge, op.initTrimStart, op.initTrimEnd, totalDeltaSec);
-        break;
-      case 'overlay-trim':
+      case 'overlay-trim': {
+        const span = op.initTrimEnd - op.initTrimStart;
+        const origEdge = op.edge === 'start' ? op.initStart : op.initStart + span;
+        const snap = snapTimeToTargets(origEdge + totalDeltaSec, targets, pxPerSec);
+        const effDelta = snap.snappedTo !== null ? snap.snappedTo - origEdge : totalDeltaSec;
+        updateSnapGuide(snap.snappedTo);
         trimOverlayClipAbsolute(
           op.clipId,
           op.edge,
           op.initStart,
           op.initTrimStart,
           op.initTrimEnd,
-          totalDeltaSec,
+          effDelta,
         );
         break;
-      case 'overlay-move':
+      }
+      case 'overlay-move': {
         if (Math.abs(totalDx) > 4) op.moved = true;
-        if (op.moved) moveOverlayClipAbsolute(op.clipId, op.initStart, totalDeltaSec);
+        if (op.moved) {
+          const item = (project.overlayClips || []).find((o) => o.id === op.clipId);
+          const dur = item ? getOverlayClipDuration(item) : 1;
+          const snap = snapMoveSpanToTargets(op.initStart + totalDeltaSec, dur, targets, pxPerSec);
+          updateSnapGuide(snap.snappedTo);
+          moveOverlayClipAbsolute(op.clipId, snap.start, 0);
+        }
         break;
-      case 'adj-trim':
-        trimAdjustmentClipAbsolute(
-          op.clipId,
-          op.edge,
+      }
+      case 'adj-trim': {
+        const snap = snapTrimSpanToTargets(
           op.initStart,
           op.initDuration,
+          op.edge,
           totalDeltaSec,
+          targets,
+          pxPerSec,
         );
+        updateSnapGuide(snap.snappedTo);
+        setAdjustmentClipSpan(op.clipId, snap.timelineStart, snap.duration, false);
         break;
-      case 'adj-move':
+      }
+      case 'adj-move': {
         if (Math.abs(totalDx) > 4) op.moved = true;
-        if (op.moved) moveAdjustmentClipAbsolute(op.clipId, op.initStart, totalDeltaSec);
+        if (op.moved) {
+          const item = (project.adjustmentClips || []).find((a) => a.id === op.clipId);
+          const dur = item ? item.duration : 1;
+          const snap = snapMoveSpanToTargets(op.initStart + totalDeltaSec, dur, targets, pxPerSec);
+          updateSnapGuide(snap.snappedTo);
+          moveAdjustmentClipAbsolute(op.clipId, snap.start, 0);
+        }
         break;
-      case 'audio-trim':
+      }
+      case 'audio-trim': {
+        const span = op.initTrimEnd - op.initTrimStart;
+        const origEdge = op.edge === 'start' ? op.initStart : op.initStart + span;
+        const snap = snapTimeToTargets(origEdge + totalDeltaSec, targets, pxPerSec);
+        const effDelta = snap.snappedTo !== null ? snap.snappedTo - origEdge : totalDeltaSec;
+        updateSnapGuide(snap.snappedTo);
         trimAudioClipAbsolute(
           op.clipId,
           op.edge,
           op.initStart,
           op.initTrimStart,
           op.initTrimEnd,
-          totalDeltaSec,
+          effDelta,
         );
         break;
-      case 'audio-move':
+      }
+      case 'audio-move': {
         if (Math.abs(totalDx) > 4) op.moved = true;
-        if (op.moved) moveAudioClipAbsolute(op.clipId, op.initStart, totalDeltaSec);
+        if (op.moved) {
+          const item = (project.audioClips || []).find((a) => a.id === op.clipId);
+          const dur = item ? getAudioClipDuration(item) : 1;
+          const snap = snapMoveSpanToTargets(op.initStart + totalDeltaSec, dur, targets, pxPerSec);
+          updateSnapGuide(snap.snappedTo);
+          moveAudioClipAbsolute(op.clipId, snap.start, 0);
+        }
         break;
-      case 'text-trim':
-        trimTextClipAbsolute(op.clipId, op.edge, op.initStart, op.initDuration, totalDeltaSec);
+      }
+      case 'text-trim': {
+        const snap = snapTrimSpanToTargets(
+          op.initStart,
+          op.initDuration,
+          op.edge,
+          totalDeltaSec,
+          targets,
+          pxPerSec,
+        );
+        updateSnapGuide(snap.snappedTo);
+        setTextClipSpan(op.clipId, snap.timelineStart, snap.duration, false);
         break;
-      case 'text-move':
+      }
+      case 'text-move': {
         if (Math.abs(totalDx) > 4) op.moved = true;
-        if (op.moved) moveTextClipAbsolute(op.clipId, op.initStart, totalDeltaSec);
+        if (op.moved) {
+          const item = (project.textClips || []).find((t) => t.id === op.clipId);
+          const dur = item ? item.duration : 1;
+          const snap = snapMoveSpanToTargets(op.initStart + totalDeltaSec, dur, targets, pxPerSec);
+          updateSnapGuide(snap.snappedTo);
+          moveTextClipAbsolute(op.clipId, snap.start, 0);
+        }
         break;
+      }
     }
   };
 
@@ -674,6 +754,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     const op = dragOpRef.current;
     if (!op) return;
     e.stopPropagation();
+    updateSnapGuide(null);
     if (
       op.kind === 'video-trim' ||
       op.kind === 'overlay-trim' ||
@@ -691,6 +772,56 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const adjClips = project.adjustmentClips || [];
   const audioClips = project.audioClips || [];
   const textClips = project.textClips || [];
+
+  const overlayLanes = useMemo(
+    () =>
+      assignTimelineLanes(
+        overlayClips.map((ov) => ({
+          id: ov.id,
+          start: ov.timelineStart,
+          end: ov.timelineStart + getOverlayClipDuration(ov),
+        })),
+      ),
+    [overlayClips],
+  );
+  const adjLanes = useMemo(
+    () =>
+      assignTimelineLanes(
+        adjClips.map((adj) => ({
+          id: adj.id,
+          start: adj.timelineStart,
+          end: adj.timelineStart + adj.duration,
+        })),
+      ),
+    [adjClips],
+  );
+  const audioLanes = useMemo(
+    () =>
+      assignTimelineLanes(
+        audioClips.map((aud) => ({
+          id: aud.id,
+          start: aud.timelineStart,
+          end: aud.timelineStart + getAudioClipDuration(aud),
+        })),
+      ),
+    [audioClips],
+  );
+  const textLanes = useMemo(
+    () =>
+      assignTimelineLanes(
+        textClips.map((txt) => ({
+          id: txt.id,
+          start: txt.timelineStart,
+          end: txt.timelineStart + txt.duration,
+        })),
+      ),
+    [textClips],
+  );
+
+  const overlayTrackH = Math.max(30, overlayLanes.laneCount * 32 - 2);
+  const adjTrackH = Math.max(30, adjLanes.laneCount * 32 - 2);
+  const audioTrackH = Math.max(30, audioLanes.laneCount * 32 - 2);
+  const textTrackH = Math.max(30, textLanes.laneCount * 32 - 2);
 
   const reorderLayout = uniformReorder
     ? computeUniformTileStripLayout(
@@ -879,6 +1010,25 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           <div className="cc-playhead-line">
             <div className="cc-playhead-cap" />
           </div>
+
+          {/* Magnetic Snap Guide Line when aligning layers to cuts or playhead */}
+          {activeSnapSec !== null && (
+            <div
+              data-testid="timeline-snap-guide"
+              style={{
+                position: 'absolute',
+                left: centerOffsetPx + (activeSnapSec - playback.getTime()) * pxPerSec,
+                top: 0,
+                bottom: 0,
+                width: 2,
+                transform: 'translateX(-50%)',
+                background: '#00E5DF',
+                boxShadow: '0 0 10px rgba(0, 229, 223, 0.95)',
+                zIndex: 42,
+                pointerEvents: 'none',
+              }}
+            />
+          )}
 
       {/* Discrete Zoom Controls */}
       <div
@@ -1369,8 +1519,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 2: OVERLAY / PICTURE-IN-PICTURE TRACK (SOBREPOSIÇÃO) */}
-        <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
+        {/* LAYER 2: OVERLAY / PICTURE-IN-PICTURE TRACK (SOBREPOSIÇÃO - Multi-Camada) */}
+        <div style={{ position: 'relative', height: overlayTrackH, flexShrink: 0 }}>
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
@@ -1390,7 +1540,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               position: 'absolute',
               left: 0,
               top: 0,
-              height: 28,
+              height: overlayTrackH,
               transform: initialTrackTransform,
               willChange: 'transform',
             }}
@@ -1399,6 +1549,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const dur = getOverlayClipDuration(ov);
               const left = ov.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
+              const lane = overlayLanes.laneById[ov.id] ?? 0;
               const isSelected =
                 selectedLayer?.kind === 'overlay' && selectedLayer.id === ov.id;
               const thumb = mediaMap[ov.mediaId]?.thumbnails?.[0];
@@ -1406,9 +1557,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 <div
                   key={ov.id}
                   data-clip-id={ov.id}
+                  data-lane={lane}
                   data-layer-drag="true"
                   className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
                   style={{
+                    top: lane * 32,
                     left,
                     width,
                     background: 'rgba(56, 189, 248, 0.28)',
@@ -1503,17 +1656,18 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 3: EFFECTS & COLOR ADJUSTMENTS TRACK */}
-        <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
+        {/* LAYER 3: EFFECTS & COLOR ADJUSTMENTS TRACK (N Camadas) */}
+        <div style={{ position: 'relative', height: adjTrackH, flexShrink: 0 }}>
           <button
             type="button"
+            data-testid="add-adj-layer-track-btn"
             onPointerDown={(e) => e.stopPropagation()}
-            onClick={() => addAdjustmentLayerAt(playback.getTime(), 'none', true)}
+            onClick={() => addAdjustmentLayerAt(playback.getTime(), 'none', false)}
             style={layerPillStyle('#a855f7')}
-            title="Adicionar camada de Ajuste de Cor / Efeito"
+            title="Adicionar nova camada de Efeito / Ajuste na linha atual"
           >
             <Sparkles size={11} />
-            <span>Efeito</span>
+            <span>+ Efeito{adjClips.length > 0 ? ` (${adjClips.length})` : ''}</span>
           </button>
 
           <div
@@ -1524,7 +1678,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               position: 'absolute',
               left: 0,
               top: 0,
-              height: 28,
+              height: adjTrackH,
               transform: initialTrackTransform,
               willChange: 'transform',
             }}
@@ -1532,15 +1686,19 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             {adjClips.map((adj) => {
               const left = adj.timelineStart * pxPerSec;
               const width = Math.max(6, adj.duration * pxPerSec);
+              const lane = adjLanes.laneById[adj.id] ?? 0;
               const isSelected =
                 selectedLayer?.kind === 'adjustment' && selectedLayer.id === adj.id;
               return (
                 <div
                   key={adj.id}
                   data-clip-id={adj.id}
+                  data-testid={`adj-layer-${adj.id}`}
+                  data-lane={lane}
                   data-layer-drag="true"
                   className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
                   style={{
+                    top: lane * 32,
                     left,
                     width,
                     background: 'rgba(139, 92, 246, 0.34)',
@@ -1616,8 +1774,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 3: AUDIO TRACK */}
-        <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
+        {/* LAYER 3: AUDIO TRACK (Multi-Camada) */}
+        <div style={{ position: 'relative', height: audioTrackH, flexShrink: 0 }}>
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
@@ -1637,7 +1795,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               position: 'absolute',
               left: 0,
               top: 0,
-              height: 28,
+              height: audioTrackH,
               transform: initialTrackTransform,
               willChange: 'transform',
             }}
@@ -1646,6 +1804,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               const dur = getAudioClipDuration(aud);
               const left = aud.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
+              const lane = audioLanes.laneById[aud.id] ?? 0;
               const isSelected =
                 selectedLayer?.kind === 'audio' && selectedLayer.id === aud.id;
               const wave = mediaMap[aud.mediaId]?.waveform ?? [];
@@ -1654,9 +1813,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 <div
                   key={aud.id}
                   data-clip-id={aud.id}
+                  data-lane={lane}
                   data-layer-drag="true"
                   className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
                   style={{
+                    top: lane * 32,
                     left,
                     width,
                     background: 'rgba(16, 185, 129, 0.28)',
@@ -1833,17 +1994,18 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
           </div>
         </div>
 
-        {/* LAYER 4: SUBTITLES / TEXT TRACK */}
-        <div style={{ position: 'relative', height: 30, flexShrink: 0 }}>
+        {/* LAYER 4: SUBTITLES / TEXT TRACK (N Camadas) */}
+        <div style={{ position: 'relative', height: textTrackH, flexShrink: 0 }}>
           <button
             type="button"
+            data-testid="add-text-layer-track-btn"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => addTextClipAt(playback.getTime())}
             style={layerPillStyle('#f59e0b')}
-            title="Adicionar Legenda / Texto"
+            title="Adicionar nova camada de Legenda / Texto na linha atual"
           >
             <Type size={11} />
-            <span>Texto</span>
+            <span>+ Texto{textClips.length > 0 ? ` (${textClips.length})` : ''}</span>
           </button>
 
           <div
@@ -1854,7 +2016,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               position: 'absolute',
               left: 0,
               top: 0,
-              height: 28,
+              height: textTrackH,
               transform: initialTrackTransform,
               willChange: 'transform',
             }}
@@ -1862,6 +2024,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
             {textClips.map((txt) => {
               const left = txt.timelineStart * pxPerSec;
               const width = Math.max(6, txt.duration * pxPerSec);
+              const lane = textLanes.laneById[txt.id] ?? 0;
               const isSelected =
                 selectedLayer?.kind === 'text' && selectedLayer.id === txt.id;
 
@@ -1869,9 +2032,12 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 <div
                   key={txt.id}
                   data-clip-id={txt.id}
+                  data-testid={`text-layer-${txt.id}`}
+                  data-lane={lane}
                   data-layer-drag="true"
                   className={`cc-layer-clip ${isSelected ? 'selected' : ''}`}
                   style={{
+                    top: lane * 32,
                     left,
                     width,
                     background: 'rgba(245, 158, 11, 0.28)',

@@ -1145,7 +1145,11 @@ async function resolveClipParamsForExport(
     }
   }
 
-  const { adjustments, effectPreset, mask } = getEffectiveAdjustmentsAtTime(clip, project, t);
+  const { adjustments, effectPreset, effectPresets, mask } = getEffectiveAdjustmentsAtTime(
+    clip,
+    project,
+    t,
+  );
   const pose = computeClipAnimationPose(clip, localTime);
   const keyframe = evaluateClipKeyframes(clip.keyframes, localTime);
 
@@ -1171,6 +1175,7 @@ async function resolveClipParamsForExport(
     sourceRotation,
     adjustments,
     effectPreset,
+    effectPresets,
     mask,
     canvasBackground: project.canvasBackground,
     bgImageSource: bgImg,

@@ -32,6 +32,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const colorOverlayRef = useRef<HTMLDivElement | null>(null);
+  const effectOverlayRef = useRef<HTMLDivElement | null>(null);
   const vignetteOverlayRef = useRef<HTMLDivElement | null>(null);
   const flashOverlayRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -76,12 +77,20 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     const overlay = overlayRef.current;
     const videoStage = videoStageRef.current;
     const colorOverlay = colorOverlayRef.current;
+    const effectOverlay = effectOverlayRef.current;
     const vignetteOverlay = vignetteOverlayRef.current;
     const flashOverlay = flashOverlayRef.current;
     if (!canvas) return;
     const renderer = new VideoRenderer(canvas);
     rendererRef.current = renderer;
-    playback.attachVideoStage(videoStage, flashOverlay, canvas, colorOverlay, vignetteOverlay);
+    playback.attachVideoStage(
+      videoStage,
+      flashOverlay,
+      canvas,
+      colorOverlay,
+      vignetteOverlay,
+      effectOverlay,
+    );
     playback.attachRenderer(renderer, overlay);
     const unsubMode = playback.subscribeRenderMode((mode, turbo) => {
       setRenderMode(mode);
@@ -90,7 +99,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
 
     return () => {
       unsubMode();
-      playback.attachVideoStage(null, null, null, null, null);
+      playback.attachVideoStage(null, null, null, null, null, null);
       playback.attachRenderer(null, null);
       renderer.dispose();
       rendererRef.current = null;
@@ -390,9 +399,21 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           }}
         />
 
-        {/* GPU CSS Color Grade & Vignette Overlays for Direct Hardware 60fps Mode */}
+        {/* GPU CSS Color Grade, Effects & Vignette Overlays for Direct Hardware 60fps Mode */}
         <div
           ref={colorOverlayRef}
+          data-testid="color-overlay-layer"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            opacity: 0,
+            pointerEvents: 'none',
+            zIndex: 2,
+          }}
+        />
+        <div
+          ref={effectOverlayRef}
+          data-testid="effect-overlay-layer"
           style={{
             position: 'absolute',
             inset: 0,
