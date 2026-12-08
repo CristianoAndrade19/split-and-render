@@ -52,11 +52,13 @@ import {
   buildDirectHardwareCssFilter,
   buildDirectVignetteCss,
   canUseDirectHardwareVideo,
+  computeExternalAudioGain,
   computePrerollPlaybackRate,
   computePrerollStageTime,
   findNextJumpClip,
   hasWebGlOnlyAdjustments,
   isContiguousVideoCut,
+  shouldRestartExternalAudioVoice,
 } from '../playback/PlaybackController';
 import {
   computePreview480pDimensions,
@@ -2781,5 +2783,62 @@ describe('Bake Adjustment / Effect Layer into Overlapped Clips (v1.15.0)', () =>
     const splitBaked = splitClipAtPlayhead(testProj.clips, 'c1', 1.2, () => 'c1_half2');
     expect(splitBaked!.clips.find((c) => c.id === 'c1')?.hasBakedEffects).toBe(true);
     expect(splitBaked!.clips.find((c) => c.id === 'c1_half2')?.hasBakedEffects).toBe(true);
+  });
+});
+
+describe('Web Audio External Audio Engine & Volume/Fade Controls (v1.17.0)', () => {
+  const makeAudioClip = (patch: Partial<AudioTrackClip> = {}): AudioTrackClip => ({
+    id: 'aud_1',
+    mediaId: 'm_aud',
+    name: 'BGM',
+    sourceDuration: 10,
+    trimStart: 0,
+    trimEnd: 6,
+    timelineStart: 2,
+    volume: 1,
+    muted: false,
+    fadeIn: 0,
+    fadeOut: 0,
+    beats: [],
+    ducking: createDefaultAudioDucking(),
+    volumeKeyframes: [],
+    ...patch,
+  });
+
+  it('computes accurate 0%..200% volume and Fade In / Fade Out ramps without muting deadlock', () => {
+    const clip = makeAudioClip({
+      timelineStart: 2,
+      trimStart: 0,
+      trimEnd: 6,
+      volume: 1.5,
+      fadeIn: 2.0,
+      fadeOut: 2.0,
+    });
+
+    // Fade In: t=2.0 (local=0) -> 0, t=3.0 (local=1.0) -> 0.5 * 1.5 = 0.75, t=4.0 (local=2.0) -> 1.5
+    expect(computeExternalAudioGain(clip, 2.0, false, null)).toBeCloseTo(0, 4);
+    expect(computeExternalAudioGain(clip, 3.0, false, null)).toBeCloseTo(0.75, 4);
+    expect(computeExternalAudioGain(clip, 4.0, false, null)).toBeCloseTo(1.5, 4);
+
+    // Steady midpoint t=5.0 (local=3.0, rem=3.0) -> 1.5
+    expect(computeExternalAudioGain(clip, 5.0, false, null)).toBeCloseTo(1.5, 4);
+
+    // Fade Out: t=7.0 (rem=1.0) -> 0.5 * 1.5 = 0.75, t=8.0 (rem=0) -> 0
+    expect(computeExternalAudioGain(clip, 7.0, false, null)).toBeCloseTo(0.75, 4);
+    expect(computeExternalAudioGain(clip, 8.0, false, null)).toBeCloseTo(0, 4);
+
+    // Muted clip or muted project yields 0 immediately
+    expect(computeExternalAudioGain(clip, 5.0, true, null)).toBe(0);
+    expect(computeExternalAudioGain(makeAudioClip({ muted: true, volume: 1.5 }), 5.0, false, null)).toBe(0);
+  });
+
+  it('avoids voice restart thrashing while adjusting volume/fade live and restarts only on seek or drift >160ms', () => {
+    // Minor drift (0.04s <= 0.16s) must NOT restart voice so GainNode can ramp cleanly without clicks
+    expect(shouldRestartExternalAudioVoice(3.04, 3.0, false, false, false)).toBe(false);
+    // Significant drift (>0.16s), forceSeek, ended, or mediaChanged MUST restart voice
+    expect(shouldRestartExternalAudioVoice(3.25, 3.0, false, false, false)).toBe(true);
+    expect(shouldRestartExternalAudioVoice(3.0, 3.0, true, false, false)).toBe(true);
+    expect(shouldRestartExternalAudioVoice(3.0, 3.0, false, true, false)).toBe(true);
+    expect(shouldRestartExternalAudioVoice(3.0, 3.0, false, false, true)).toBe(true);
   });
 });

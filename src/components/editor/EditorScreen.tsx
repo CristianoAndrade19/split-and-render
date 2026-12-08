@@ -152,7 +152,7 @@ export const EditorScreen: React.FC = () => {
           className="tabular-nums"
           style={{ fontSize: 11, fontWeight: 600, color: '#9ca3af', minWidth: 94 }}
         >
-          <span ref={timeTextRef} style={{ color: '#ffffff' }}>
+          <span ref={timeTextRef} data-testid="timecode-current" style={{ color: '#ffffff' }}>
             {lastTimeStrRef.current}
           </span>
           <span> / {formatTimePrecise(totalDuration)}</span>

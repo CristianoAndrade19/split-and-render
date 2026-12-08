@@ -56,7 +56,11 @@ export const CapCutSlider: React.FC<CapCutSliderProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic or non-active pointer ids
+    }
     setDragging(true);
     onCommitStart?.();
     updateFromClientX(e.clientX);

@@ -2226,6 +2226,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 <div
                   key={aud.id}
                   data-clip-id={aud.id}
+                  data-testid={`audio-layer-${aud.id}`}
                   data-lane={lane}
                   data-layer-drag="true"
                   className={`cc-layer-clip ${isMultiSelected ? 'multi-selected' : isSelected ? 'selected' : ''}`}
@@ -2279,6 +2280,42 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     </div>
                   )}
 
+                  {/* Visual Fade-In / Fade-Out Ramp Indicators */}
+                  {aud.fadeIn > 0.05 && width > 12 && (
+                    <div
+                      data-testid={`audio-fadein-bar-${aud.id}`}
+                      style={{
+                        position: 'absolute',
+                        left: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: Math.min(width * 0.5, aud.fadeIn * pxPerSec),
+                        background:
+                          'linear-gradient(to right, rgba(0,0,0,0.68), rgba(0,229,223,0))',
+                        borderLeft: '2px solid rgba(0, 229, 223, 0.8)',
+                        pointerEvents: 'none',
+                        zIndex: 1,
+                      }}
+                    />
+                  )}
+                  {aud.fadeOut > 0.05 && width > 12 && (
+                    <div
+                      data-testid={`audio-fadeout-bar-${aud.id}`}
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: Math.min(width * 0.5, aud.fadeOut * pxPerSec),
+                        background:
+                          'linear-gradient(to left, rgba(0,0,0,0.68), rgba(251,146,60,0))',
+                        borderRight: '2px solid rgba(251, 146, 60, 0.8)',
+                        pointerEvents: 'none',
+                        zIndex: 1,
+                      }}
+                    />
+                  )}
+
                   <span
                     style={{
                       position: 'relative',
@@ -2291,6 +2328,22 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     }}
                   >
                     <span>♪ {aud.name}</span>
+                    {(aud.muted || Math.abs(aud.volume - 1) > 0.02) && (
+                      <span
+                        style={{
+                          fontSize: 8,
+                          fontWeight: 800,
+                          background: aud.muted
+                            ? 'rgba(255,69,58,0.85)'
+                            : 'rgba(52,211,153,0.9)',
+                          color: '#000',
+                          borderRadius: 3,
+                          padding: '0 3px',
+                        }}
+                      >
+                        {aud.muted ? 'MUDO' : `${Math.round(aud.volume * 100)}%`}
+                      </span>
+                    )}
                     {aud.ducking?.enabled && (
                       <span
                         style={{

@@ -72,6 +72,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const updateAudioDucking = useEditorStore((s) => s.updateAudioDucking);
   const upsertAudioVolumeKeyframe = useEditorStore((s) => s.upsertAudioVolumeKeyframe);
   const deleteAudioVolumeKeyframe = useEditorStore((s) => s.deleteAudioVolumeKeyframe);
+  const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
@@ -92,6 +93,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const audioBeforeRef = useRef<NonNullable<typeof project> | null>(null);
   const [audioTab, setAudioTab] = useState<'general' | 'beats' | 'ducking'>('general');
   const [beatSens, setBeatSens] = useState<BeatSensitivity>('medium');
 
@@ -189,57 +191,106 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
               </button>
             </div>
 
-            {audioTab === 'general' && (
-              <>
-                <CapCutSlider
-                  label="Volume da faixa (%)"
-                  value={Math.round(activeAudio.volume * 100)}
-                  min={0}
-                  max={200}
-                  step={5}
-                  defaultValue={100}
-                  onChange={(v) =>
-                    updateAudioClip(activeAudio.id, { volume: v / 100, muted: v === 0 })
-                  }
-                />
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            {audioTab === 'general' && (() => {
+              const audioDur = getAudioClipDuration(activeAudio);
+              const maxFadeSec = Number(Math.min(8, Math.max(4, Math.ceil(audioDur))).toFixed(1));
+              const handleAudioCommitStart = () => {
+                audioBeforeRef.current = structuredClone(project);
+              };
+              const handleAudioCommitEnd = () => {
+                if (audioBeforeRef.current) {
+                  commitHistorySnapshot(audioBeforeRef.current);
+                  audioBeforeRef.current = null;
+                }
+              };
+              return (
+                <>
                   <CapCutSlider
-                    label="Fade In (s)"
-                    value={activeAudio.fadeIn}
+                    testId="audio-volume-slider"
+                    label="Volume da faixa (%)"
+                    value={activeAudio.muted ? 0 : Math.round(activeAudio.volume * 100)}
                     min={0}
-                    max={4}
-                    step={0.1}
-                    defaultValue={0}
-                    onChange={(v) => updateAudioClip(activeAudio.id, { fadeIn: v })}
+                    max={200}
+                    step={5}
+                    defaultValue={100}
+                    onCommitStart={handleAudioCommitStart}
+                    onCommitEnd={handleAudioCommitEnd}
+                    onChange={(v) =>
+                      updateAudioClip(activeAudio.id, { volume: v / 100, muted: v === 0 })
+                    }
                   />
-                  <CapCutSlider
-                    label="Fade Out (s)"
-                    value={activeAudio.fadeOut}
-                    min={0}
-                    max={4}
-                    step={0.1}
-                    defaultValue={0}
-                    onChange={(v) => updateAudioClip(activeAudio.id, { fadeOut: v })}
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    onClick={() => splitSelectedAudioAtTime(playback.getTime())}
-                    style={subBtnStyle}
-                  >
-                    <Scissors size={13} /> Dividir áudio
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteAudioClip(activeAudio.id)}
-                    style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
-                  >
-                    <Trash2 size={13} /> Excluir faixa
-                  </button>
-                </div>
-              </>
-            )}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                    <CapCutSlider
+                      testId="audio-fadein-slider"
+                      label="Fade In (s)"
+                      value={Number(activeAudio.fadeIn.toFixed(1))}
+                      min={0}
+                      max={maxFadeSec}
+                      step={0.1}
+                      defaultValue={0}
+                      onCommitStart={handleAudioCommitStart}
+                      onCommitEnd={handleAudioCommitEnd}
+                      onChange={(v) => updateAudioClip(activeAudio.id, { fadeIn: v })}
+                    />
+                    <CapCutSlider
+                      testId="audio-fadeout-slider"
+                      label="Fade Out (s)"
+                      value={Number(activeAudio.fadeOut.toFixed(1))}
+                      min={0}
+                      max={maxFadeSec}
+                      step={0.1}
+                      defaultValue={0}
+                      onCommitStart={handleAudioCommitStart}
+                      onCommitEnd={handleAudioCommitEnd}
+                      onChange={(v) => updateAudioClip(activeAudio.id, { fadeOut: v })}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      data-testid="audio-mute-btn"
+                      onClick={() =>
+                        updateAudioClip(
+                          activeAudio.id,
+                          {
+                            muted: !activeAudio.muted,
+                            volume:
+                              activeAudio.muted && activeAudio.volume <= 0.01
+                                ? 1
+                                : activeAudio.volume,
+                          },
+                          true,
+                        )
+                      }
+                      style={{
+                        ...subBtnStyle,
+                        flex: '0 0 auto',
+                        color: activeAudio.muted ? '#fbbf24' : '#d1d5db',
+                        borderColor: activeAudio.muted
+                          ? 'rgba(251, 191, 36, 0.5)'
+                          : 'rgba(255,255,255,0.1)',
+                      }}
+                    >
+                      {activeAudio.muted ? 'Ativar som' : 'Mudo'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => splitSelectedAudioAtTime(playback.getTime())}
+                      style={subBtnStyle}
+                    >
+                      <Scissors size={13} /> Dividir áudio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteAudioClip(activeAudio.id)}
+                      style={{ ...subBtnStyle, color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+                    >
+                      <Trash2 size={13} /> Excluir
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
 
             {audioTab === 'beats' && (() => {
               const visibleBeats = (activeAudio.beats || [])

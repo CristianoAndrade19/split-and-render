@@ -53,6 +53,50 @@ const IS_APPLE_MOBILE =
   (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
+const MAX_EXTERNAL_AUDIO_DECODE_BYTES = 80 * 1024 * 1024;
+
+export interface ExternalAudioVoice {
+  mediaId: string;
+  source: AudioBufferSourceNode;
+  gainNode: GainNode;
+  startedAtCtxTime: number;
+  startedAtSourceOffset: number;
+  lastTargetGain: number;
+  ended: boolean;
+}
+
+/**
+ * Pure helper evaluating effective external audio clip gain (0..2 = 0%..200% with fades & ducking),
+ * returning 0 immediately when the project or clip is muted.
+ */
+export function computeExternalAudioGain(
+  clip: AudioTrackClip,
+  timeSec: number,
+  globalMuted: boolean,
+  duckingEnvelope: Float32Array | null,
+): number {
+  if (globalMuted || clip.muted) return 0;
+  const raw = evaluateAudioClipGainAtTime(clip, timeSec, duckingEnvelope, 20);
+  return Math.max(0, Math.min(2, raw));
+}
+
+/**
+ * Pure drift check determining whether an active Web Audio `AudioBufferSourceNode` voice needs
+ * to be restarted or can keep rolling glitch-free while GainNode smoothly handles volume/fade ramps.
+ */
+export function shouldRestartExternalAudioVoice(
+  voicePosSec: number,
+  targetSourceSec: number,
+  forceSeek: boolean,
+  ended: boolean,
+  mediaChanged: boolean,
+  driftToleranceSec = 0.16,
+): boolean {
+  if (ended || mediaChanged || forceSeek) return true;
+  if (!Number.isFinite(voicePosSec)) return true;
+  return Math.abs(voicePosSec - targetSourceSec) > driftToleranceSec;
+}
+
 function configurePlaybackAudioSession() {
   try {
     const nav = navigator as Navigator & { audioSession?: { type: string } };
@@ -704,8 +748,18 @@ export class PlaybackController {
     string,
     { el: HTMLVideoElement; mediaId: string; blobUrl?: string | null }
   >();
-  // External audio track pool (keyed by AudioTrackClip.id)
-  private audioElements = new Map<string, { el: HTMLAudioElement; mediaId: string }>();
+  // External audio track pool (Web Audio API primary mixer + guarded fallback <audio>)
+  private audioElements = new Map<
+    string,
+    { el: HTMLAudioElement; mediaId: string; playPending: boolean; playPendingAt: number }
+  >();
+  private externalAudioCtx: AudioContext | null = null;
+  private externalAudioCtxUnlocked = false;
+  private lastExternalCtxResumePerf = 0;
+  private decodedExternalAudioCache = new Map<string, AudioBuffer | null>();
+  private decodingExternalAudioIds = new Set<string>();
+  private externalAudioVoices = new Map<string, ExternalAudioVoice>();
+  private lastExternalDiagSig = '';
 
   // Cached speech envelope for Auto-Ducking
   private speechEnvelope: SpeechEnvelope | null = null;
@@ -786,6 +840,7 @@ export class PlaybackController {
   constructor() {
     this.domHost = document.createElement('div');
     this.domHost.setAttribute('aria-hidden', 'true');
+    this.domHost.setAttribute('data-testid', 'playback-media-host');
     Object.assign(this.domHost.style, {
       position: 'fixed',
       left: '4px',
@@ -1047,6 +1102,9 @@ export class PlaybackController {
     }
     if (!this.isPlaying) {
       this.renderAtTime(this.currentTime, true);
+    } else {
+      // Live-update external audio Volume / Fade In / Fade Out / Mute / Ducking immediately!
+      this.syncExternalAudioClips(false);
     }
   }
 
@@ -1090,8 +1148,154 @@ export class PlaybackController {
     }
   }
 
+  private updateExternalAudioDomDiagnostics(mode: string, activeVoices: number, sampleGain: number) {
+    const roundedGain = Number(sampleGain.toFixed(3));
+    const sig = `${mode}|${activeVoices}|${roundedGain}`;
+    if (sig === this.lastExternalDiagSig) return;
+    this.lastExternalDiagSig = sig;
+    this.domHost.setAttribute('data-ext-audio-mode', mode);
+    this.domHost.setAttribute('data-ext-audio-voices', String(activeVoices));
+    this.domHost.setAttribute('data-ext-audio-gain', String(roundedGain));
+  }
+
+  private ensureExternalAudioContext(): AudioContext | null {
+    if (this.externalAudioCtx) return this.externalAudioCtx;
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!AudioCtx) return null;
+    try {
+      this.externalAudioCtx = new AudioCtx();
+      return this.externalAudioCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  private unlockExternalAudioInUserGesture() {
+    const ctx = this.ensureExternalAudioContext();
+    if (!ctx) return;
+    if (ctx.state !== 'running') {
+      this.lastExternalCtxResumePerf = performance.now();
+      ctx.resume().catch(() => {});
+    }
+    if (!this.externalAudioCtxUnlocked) {
+      try {
+        const buf = ctx.createBuffer(1, 1, Math.max(8000, ctx.sampleRate || 48000));
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(0);
+        this.externalAudioCtxUnlocked = true;
+      } catch {
+        // ignore if locked by browser policy
+      }
+    }
+  }
+
+  private stopExternalAudioVoice(clipId: string) {
+    const voice = this.externalAudioVoices.get(clipId);
+    if (!voice) return;
+    voice.source.onended = null;
+    try {
+      voice.source.stop();
+    } catch {
+      // ignore if already stopped
+    }
+    try {
+      voice.source.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      voice.gainNode.disconnect();
+    } catch {
+      // ignore
+    }
+    this.externalAudioVoices.delete(clipId);
+  }
+
+  private stopAllExternalAudioVoices() {
+    for (const id of Array.from(this.externalAudioVoices.keys())) {
+      this.stopExternalAudioVoice(id);
+    }
+    this.updateExternalAudioDomDiagnostics('idle', 0, 0);
+  }
+
+  private prewarmExternalAudioBuffers(project: Project) {
+    const neededMediaIds = new Set((project.audioClips || []).map((c) => c.mediaId));
+    for (const mediaId of Array.from(this.decodedExternalAudioCache.keys())) {
+      if (!neededMediaIds.has(mediaId)) {
+        this.decodedExternalAudioCache.delete(mediaId);
+      }
+    }
+
+    for (const mediaId of neededMediaIds) {
+      if (this.decodedExternalAudioCache.has(mediaId) || this.decodingExternalAudioIds.has(mediaId)) {
+        continue;
+      }
+      const asset = this.mediaMap[mediaId];
+      if (!asset || !asset.blob || asset.blob.size === 0) continue;
+      if (asset.sizeBytes > MAX_EXTERNAL_AUDIO_DECODE_BYTES) {
+        this.decodedExternalAudioCache.set(mediaId, null);
+        continue;
+      }
+
+      const decodeCtx = this.getDecodeAudioContext() || this.ensureExternalAudioContext();
+      if (!decodeCtx || typeof decodeCtx.decodeAudioData !== 'function') {
+        this.decodedExternalAudioCache.set(mediaId, null);
+        continue;
+      }
+
+      this.decodingExternalAudioIds.add(mediaId);
+      asset.blob
+        .arrayBuffer()
+        .then((arrBuf) => decodeCtx.decodeAudioData(arrBuf.slice(0)))
+        .then((decoded) => {
+          this.decodedExternalAudioCache.set(mediaId, decoded);
+        })
+        .catch(() => {
+          this.decodedExternalAudioCache.set(mediaId, null);
+        })
+        .finally(() => {
+          this.decodingExternalAudioIds.delete(mediaId);
+          if (this.isPlaying && this.project) {
+            this.syncExternalAudioClips(false);
+          }
+        });
+    }
+  }
+
+  private getOrCreateFallbackAudioEntry(clip: AudioTrackClip, objectUrl: string) {
+    const existing = this.audioElements.get(clip.id);
+    if (existing) {
+      if (existing.mediaId !== clip.mediaId) {
+        existing.el.pause();
+        existing.el.src = objectUrl;
+        existing.mediaId = clip.mediaId;
+        existing.playPending = false;
+        existing.playPendingAt = 0;
+      }
+      return existing;
+    }
+    const el = document.createElement('audio');
+    el.preload = 'auto';
+    el.src = objectUrl;
+    this.domHost.appendChild(el);
+    const created = { el, mediaId: clip.mediaId, playPending: false, playPendingAt: 0 };
+    this.audioElements.set(clip.id, created);
+    return created;
+  }
+
   private syncAudioPoolElements(project: Project) {
     const activeIds = new Set((project.audioClips || []).map((c) => c.id));
+    for (const id of Array.from(this.externalAudioVoices.keys())) {
+      if (!activeIds.has(id)) {
+        this.stopExternalAudioVoice(id);
+      }
+    }
     for (const [id, entry] of this.audioElements.entries()) {
       if (!activeIds.has(id)) {
         entry.el.pause();
@@ -1103,18 +1307,12 @@ export class PlaybackController {
     for (const clip of project.audioClips || []) {
       const asset = this.mediaMap[clip.mediaId];
       if (!asset) continue;
-      const existing = this.audioElements.get(clip.id);
-      if (!existing) {
-        const el = document.createElement('audio');
-        el.preload = 'auto';
-        el.src = asset.objectUrl;
-        this.domHost.appendChild(el);
-        this.audioElements.set(clip.id, { el, mediaId: clip.mediaId });
-      } else if (existing.mediaId !== clip.mediaId) {
-        existing.el.src = asset.objectUrl;
-        existing.mediaId = clip.mediaId;
+      // Only lazily materialize fallback <audio> if Web Audio decoding failed (>80MB / unsupported codec) on non-iOS!
+      if (!IS_APPLE_MOBILE && this.decodedExternalAudioCache.get(clip.mediaId) === null) {
+        this.getOrCreateFallbackAudioEntry(clip, asset.objectUrl);
       }
     }
+    this.prewarmExternalAudioBuffers(project);
   }
 
   private createIndependentBlobUrl(asset: MediaAsset): string | null {
@@ -1696,6 +1894,10 @@ export class PlaybackController {
       // Unlock <audio> inside the user tap gesture BEFORE activeVideo starts so iOS never blocks curved/varispeed audio!
       this.unlockVarispeedAudioInUserGesture(hitNow?.clip);
     }
+    if ((this.project.audioClips || []).length > 0) {
+      this.prewarmExternalAudioBuffers(this.project);
+      this.unlockExternalAudioInUserGesture();
+    }
     this.isPlaying = true;
     this.isSeeking = false;
     this.pendingSeekTime = null;
@@ -1759,6 +1961,7 @@ export class PlaybackController {
     this.playPendingB = false;
     this.playPendingAtA = 0;
     this.playPendingAtB = 0;
+    this.stopAllExternalAudioVoices();
     for (const entry of this.audioElements.values()) entry.el.pause();
     for (const entry of this.overlayVideos.values()) entry.el.pause();
     this.notifyListeners();
@@ -2247,10 +2450,16 @@ export class PlaybackController {
   private syncExternalAudioClips(forceSeek: boolean) {
     if (!this.project) return;
     const clips: AudioTrackClip[] = this.project.audioClips || [];
+    if (clips.length === 0) {
+      this.stopAllExternalAudioVoices();
+      return;
+    }
+
+    let activeWebAudioVoices = 0;
+    let activeFallbackVoices = 0;
+    let sampleGain = 0;
+
     for (const clip of clips) {
-      const entry = this.audioElements.get(clip.id);
-      if (!entry) continue;
-      const el = entry.el;
       const dur = getAudioClipDuration(clip);
       const end = clip.timelineStart + dur;
       const isInRange =
@@ -2259,35 +2468,178 @@ export class PlaybackController {
         this.currentTime < end - 0.01;
 
       if (!isInRange) {
-        if (!el.paused) el.pause();
+        this.stopExternalAudioVoice(clip.id);
+        const fb = this.audioElements.get(clip.id);
+        if (fb && !fb.el.paused) fb.el.pause();
         continue;
       }
 
       const local = Math.max(0, this.currentTime - clip.timelineStart);
       const sourceTime = clip.trimStart + local;
       const duckEnv = this.duckingGainCache.get(clip.id) ?? null;
-      const gain = evaluateAudioClipGainAtTime(clip, this.currentTime, duckEnv, 20);
+      const targetGain = computeExternalAudioGain(
+        clip,
+        this.currentTime,
+        this.project.globalMuted,
+        duckEnv,
+      );
+      if (activeWebAudioVoices === 0 && activeFallbackVoices === 0) {
+        sampleGain = targetGain;
+      }
 
-      const shouldMute = this.project.globalMuted || clip.muted || gain <= 0.001;
+      const decodedState = this.decodedExternalAudioCache.get(clip.mediaId);
+
+      // Path A: Decoded AudioBuffer available -> sample-accurate Web Audio mixing (never steals iOS AVPlayer audio focus!)
+      if (decodedState) {
+        const fb = this.audioElements.get(clip.id);
+        if (fb && !fb.el.paused) fb.el.pause();
+
+        const ctx = this.ensureExternalAudioContext();
+        if (!ctx) continue;
+
+        if (ctx.state === 'suspended') {
+          const nowPerf = performance.now();
+          if (nowPerf - this.lastExternalCtxResumePerf > 500) {
+            this.lastExternalCtxResumePerf = nowPerf;
+            ctx.resume().catch(() => {});
+          }
+        }
+
+        const voice = this.externalAudioVoices.get(clip.id);
+        const voicePos = voice
+          ? voice.startedAtSourceOffset + Math.max(0, ctx.currentTime - voice.startedAtCtxTime)
+          : Number.NaN;
+        const needRestart = shouldRestartExternalAudioVoice(
+          voicePos,
+          sourceTime,
+          forceSeek,
+          voice ? voice.ended : true,
+          voice ? voice.mediaId !== clip.mediaId : true,
+          0.16,
+        );
+
+        if (needRestart || !voice) {
+          this.stopExternalAudioVoice(clip.id);
+          const safeOffset = Math.max(
+            0,
+            Math.min(Math.max(0, decodedState.duration - 0.02), sourceTime),
+          );
+          const remainingClip = Math.max(0.02, end - this.currentTime + 0.04);
+          const remainingBuf = Math.max(0.02, decodedState.duration - safeOffset);
+          const playDur = Math.min(remainingClip, remainingBuf);
+
+          try {
+            const source = ctx.createBufferSource();
+            source.buffer = decodedState;
+            const gainNode = ctx.createGain();
+            gainNode.gain.setValueAtTime(targetGain, ctx.currentTime);
+            source.connect(gainNode);
+            gainNode.connect(ctx.destination);
+            const newVoice: ExternalAudioVoice = {
+              mediaId: clip.mediaId,
+              source,
+              gainNode,
+              startedAtCtxTime: ctx.currentTime,
+              startedAtSourceOffset: safeOffset,
+              lastTargetGain: targetGain,
+              ended: false,
+            };
+            source.onended = () => {
+              newVoice.ended = true;
+            };
+            source.start(0, safeOffset, playDur);
+            this.externalAudioVoices.set(clip.id, newVoice);
+            activeWebAudioVoices++;
+            sampleGain = targetGain;
+          } catch {
+            // ignore Web Audio start errors
+          }
+        } else {
+          if (Math.abs(voice.lastTargetGain - targetGain) > 0.002) {
+            try {
+              voice.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
+              voice.lastTargetGain = targetGain;
+            } catch {
+              // ignore
+            }
+          }
+          activeWebAudioVoices++;
+          sampleGain = targetGain;
+        }
+        continue;
+      }
+
+      // Path B: Still asynchronously decoding -> wait for Web Audio completion instead of spawning a blocking <audio> element!
+      if (decodedState === undefined) {
+        this.prewarmExternalAudioBuffers(this.project);
+        continue;
+      }
+
+      // Path C: Fallback (<audio>) when buffer decode wasn't used (>80MB file or unsupported codec)
+      // On Apple Mobile Safari, never start a secondary <audio> element concurrently with active <video> (freezes AVPlayer)!
+      if (IS_APPLE_MOBILE) continue;
+
+      const asset = this.mediaMap[clip.mediaId];
+      if (!asset) continue;
+      const entry = this.getOrCreateFallbackAudioEntry(clip, asset.objectUrl);
+      const el = entry.el;
+
+      const shouldMute = targetGain <= 0.001;
       if (el.muted !== shouldMute) el.muted = shouldMute;
       if (!shouldMute) {
-        const targetVol = Math.max(0, Math.min(1, gain));
+        const targetVol = Math.max(0, Math.min(1, targetGain));
         if (Math.abs(el.volume - targetVol) > 0.008) {
           el.volume = targetVol;
         }
       }
 
-      if (el.readyState >= 1 && (forceSeek || Math.abs(el.currentTime - sourceTime) > 0.12)) {
+      if (
+        el.readyState >= 1 &&
+        !el.seeking &&
+        (forceSeek || Math.abs(el.currentTime - sourceTime) > 0.14)
+      ) {
         try {
           el.currentTime = sourceTime;
         } catch {
           // ignore
         }
       }
-      if (el.paused) {
-        el.play().catch(() => {});
+      const nowPerf = performance.now();
+      if (
+        el.paused &&
+        (!entry.playPending || nowPerf - entry.playPendingAt >= 350)
+      ) {
+        entry.playPending = true;
+        entry.playPendingAt = nowPerf;
+        const p = el.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            entry.playPending = false;
+            entry.playPendingAt = 0;
+          }).catch(() => {
+            entry.playPending = false;
+            entry.playPendingAt = 0;
+          });
+        } else {
+          entry.playPending = false;
+          entry.playPendingAt = 0;
+        }
       }
+      activeFallbackVoices++;
+      sampleGain = Math.min(1, targetGain);
     }
+
+    const mode =
+      activeWebAudioVoices > 0
+        ? 'webaudio'
+        : activeFallbackVoices > 0
+          ? 'htmlaudio'
+          : 'idle';
+    this.updateExternalAudioDomDiagnostics(
+      mode,
+      activeWebAudioVoices + activeFallbackVoices,
+      sampleGain,
+    );
   }
 
   private tick = (now: number) => {
@@ -3112,6 +3464,13 @@ export class PlaybackController {
 
   public dispose() {
     this.pause();
+    this.stopAllExternalAudioVoices();
+    this.decodedExternalAudioCache.clear();
+    this.decodingExternalAudioIds.clear();
+    if (this.externalAudioCtx) {
+      this.externalAudioCtx.close().catch(() => {});
+      this.externalAudioCtx = null;
+    }
     this.stopLiveVarispeedAudio();
     this.clearVarispeedWavCache();
     if (this.silentUnlockWavUrl) {
