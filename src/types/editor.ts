@@ -388,6 +388,7 @@ export interface TimelineClip {
   mask: MaskConfig;
   keyframes: TransformKeyframe[];
   adjustments: ClipAdjustments;
+  effectPresets?: EffectPresetId[];
   animation: ClipAnimation;
   transitionOut?: ClipTransition; // transition from this clip to the next clip
 }

@@ -74,6 +74,7 @@ import {
   MAX_KEYFRAME_ZOOM,
   MIN_TIMELINE_PX_PER_SEC,
   assignTimelineLanes,
+  bakeAdjustmentLayerIntoClips,
   clampTimelinePxPerSec,
   collectTimelineSnapTargets,
   computeClipAnimationPose,
@@ -94,6 +95,7 @@ import {
   extractKeyframePoseSnapshot,
   findActiveTransitionAtTime,
   findClipAtTime,
+  findClipsAffectedByAdjustmentLayer,
   clampSafeSourceSeekTime,
   getClipDuration,
   getEffectiveAdjustmentsAtTime,
@@ -2569,5 +2571,142 @@ describe('Multi-Clip Selection & Block Movement (v1.14.0)', () => {
     expect(shiftedLeft.project.textClips[0].timelineStart).toBeCloseTo(2.6, 3);
     // Unselected clip adj_static MUST stay untouched!
     expect(shiftedLeft.project.adjustmentClips[1].timelineStart).toBe(6.0);
+  });
+});
+
+describe('Bake Adjustment / Effect Layer into Overlapped Clips (v1.15.0)', () => {
+  const makeTestProject = (): Project => {
+    const c1 = makeClip('c1', 3);
+    c1.timelineStart = 0;
+    c1.adjustments.brightness = 5;
+    c1.adjustments.contrast = 10;
+    const c2 = makeClip('c2', 3);
+    c2.timelineStart = 3;
+    const c3 = makeClip('c3', 3);
+    c3.timelineStart = 6;
+
+    const targetAdj = createDefaultAdjustments();
+    targetAdj.brightness = 15;
+    targetAdj.saturation = 22;
+    targetAdj.temp = -12;
+    const targetMask = {
+      ...createDefaultMask('adjustment'),
+      type: 'radial' as const,
+      feather: 42,
+    };
+
+    const siblingAdj = createDefaultAdjustments();
+    siblingAdj.vignette = -10;
+
+    return {
+      id: 'proj_bake',
+      name: 'Bake Test',
+      createdAt: 0,
+      updatedAt: 0,
+      aspectRatio: '16:9',
+      canvasBackground: createDefaultCanvasBackground(),
+      clips: [c1, c2, c3],
+      overlayClips: [],
+      adjustmentClips: [
+        {
+          id: 'adj_target',
+          name: 'Brilho Cinema',
+          timelineStart: 1.5,
+          duration: 4.5, // overlaps c1 [1.5..3.0] and c2 [3.0..6.0], stops cleanly at c2/c3 edge
+          adjustments: targetAdj,
+          effectPreset: 'cinema-glow',
+          mask: targetMask,
+        },
+        {
+          id: 'adj_sibling',
+          name: 'Vinheta Outra',
+          timelineStart: 6.5,
+          duration: 2.0,
+          adjustments: siblingAdj,
+          effectPreset: 'noir-grain',
+          mask: createDefaultMask('adjustment'),
+        },
+      ],
+      audioClips: [],
+      textClips: [],
+      globalAdjustments: createDefaultAdjustments(),
+      globalMask: createDefaultMask('adjustment'),
+      hasGlobalAdjustmentLayer: false,
+      globalMuted: false,
+      exportSettings: { resolution: '1080p', fps: 60, bitratePreset: 'high', customBitrateMbps: 32 },
+    };
+  };
+
+  it('finds only strictly overlapped clips (>20ms) and ignores boundary-touching clips', () => {
+    const proj = makeTestProject();
+    const affected = findClipsAffectedByAdjustmentLayer(proj.clips, proj.adjustmentClips[0]);
+    expect(affected.map((c) => c.id)).toEqual(['c1', 'c2']);
+    expect(affected.map((c) => c.id)).not.toContain('c3');
+
+    const empty = findClipsAffectedByAdjustmentLayer(proj.clips, {
+      ...proj.adjustmentClips[0],
+      timelineStart: 15,
+      duration: 2,
+    });
+    expect(empty).toEqual([]);
+  });
+
+  it('bakes adjustments, effectPreset, and selective mask into clips, removes only that layer, and preserves look after moving clips', () => {
+    const proj = makeTestProject();
+    const res = bakeAdjustmentLayerIntoClips(proj, 'adj_target');
+    expect(res).not.toBeNull();
+    expect(res!.affectedClipIds).toEqual(['c1', 'c2']);
+
+    // ONLY adj_target is removed; adj_sibling remains intact
+    expect(res!.updatedProject.adjustmentClips.map((a) => a.id)).toEqual(['adj_sibling']);
+
+    const [b1, b2, b3] = res!.updatedProject.clips;
+    // Merged color adjustments (c1 pre-existing brightness=5 + layer brightness=15 => 20)
+    expect(b1.adjustments.brightness).toBe(20);
+    expect(b1.adjustments.contrast).toBe(10);
+    expect(b1.adjustments.saturation).toBe(22);
+    expect(b1.adjustments.temp).toBe(-12);
+    expect(b1.effectPresets).toEqual(['cinema-glow']);
+    expect(b1.mask.type).toBe('radial');
+    expect(b1.mask.feather).toBe(42);
+
+    expect(b2.adjustments.brightness).toBe(15);
+    expect(b2.adjustments.saturation).toBe(22);
+    expect(b2.effectPresets).toEqual(['cinema-glow']);
+
+    // c3 was NOT overlapped and must remain untouched
+    expect(b3.adjustments.brightness).toBe(0);
+    expect(b3.effectPresets || []).toEqual([]);
+
+    // Reorder b1 to the very end (free movement) and verify getEffectiveAdjustmentsAtTime still preserves everything!
+    const movedClips = reorderVideoClips(res!.updatedProject.clips, 0, 2);
+    const movedProj = { ...res!.updatedProject, clips: movedClips };
+    const movedB1 = movedProj.clips[2];
+    expect(movedB1.id).toBe('c1');
+    // Put outside sibling layer [6.0..6.5) -> c1 starts at 6.0 after c2(3s)+c3(3s)
+    const eff = getEffectiveAdjustmentsAtTime(movedB1, movedProj, 6.2);
+    expect(eff.adjustments.brightness).toBe(20);
+    expect(eff.adjustments.temp).toBe(-12);
+    expect(eff.effectPreset).toBe('cinema-glow');
+    expect(eff.effectPresets).toEqual(['cinema-glow']);
+    expect(eff.mask.type).toBe('radial');
+
+    // Splitting a baked clip preserves its baked effectPresets & adjustments on both halves
+    const splitRes = splitClipAtPlayhead(movedProj.clips, 'c1', 7.2, () => 'c1_right');
+    expect(splitRes).not.toBeNull();
+    const splitLeft = splitRes!.clips.find((c) => c.id === 'c1')!;
+    const splitRight = splitRes!.clips.find((c) => c.id === 'c1_right')!;
+    expect(splitLeft.effectPresets).toEqual(['cinema-glow']);
+    expect(splitRight.effectPresets).toEqual(['cinema-glow']);
+    expect(splitRight.adjustments.brightness).toBe(20);
+
+    // Returns null safely if layer overlaps no clips
+    const noHitProj: Project = {
+      ...proj,
+      adjustmentClips: [
+        { ...proj.adjustmentClips[0], id: 'adj_far', timelineStart: 25, duration: 2 },
+      ],
+    };
+    expect(bakeAdjustmentLayerIntoClips(noHitProj, 'adj_far')).toBeNull();
   });
 });

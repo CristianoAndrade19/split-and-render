@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   Activity,
+  ArrowDownToLine,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -23,6 +24,7 @@ import type { BeatSensitivity } from '../../engine/audio/beatDetector';
 import {
   createDefaultAudioDucking,
   evaluateVolumeKeyframes,
+  findClipsAffectedByAdjustmentLayer,
   getAudioClipDuration,
 } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
@@ -73,6 +75,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
+  const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
   const selectLayer = useEditorStore((s) => s.selectLayer);
   const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
   const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
@@ -671,79 +674,103 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
           })}
         </div>
 
-        {activeLayer && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                data-testid="align-adj-clip-btn"
-                onClick={() =>
-                  alignLayerToClipAtTime('adjustment', activeLayer.id, playback.getTime())
-                }
-                style={{
-                  ...subBtnStyle,
-                  background: 'rgba(0, 229, 223, 0.14)',
-                  borderColor: 'rgba(0, 229, 223, 0.4)',
-                  color: '#00E5DF',
-                }}
-              >
-                Alinhar ao clipe
-              </button>
-              <button
-                type="button"
-                data-testid="align-adj-playhead-btn"
-                onClick={() =>
-                  snapLayerEdgeToTime('adjustment', activeLayer.id, playback.getTime())
-                }
-                style={subBtnStyle}
-              >
-                Encaixar na linha
-              </button>
+        {activeLayer && (() => {
+          const affectedClipCount = findClipsAffectedByAdjustmentLayer(
+            project.clips,
+            activeLayer,
+          ).length;
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  data-testid="align-adj-clip-btn"
+                  onClick={() =>
+                    alignLayerToClipAtTime('adjustment', activeLayer.id, playback.getTime())
+                  }
+                  style={{
+                    ...subBtnStyle,
+                    background: 'rgba(0, 229, 223, 0.14)',
+                    borderColor: 'rgba(0, 229, 223, 0.4)',
+                    color: '#00E5DF',
+                  }}
+                >
+                  Alinhar ao clipe
+                </button>
+                <button
+                  type="button"
+                  data-testid="align-adj-playhead-btn"
+                  onClick={() =>
+                    snapLayerEdgeToTime('adjustment', activeLayer.id, playback.getTime())
+                  }
+                  style={subBtnStyle}
+                >
+                  Encaixar na linha
+                </button>
+                <button
+                  type="button"
+                  data-testid="effects-bake-layer-btn"
+                  onClick={() => bakeAdjustmentLayerToClips(activeLayer.id)}
+                  style={{
+                    ...subBtnStyle,
+                    background:
+                      affectedClipCount > 0 ? 'rgba(168, 85, 247, 0.22)' : '#1c1c21',
+                    borderColor:
+                      affectedClipCount > 0
+                        ? 'rgba(168, 85, 247, 0.65)'
+                        : 'rgba(255,255,255,0.12)',
+                    color: affectedClipCount > 0 ? '#e9d5ff' : '#9ca3af',
+                  }}
+                  title="Incorporar efeito e ajustes desta camada diretamente nos clipes afetados"
+                >
+                  <ArrowDownToLine size={13} /> Incorporar ({affectedClipCount})
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer('adjust', 'layer')}
+                  style={{
+                    ...subBtnStyle,
+                    background: 'rgba(0, 229, 223, 0.16)',
+                    borderColor: 'rgba(0, 229, 223, 0.5)',
+                    color: '#00E5DF',
+                  }}
+                >
+                  <SlidersHorizontal size={13} /> Ajustar Cor
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer('mask', 'layer')}
+                  style={{
+                    ...subBtnStyle,
+                    background: 'rgba(244, 63, 94, 0.14)',
+                    borderColor: 'rgba(244, 63, 94, 0.45)',
+                    color: '#fda4af',
+                  }}
+                >
+                  <Disc3 size={13} /> Máscara
+                </button>
+                <button
+                  type="button"
+                  data-testid="drawer-copy-adj-btn"
+                  onClick={() => copySelectedLayer()}
+                  style={{ ...subBtnStyle, flex: '0 0 auto' }}
+                  title="Copiar camada de efeito/ajuste"
+                >
+                  <Copy size={13} /> Copiar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteAdjustmentClip(activeLayer.id)}
+                  style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                onClick={() => setActiveDrawer('adjust', 'layer')}
-                style={{
-                  ...subBtnStyle,
-                  background: 'rgba(0, 229, 223, 0.16)',
-                  borderColor: 'rgba(0, 229, 223, 0.5)',
-                  color: '#00E5DF',
-                }}
-              >
-                <SlidersHorizontal size={13} /> Ajustar Cor
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveDrawer('mask', 'layer')}
-                style={{
-                  ...subBtnStyle,
-                  background: 'rgba(244, 63, 94, 0.14)',
-                  borderColor: 'rgba(244, 63, 94, 0.45)',
-                  color: '#fda4af',
-                }}
-              >
-                <Disc3 size={13} /> Máscara
-              </button>
-              <button
-                type="button"
-                data-testid="drawer-copy-adj-btn"
-                onClick={() => copySelectedLayer()}
-                style={{ ...subBtnStyle, flex: '0 0 auto' }}
-                title="Copiar camada de efeito/ajuste"
-              >
-                <Copy size={13} /> Copiar
-              </button>
-              <button
-                type="button"
-                onClick={() => deleteAdjustmentClip(activeLayer.id)}
-                style={{ ...subBtnStyle, flex: '0 0 auto', color: '#ff453a', borderColor: 'rgba(255,69,58,0.35)' }}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     );
   }

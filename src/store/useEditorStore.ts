@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  EFFECT_PRESET_LABELS,
   cloneAdjustments,
   createDefaultAdjustments,
 } from '../constants/adjustments';
@@ -12,6 +13,7 @@ import {
 import { createDefaultSpeedRamp } from '../engine/math/speedRamp';
 import {
   MAX_KEYFRAME_ZOOM,
+  bakeAdjustmentLayerIntoClips,
   clampTimelinePxPerSec,
   computeFreeLayerBlockBounds,
   createDefaultAudioDucking,
@@ -325,6 +327,10 @@ interface EditorState {
     commit?: boolean,
   ) => void;
   deleteAdjustmentClip: (id: string) => void;
+  bakeAdjustmentLayerToClips: (
+    layerId: string,
+  ) => { affectedCount: number; firstClipId: string | null };
+  removeClipEffectPreset: (clipId: string, preset: EffectPresetId) => void;
 
   // Audio Layer clips
   updateAudioClip: (id: string, patch: Partial<Omit<AudioTrackClip, 'id'>>, commit?: boolean) => void;
@@ -2751,17 +2757,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const total = Math.max(3, getTotalProjectDuration(project));
       const start = Math.max(0, Math.min(Math.max(0, total - 0.5), Number(timeSec.toFixed(2))));
       const duration = Number(Math.min(3.0, Math.max(1.0, total - start)).toFixed(2));
-      const labelMap: Record<EffectPresetId, string> = {
-        none: 'Ajuste de Cor',
-        'cinema-glow': 'Brilho Cinema',
-        'retro-vhs': 'VHS Retrô',
-        'rgb-glitch': 'Glitch RGB',
-        'blur-dream': 'Sonho Blur',
-        'noir-grain': 'Noir Filme',
-      };
       const newLayer: AdjustmentLayerClip = {
         id: makeId('adj'),
-        name: labelMap[effectPreset] || 'Efeito',
+        name: EFFECT_PRESET_LABELS[effectPreset] || 'Efeito',
         timelineStart: start,
         duration,
         adjustments: createDefaultAdjustments(),
@@ -2861,6 +2859,62 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeDrawer: state.selectedLayer?.id === id ? null : state.activeDrawer,
       });
       scheduleAutoSave(updated, set);
+    },
+
+    bakeAdjustmentLayerToClips: (layerId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return { affectedCount: 0, firstClipId: null };
+
+      const res = bakeAdjustmentLayerIntoClips(project, layerId);
+      if (!res) {
+        state.showToast('Nenhum clipe sob esta camada de efeito');
+        return { affectedCount: 0, firstClipId: null };
+      }
+
+      const firstClipId = res.affectedClipIds[0] ?? null;
+      const keepClipDrawer =
+        state.activeDrawer === 'adjust' ||
+        state.activeDrawer === 'filters' ||
+        state.activeDrawer === 'mask';
+      const nextDrawer = keepClipDrawer && firstClipId ? state.activeDrawer : null;
+      const nextMulti = state.multiSelectedLayers.filter(
+        (item) => !(item.kind === 'adjustment' && item.id === layerId),
+      );
+
+      set({
+        ...replaceActiveProject(state, res.updatedProject, project),
+        selectedClipId: firstClipId,
+        selectedLayer: firstClipId ? { kind: 'video', id: firstClipId } : null,
+        adjustTarget: firstClipId ? 'clip' : 'global',
+        maskTarget: firstClipId ? 'clip' : 'global',
+        activeDrawer: nextDrawer,
+        multiSelectedLayers: nextMulti,
+      });
+      scheduleAutoSave(res.updatedProject, set);
+      state.showToast(
+        res.affectedClipIds.length === 1
+          ? 'Efeito incorporado em 1 clipe'
+          : `Efeito incorporado em ${res.affectedClipIds.length} clipes`,
+      );
+      return { affectedCount: res.affectedClipIds.length, firstClipId };
+    },
+
+    removeClipEffectPreset: (clipId, preset) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) =>
+          c.id === clipId
+            ? { ...c, effectPresets: (c.effectPresets || []).filter((p) => p !== preset) }
+            : c,
+        ),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast('Efeito removido do clipe');
     },
 
     // ---- Audio Layer Clips ----
@@ -3439,6 +3493,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const project = getActiveProject(state);
       if (!project) return;
       let sourceAdj: ClipAdjustments | undefined;
+      let sourceClipPresets: EffectPresetId[] | null = null;
       if (state.adjustTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
         sourceAdj = (project.overlayClips || []).find(
           (ov) => ov.id === state.selectedLayer?.id,
@@ -3448,7 +3503,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
           (l) => l.id === state.selectedLayer?.id,
         )?.adjustments;
       } else if (state.adjustTarget === 'clip' && state.selectedClipId) {
-        sourceAdj = project.clips.find((c) => c.id === state.selectedClipId)?.adjustments;
+        const srcClip = project.clips.find((c) => c.id === state.selectedClipId);
+        sourceAdj = srcClip?.adjustments;
+        if (srcClip) {
+          sourceClipPresets = [...(srcClip.effectPresets || [])];
+        }
       } else {
         sourceAdj = project.globalAdjustments;
       }
@@ -3456,7 +3515,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
       const updated: Project = {
         ...project,
-        clips: project.clips.map((c) => ({ ...c, adjustments: cloneAdjustments(sourceAdj!) })),
+        clips: project.clips.map((c) => ({
+          ...c,
+          adjustments: cloneAdjustments(sourceAdj!),
+          ...(sourceClipPresets !== null ? { effectPresets: [...sourceClipPresets] } : {}),
+        })),
         globalAdjustments: createDefaultAdjustments(),
         hasGlobalAdjustmentLayer: false,
       };
@@ -3516,7 +3579,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         updated = {
           ...project,
           clips: project.clips.map((c) =>
-            c.id === state.selectedClipId ? { ...c, adjustments: def } : c,
+            c.id === state.selectedClipId ? { ...c, adjustments: def, effectPresets: [] } : c,
           ),
         };
       } else {

@@ -199,6 +199,13 @@ export function normalizeClip(
       outDuration: 0.5,
     },
     ...clip,
+    effectPresets: Array.isArray(clip.effectPresets)
+      ? Array.from(
+          new Set(
+            clip.effectPresets.filter((p): p is EffectPresetId => Boolean(p) && p !== 'none'),
+          ),
+        )
+      : [],
     frameInterpolation: normalizeFrameInterpolationMode(clip.frameInterpolation),
     speedRamp: clip.speedRamp
       ? { ...createDefaultSpeedRamp(), ...clip.speedRamp }
@@ -1246,6 +1253,7 @@ export function splitClipAtPlayhead(
     speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
     keyframes: leftKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
+    effectPresets: [...(target.effectPresets || [])],
     transitionOut: undefined,
     animation: {
       inType: target.animation.inType,
@@ -1265,6 +1273,7 @@ export function splitClipAtPlayhead(
     speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
     keyframes: rightKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
+    effectPresets: [...(target.effectPresets || [])],
     animation: {
       inType: 'none',
       inDuration: 0.5,
@@ -1980,6 +1989,12 @@ export function getEffectiveAdjustmentsAtTime(
   );
   let effectPreset: EffectPresetId = 'none';
   const effectPresets: EffectPresetId[] = [];
+  for (const preset of clip.effectPresets || []) {
+    if (preset && preset !== 'none' && !effectPresets.includes(preset)) {
+      effectPreset = preset;
+      effectPresets.push(preset);
+    }
+  }
   let activeMask: MaskConfig =
     clip.mask && clip.mask.type !== 'none'
       ? clip.mask
@@ -2007,6 +2022,73 @@ export function getEffectiveAdjustmentsAtTime(
   }
 
   return { adjustments: combined, effectPreset, effectPresets, mask: activeMask };
+}
+
+/**
+ * Returns every main-track clip strictly overlapped by `layer` (> `minOverlapSec`).
+ */
+export function findClipsAffectedByAdjustmentLayer(
+  clips: TimelineClip[],
+  layer: AdjustmentLayerClip,
+  minOverlapSec = 0.02,
+): TimelineClip[] {
+  const layerStart = layer.timelineStart;
+  const layerEnd = layer.timelineStart + Math.max(0, layer.duration);
+  if (layerEnd - layerStart <= minOverlapSec) return [];
+  return clips.filter((clip) => {
+    const clipStart = clip.timelineStart;
+    const clipEnd = clipStart + getClipDuration(clip);
+    return Math.min(clipEnd, layerEnd) - Math.max(clipStart, layerStart) > minOverlapSec;
+  });
+}
+
+/**
+ * Bakes a specific Adjustment / Effect Layer (`layerId`) directly into each overlapped main-track
+ * clip (merging color adjustments, preserving visual effect presets and selective mask), and removes
+ * ONLY that layer from `project.adjustmentClips` so affected clips keep the exact look anywhere.
+ */
+export function bakeAdjustmentLayerIntoClips(
+  project: Project,
+  layerId: string,
+  minOverlapSec = 0.02,
+): { updatedProject: Project; affectedClipIds: string[] } | null {
+  const layers = project.adjustmentClips || [];
+  const layer = layers.find((a) => a.id === layerId);
+  if (!layer) return null;
+
+  const affected = findClipsAffectedByAdjustmentLayer(project.clips, layer, minOverlapSec);
+  if (affected.length === 0) return null;
+
+  const affectedIds = new Set(affected.map((c) => c.id));
+  const hasLayerPreset = Boolean(layer.effectPreset && layer.effectPreset !== 'none');
+  const hasLayerMask = Boolean(layer.mask && layer.mask.type !== 'none');
+
+  const updatedClips = project.clips.map((clip) => {
+    if (!affectedIds.has(clip.id)) return clip;
+    const existingPresets = (clip.effectPresets || []).filter(
+      (p): p is EffectPresetId => Boolean(p) && p !== 'none',
+    );
+    const nextPresets =
+      hasLayerPreset && !existingPresets.includes(layer.effectPreset)
+        ? [...existingPresets, layer.effectPreset]
+        : [...existingPresets];
+
+    return {
+      ...clip,
+      adjustments: mergeAdjustments(clip.adjustments, layer.adjustments, true),
+      effectPresets: nextPresets,
+      mask: hasLayerMask ? structuredClone(layer.mask) : clip.mask,
+    };
+  });
+
+  return {
+    updatedProject: {
+      ...project,
+      clips: updatedClips,
+      adjustmentClips: layers.filter((a) => a.id !== layerId),
+    },
+    affectedClipIds: affected.map((c) => c.id),
+  };
 }
 
 export function getActiveOverlaysAtTime(

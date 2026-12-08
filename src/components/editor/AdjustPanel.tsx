@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
   Activity,
   Aperture,
+  ArrowDownToLine,
   Check,
   CircleDot,
   Contrast,
@@ -20,14 +21,17 @@ import {
   Wand2,
   Waves,
   Wind,
+  X,
 } from 'lucide-react';
 import {
   ADJUST_TOOLS,
+  EFFECT_PRESET_LABELS,
   HSL_CHANNELS,
   LOOK_PRESETS,
   createDefaultAdjustments,
   isAdjustmentModified,
 } from '../../constants/adjustments';
+import { findClipsAffectedByAdjustmentLayer } from '../../engine/math/timelineOps';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type {
   AdjustToolKey,
@@ -73,6 +77,8 @@ export const AdjustPanel: React.FC = () => {
   const updateAdjustments = useEditorStore((s) => s.updateAdjustments);
   const applyClipAdjustmentsToAll = useEditorStore((s) => s.applyClipAdjustmentsToAll);
   const resetActiveAdjustments = useEditorStore((s) => s.resetActiveAdjustments);
+  const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
+  const removeClipEffectPreset = useEditorStore((s) => s.removeClipEffectPreset);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const [hslChannel, setHslChannel] = useState<HslChannelKey>('red');
@@ -204,6 +210,38 @@ export const AdjustPanel: React.FC = () => {
               <span>Match Ajuste</span>
             </button>
           )}
+
+          {adjustTarget === 'layer' && selectedAdjLayer && (() => {
+            const affectedCount = findClipsAffectedByAdjustmentLayer(
+              project.clips,
+              selectedAdjLayer,
+            ).length;
+            return (
+              <button
+                type="button"
+                data-testid="bake-layer-to-clips-btn"
+                onClick={() => bakeAdjustmentLayerToClips(selectedAdjLayer.id)}
+                style={{
+                  ...topActionBtnStyle,
+                  background:
+                    affectedCount > 0 ? 'rgba(168, 85, 247, 0.22)' : '#1c1c21',
+                  borderColor:
+                    affectedCount > 0
+                      ? 'rgba(168, 85, 247, 0.7)'
+                      : 'rgba(255,255,255,0.12)',
+                  color: affectedCount > 0 ? '#e9d5ff' : '#9ca3af',
+                  fontWeight: 600,
+                }}
+                title="Incorporar ajustes e efeito desta camada diretamente nos clipes afetados"
+              >
+                <ArrowDownToLine
+                  size={13}
+                  color={affectedCount > 0 ? '#c084fc' : '#9ca3af'}
+                />
+                <span>Incorporar ({affectedCount})</span>
+              </button>
+            );
+          })()}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
@@ -238,6 +276,68 @@ export const AdjustPanel: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Baked Effect Presets Strip (when editing a clip with incorporated effects) */}
+      {adjustTarget === 'clip' &&
+        selectedClip &&
+        selectedClip.effectPresets &&
+        selectedClip.effectPresets.length > 0 && (
+          <div
+            data-testid="clip-baked-effects-row"
+            className="no-scrollbar"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              overflowX: 'auto',
+              paddingBottom: 2,
+            }}
+          >
+            <span style={{ fontSize: 10, fontWeight: 700, color: '#a855f7', flexShrink: 0 }}>
+              Efeitos no clipe:
+            </span>
+            {selectedClip.effectPresets.map((preset) => (
+              <span
+                key={preset}
+                data-testid={`clip-baked-effect-${preset}`}
+                style={{
+                  flexShrink: 0,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '3px 8px',
+                  borderRadius: 999,
+                  background: 'rgba(168, 85, 247, 0.2)',
+                  border: '1px solid rgba(168, 85, 247, 0.55)',
+                  color: '#f3e8ff',
+                  fontSize: 10,
+                  fontWeight: 600,
+                }}
+              >
+                <Sparkles size={10} color="#c084fc" />
+                <span>{EFFECT_PRESET_LABELS[preset] || preset}</span>
+                <button
+                  type="button"
+                  data-testid={`remove-clip-effect-${preset}`}
+                  onClick={() => removeClipEffectPreset(selectedClip.id, preset)}
+                  aria-label={`Remover efeito ${EFFECT_PRESET_LABELS[preset] || preset}`}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    marginLeft: 2,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    color: '#d8b4fe',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
 
       {/* Mode: Filters / Looks OR Fine Adjustments */}
       {activeDrawer === 'filters' ? (

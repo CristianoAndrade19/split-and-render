@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  ArrowDownToLine,
   Check,
   Circle,
   Columns2,
@@ -38,6 +39,7 @@ export const MaskPanel: React.FC = () => {
   const setShowMaskOverlay = useEditorStore((s) => s.setShowMaskOverlay);
   const updateActiveMask = useEditorStore((s) => s.updateActiveMask);
   const resetActiveMask = useEditorStore((s) => s.resetActiveMask);
+  const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
@@ -123,14 +125,40 @@ export const MaskPanel: React.FC = () => {
           )}
         </div>
 
-        <button
-          type="button"
-          className="cc-icon-btn"
-          onClick={() => setActiveDrawer(null)}
-          aria-label="Concluir máscara"
-        >
-          <Check size={20} color="#00E5DF" strokeWidth={2.7} />
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {maskTarget === 'layer' && hasSelectedAdjLayer && selectedLayer?.kind === 'adjustment' && (
+            <button
+              type="button"
+              data-testid="mask-bake-layer-btn"
+              onClick={() => bakeAdjustmentLayerToClips(selectedLayer.id)}
+              style={{
+                background: 'rgba(168, 85, 247, 0.22)',
+                border: '1px solid rgba(168, 85, 247, 0.65)',
+                borderRadius: 999,
+                padding: '4px 9px',
+                color: '#e9d5ff',
+                fontSize: 10,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                cursor: 'pointer',
+              }}
+              title="Incorporar esta máscara, cor e efeito nos clipes afetados"
+            >
+              <ArrowDownToLine size={11} color="#c084fc" />
+              <span>Incorporar</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="cc-icon-btn"
+            onClick={() => setActiveDrawer(null)}
+            aria-label="Concluir máscara"
+          >
+            <Check size={20} color="#00E5DF" strokeWidth={2.7} />
+          </button>
+        </div>
       </div>
 
       {/* Mode Switch: Lightroom Selective Adjustment vs Cutout */}

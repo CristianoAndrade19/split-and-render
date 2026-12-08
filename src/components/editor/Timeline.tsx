@@ -1748,6 +1748,16 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                           {clip.frameInterpolation === 'optical-flow' ? 'FO' : 'MS'}
                         </span>
                       )}
+                      {clip.effectPresets && clip.effectPresets.length > 0 && (
+                        <span
+                          data-testid={`clip-fx-badge-${clip.id}`}
+                          style={{ color: '#c084fc', fontWeight: 800 }}
+                        >
+                          {clip.effectPresets.length > 1
+                            ? `FX×${clip.effectPresets.length}`
+                            : 'FX'}
+                        </span>
+                      )}
                       {clip.mask?.type && clip.mask.type !== 'none' && (
                         <span
                           style={{

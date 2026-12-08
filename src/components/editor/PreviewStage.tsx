@@ -286,7 +286,9 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
       (project.adjustmentClips || []).length > 0 ||
       (project.overlayClips || []).some((ov) => ov.adjustments && hasAnyAdjustment(ov.adjustments)) ||
       (selectedClip ? hasAnyAdjustment(selectedClip.adjustments) : false) ||
-      project.clips.some((c) => hasAnyAdjustment(c.adjustments)));
+      project.clips.some(
+        (c) => hasAnyAdjustment(c.adjustments) || (c.effectPresets?.length ?? 0) > 0,
+      ));
 
   const startCompare = () => {
     setComparing(true);

@@ -5,6 +5,7 @@ import type {
   ClipAdjustments,
   ColorWheelKey,
   CurvesValues,
+  EffectPresetId,
   HslChannelKey,
   HslChannelValues,
   ScalarAdjustmentKey,
@@ -336,3 +337,12 @@ export const ANIMATION_OUT_OPTIONS: { id: AnimationOutType; label: string; tag?:
   { id: 'flash-black', label: 'Flash Preto' },
   { id: 'flash-white', label: 'Flash Branco' },
 ];
+
+export const EFFECT_PRESET_LABELS: Record<EffectPresetId, string> = {
+  none: 'Ajuste de Cor',
+  'cinema-glow': 'Brilho Cinema',
+  'retro-vhs': 'VHS Retrô',
+  'rgb-glitch': 'Glitch RGB',
+  'blur-dream': 'Sonho Blur',
+  'noir-grain': 'Noir Filme',
+};

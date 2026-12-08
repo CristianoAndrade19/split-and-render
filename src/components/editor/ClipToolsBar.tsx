@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -69,6 +70,7 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
 
   const deleteOverlayClip = useEditorStore((s) => s.deleteOverlayClip);
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
+  const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
   const splitSelectedAudioAtTime = useEditorStore((s) => s.splitSelectedAudioAtTime);
   const deleteAudioClip = useEditorStore((s) => s.deleteAudioClip);
@@ -447,6 +449,16 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           <button type="button" onClick={() => setActiveDrawer('effects')} style={toolBtnStyle}>
             <Sparkles size={19} color="#a855f7" />
             <span style={{ fontSize: 10, color: '#d1d5db' }}>Efeito</span>
+          </button>
+          <button
+            type="button"
+            data-testid="tool-bake-layer"
+            onClick={() => bakeAdjustmentLayerToClips(selectedLayer.id)}
+            style={toolBtnStyle}
+            title="Incorporar efeito e ajustes desta camada diretamente nos clipes afetados"
+          >
+            <ArrowDownToLine size={19} color="#c084fc" />
+            <span style={{ fontSize: 10, color: '#e9d5ff', fontWeight: 600 }}>Incorporar</span>
           </button>
           <button
             type="button"
