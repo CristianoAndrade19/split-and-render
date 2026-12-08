@@ -22,11 +22,13 @@ import {
   createDefaultMask,
   deleteClipWithJunction,
   findClipAtTime,
+  findClipsAffectedByAdjustmentLayer,
   getAudioClipDuration,
   getClipDuration,
   getMissingMediaRefs,
   getOverlayClipDuration,
   getTotalProjectDuration,
+  isClipWithBakedEffects,
   matchFilesToMissingMedia,
   normalizeClip,
   normalizeProject,
@@ -331,6 +333,8 @@ interface EditorState {
     layerId: string,
   ) => { affectedCount: number; firstClipId: string | null };
   removeClipEffectPreset: (clipId: string, preset: EffectPresetId) => void;
+  toggleAdjustmentLayerIgnoreBaked: (layerId: string) => void;
+  toggleClipBakedEffectsFlag: (clipId: string) => void;
 
   // Audio Layer clips
   updateAudioClip: (id: string, patch: Partial<Omit<AudioTrackClip, 'id'>>, commit?: boolean) => void;
@@ -2765,6 +2769,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         adjustments: createDefaultAdjustments(),
         effectPreset,
         mask: createDefaultMask('adjustment'),
+        ignoreBakedClips: false,
       };
       const updated: Project = {
         ...project,
@@ -2868,7 +2873,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
       const res = bakeAdjustmentLayerIntoClips(project, layerId);
       if (!res) {
-        state.showToast('Nenhum clipe sob esta camada de efeito');
+        const layer = (project.adjustmentClips || []).find((a) => a.id === layerId);
+        const rawAffectedCount = layer
+          ? findClipsAffectedByAdjustmentLayer(project.clips, layer, 0.02, false).length
+          : 0;
+        state.showToast(
+          layer?.ignoreBakedClips && rawAffectedCount > 0
+            ? 'Todos os clipes sob esta camada já têm efeitos incorporados'
+            : 'Nenhum clipe sob esta camada de efeito',
+        );
         return { affectedCount: 0, firstClipId: null };
       }
 
@@ -2915,6 +2928,50 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set(replaceActiveProject(state, updated, project));
       scheduleAutoSave(updated, set);
       state.showToast('Efeito removido do clipe');
+    },
+
+    toggleAdjustmentLayerIgnoreBaked: (layerId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      let nextVal = false;
+      const updated: Project = {
+        ...project,
+        adjustmentClips: (project.adjustmentClips || []).map((a) => {
+          if (a.id !== layerId) return a;
+          nextVal = !a.ignoreBakedClips;
+          return { ...a, ignoreBakedClips: nextVal };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        nextVal
+          ? 'Camada ignorará clipes já incorporados'
+          : 'Camada voltará a afetar todos os clipes',
+      );
+    },
+
+    toggleClipBakedEffectsFlag: (clipId) => {
+      const state = get();
+      const project = getActiveProject(state);
+      if (!project) return;
+      let nextVal = false;
+      const updated: Project = {
+        ...project,
+        clips: project.clips.map((c) => {
+          if (c.id !== clipId) return c;
+          nextVal = !isClipWithBakedEffects(c);
+          return { ...c, hasBakedEffects: nextVal };
+        }),
+      };
+      set(replaceActiveProject(state, updated, project));
+      scheduleAutoSave(updated, set);
+      state.showToast(
+        nextVal
+          ? 'Clipe marcado com efeitos incorporados'
+          : 'Flag de efeito incorporado removida do clipe',
+      );
     },
 
     // ---- Audio Layer Clips ----
@@ -3494,6 +3551,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (!project) return;
       let sourceAdj: ClipAdjustments | undefined;
       let sourceClipPresets: EffectPresetId[] | null = null;
+      let sourceHasBaked = false;
       if (state.adjustTarget === 'overlay' && state.selectedLayer?.kind === 'overlay') {
         sourceAdj = (project.overlayClips || []).find(
           (ov) => ov.id === state.selectedLayer?.id,
@@ -3507,6 +3565,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         sourceAdj = srcClip?.adjustments;
         if (srcClip) {
           sourceClipPresets = [...(srcClip.effectPresets || [])];
+          sourceHasBaked = isClipWithBakedEffects(srcClip);
         }
       } else {
         sourceAdj = project.globalAdjustments;
@@ -3518,7 +3577,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
         clips: project.clips.map((c) => ({
           ...c,
           adjustments: cloneAdjustments(sourceAdj!),
-          ...(sourceClipPresets !== null ? { effectPresets: [...sourceClipPresets] } : {}),
+          ...(sourceClipPresets !== null
+            ? { effectPresets: [...sourceClipPresets], hasBakedEffects: sourceHasBaked }
+            : {}),
         })),
         globalAdjustments: createDefaultAdjustments(),
         hasGlobalAdjustmentLayer: false,
@@ -3579,7 +3640,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
         updated = {
           ...project,
           clips: project.clips.map((c) =>
-            c.id === state.selectedClipId ? { ...c, adjustments: def, effectPresets: [] } : c,
+            c.id === state.selectedClipId
+              ? { ...c, adjustments: def, effectPresets: [], hasBakedEffects: false }
+              : c,
           ),
         };
       } else {

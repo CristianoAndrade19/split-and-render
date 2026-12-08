@@ -18,6 +18,7 @@ import {
   Ratio,
   Rewind,
   Scissors,
+  ShieldCheck,
   SlidersHorizontal,
   Snowflake,
   Sparkles,
@@ -71,6 +72,9 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
   const deleteOverlayClip = useEditorStore((s) => s.deleteOverlayClip);
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
+  const toggleAdjustmentLayerIgnoreBaked = useEditorStore(
+    (s) => s.toggleAdjustmentLayerIgnoreBaked,
+  );
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
   const splitSelectedAudioAtTime = useEditorStore((s) => s.splitSelectedAudioAtTime);
   const deleteAudioClip = useEditorStore((s) => s.deleteAudioClip);
@@ -424,6 +428,9 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
 
   // Contextual Bar: Selected Adjustment/Effect Layer
   if (selectedLayer?.kind === 'adjustment') {
+    const activeAdj =
+      (project.adjustmentClips || []).find((a) => a.id === selectedLayer.id) ?? null;
+    const ignoreBaked = Boolean(activeAdj?.ignoreBakedClips);
     return (
       <div style={toolbarContainerStyle}>
         <button type="button" onClick={() => selectLayer(null)} style={backBtnStyle}>
@@ -459,6 +466,25 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
           >
             <ArrowDownToLine size={19} color="#c084fc" />
             <span style={{ fontSize: 10, color: '#e9d5ff', fontWeight: 600 }}>Incorporar</span>
+          </button>
+          <button
+            type="button"
+            data-testid="tool-ignore-baked-layer"
+            aria-pressed={ignoreBaked}
+            onClick={() => toggleAdjustmentLayerIgnoreBaked(selectedLayer.id)}
+            style={toolBtnStyle}
+            title="Não afetar clipes que já possuem efeitos incorporados"
+          >
+            <ShieldCheck size={19} color={ignoreBaked ? '#fde047' : '#9ca3af'} />
+            <span
+              style={{
+                fontSize: 10,
+                color: ignoreBaked ? '#fef08a' : '#d1d5db',
+                fontWeight: ignoreBaked ? 700 : 500,
+              }}
+            >
+              Pular inc.
+            </span>
           </button>
           <button
             type="button"

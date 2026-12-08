@@ -278,6 +278,7 @@ export interface AdjustmentLayerClip {
   adjustments: ClipAdjustments;
   effectPreset: EffectPresetId;
   mask: MaskConfig;
+  ignoreBakedClips?: boolean;
 }
 
 // ---- Audio Track Clips with Beat Detection & Auto-Ducking / Volume Keyframes ----
@@ -389,6 +390,7 @@ export interface TimelineClip {
   keyframes: TransformKeyframe[];
   adjustments: ClipAdjustments;
   effectPresets?: EffectPresetId[];
+  hasBakedEffects?: boolean;
   animation: ClipAnimation;
   transitionOut?: ClipTransition; // transition from this clip to the next clip
 }

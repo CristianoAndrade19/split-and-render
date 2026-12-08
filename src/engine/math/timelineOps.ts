@@ -173,6 +173,11 @@ export function computeUniformTileShiftPx(
   return 0;
 }
 
+export function isClipWithBakedEffects(clip: TimelineClip): boolean {
+  if (typeof clip.hasBakedEffects === 'boolean') return clip.hasBakedEffects;
+  return Boolean(clip.effectPresets && clip.effectPresets.length > 0);
+}
+
 export function normalizeClip(
   clip: Partial<TimelineClip> &
     Pick<
@@ -180,6 +185,13 @@ export function normalizeClip(
       'id' | 'mediaId' | 'name' | 'sourceDuration' | 'trimStart' | 'trimEnd' | 'timelineStart'
     >,
 ): TimelineClip {
+  const normalizedPresets = Array.isArray(clip.effectPresets)
+    ? Array.from(
+        new Set(
+          clip.effectPresets.filter((p): p is EffectPresetId => Boolean(p) && p !== 'none'),
+        ),
+      )
+    : [];
   return {
     speed: 1,
     reversed: false,
@@ -199,13 +211,11 @@ export function normalizeClip(
       outDuration: 0.5,
     },
     ...clip,
-    effectPresets: Array.isArray(clip.effectPresets)
-      ? Array.from(
-          new Set(
-            clip.effectPresets.filter((p): p is EffectPresetId => Boolean(p) && p !== 'none'),
-          ),
-        )
-      : [],
+    effectPresets: normalizedPresets,
+    hasBakedEffects:
+      typeof clip.hasBakedEffects === 'boolean'
+        ? clip.hasBakedEffects
+        : normalizedPresets.length > 0,
     frameInterpolation: normalizeFrameInterpolationMode(clip.frameInterpolation),
     speedRamp: clip.speedRamp
       ? { ...createDefaultSpeedRamp(), ...clip.speedRamp }
@@ -229,6 +239,7 @@ export function normalizeAudioClip(a: AudioTrackClip): AudioTrackClip {
 export function normalizeAdjustmentClip(adj: AdjustmentLayerClip): AdjustmentLayerClip {
   return {
     ...adj,
+    ignoreBakedClips: Boolean(adj.ignoreBakedClips),
     mask: adj.mask ? { ...createDefaultMask('adjustment'), ...adj.mask } : createDefaultMask('adjustment'),
   };
 }
@@ -1254,6 +1265,7 @@ export function splitClipAtPlayhead(
     keyframes: leftKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
     effectPresets: [...(target.effectPresets || [])],
+    hasBakedEffects: isClipWithBakedEffects(target),
     transitionOut: undefined,
     animation: {
       inType: target.animation.inType,
@@ -1274,6 +1286,7 @@ export function splitClipAtPlayhead(
     keyframes: rightKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
     effectPresets: [...(target.effectPresets || [])],
+    hasBakedEffects: isClipWithBakedEffects(target),
     animation: {
       inType: 'none',
       inDuration: 0.5,
@@ -2002,8 +2015,10 @@ export function getEffectiveAdjustmentsAtTime(
         ? project.globalMask
         : createDefaultMask('adjustment');
 
+  const clipIsBaked = isClipWithBakedEffects(clip);
   const layers: AdjustmentLayerClip[] = project.adjustmentClips || [];
   for (const layer of layers) {
+    if (layer.ignoreBakedClips && clipIsBaked) continue;
     if (
       timeSec >= layer.timelineStart - 1e-4 &&
       timeSec <= layer.timelineStart + layer.duration + 1e-4
@@ -2026,16 +2041,22 @@ export function getEffectiveAdjustmentsAtTime(
 
 /**
  * Returns every main-track clip strictly overlapped by `layer` (> `minOverlapSec`).
+ * When `respectIgnoreBaked` is true and `layer.ignoreBakedClips` is enabled, clips that already
+ * carry incorporated effects are excluded.
  */
 export function findClipsAffectedByAdjustmentLayer(
   clips: TimelineClip[],
   layer: AdjustmentLayerClip,
   minOverlapSec = 0.02,
+  respectIgnoreBaked = true,
 ): TimelineClip[] {
   const layerStart = layer.timelineStart;
   const layerEnd = layer.timelineStart + Math.max(0, layer.duration);
   if (layerEnd - layerStart <= minOverlapSec) return [];
   return clips.filter((clip) => {
+    if (respectIgnoreBaked && layer.ignoreBakedClips && isClipWithBakedEffects(clip)) {
+      return false;
+    }
     const clipStart = clip.timelineStart;
     const clipEnd = clipStart + getClipDuration(clip);
     return Math.min(clipEnd, layerEnd) - Math.max(clipStart, layerStart) > minOverlapSec;
@@ -2056,7 +2077,7 @@ export function bakeAdjustmentLayerIntoClips(
   const layer = layers.find((a) => a.id === layerId);
   if (!layer) return null;
 
-  const affected = findClipsAffectedByAdjustmentLayer(project.clips, layer, minOverlapSec);
+  const affected = findClipsAffectedByAdjustmentLayer(project.clips, layer, minOverlapSec, true);
   if (affected.length === 0) return null;
 
   const affectedIds = new Set(affected.map((c) => c.id));
@@ -2077,6 +2098,7 @@ export function bakeAdjustmentLayerIntoClips(
       ...clip,
       adjustments: mergeAdjustments(clip.adjustments, layer.adjustments, true),
       effectPresets: nextPresets,
+      hasBakedEffects: true,
       mask: hasLayerMask ? structuredClone(layer.mask) : clip.mask,
     };
   });

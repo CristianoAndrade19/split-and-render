@@ -8,6 +8,7 @@ import {
   Maximize2,
   Music,
   Plus,
+  ShieldCheck,
   Snowflake,
   Sparkles,
   Type,
@@ -31,6 +32,7 @@ import {
   getOverlayClipDuration,
   getTotalProjectDuration,
   getTotalTimelineDuration,
+  isClipWithBakedEffects,
   reorderVideoClipBlock,
   reorderVideoClips,
   snapMoveSpanToTargets,
@@ -1748,7 +1750,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                           {clip.frameInterpolation === 'optical-flow' ? 'FO' : 'MS'}
                         </span>
                       )}
-                      {clip.effectPresets && clip.effectPresets.length > 0 && (
+                      {clip.effectPresets && clip.effectPresets.length > 0 ? (
                         <span
                           data-testid={`clip-fx-badge-${clip.id}`}
                           style={{ color: '#c084fc', fontWeight: 800 }}
@@ -1757,7 +1759,14 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                             ? `FX×${clip.effectPresets.length}`
                             : 'FX'}
                         </span>
-                      )}
+                      ) : isClipWithBakedEffects(clip) ? (
+                        <span
+                          data-testid={`clip-baked-badge-${clip.id}`}
+                          style={{ color: '#fde047', fontWeight: 800 }}
+                        >
+                          INC
+                        </span>
+                      ) : null}
                       {clip.mask?.type && clip.mask.type !== 'none' && (
                         <span
                           style={{
@@ -2094,9 +2103,12 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     left,
                     width,
                     background: 'rgba(139, 92, 246, 0.34)',
-                    border: '1px solid rgba(168, 85, 247, 0.7)',
+                    border: adj.ignoreBakedClips
+                      ? '1px solid rgba(250, 204, 21, 0.72)'
+                      : '1px solid rgba(168, 85, 247, 0.7)',
                     color: '#ede9fe',
                     paddingLeft: multiSelectMode || isMultiSelected ? 22 : 7,
+                    gap: 4,
                   }}
                   onPointerDown={(e) =>
                     handleFreeLayerPointerDown(e, 'adjustment', adj.id, adj.timelineStart, 'adj-move')
@@ -2109,6 +2121,14 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     <span className={`cc-multi-check ${isMultiSelected ? 'checked' : ''}`}>
                       {isMultiSelected && <Check size={9} strokeWidth={3.2} />}
                     </span>
+                  )}
+                  {adj.ignoreBakedClips && (
+                    <ShieldCheck
+                      size={10}
+                      color="#fde047"
+                      data-testid={`adj-ignore-baked-icon-${adj.id}`}
+                      style={{ flexShrink: 0 }}
+                    />
                   )}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {adj.name} ({adj.duration.toFixed(1)}s)

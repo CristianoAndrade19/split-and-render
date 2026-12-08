@@ -13,6 +13,7 @@ import {
   Music,
   Plus,
   Scissors,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -76,6 +77,9 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
   const deleteAdjustmentClip = useEditorStore((s) => s.deleteAdjustmentClip);
   const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
+  const toggleAdjustmentLayerIgnoreBaked = useEditorStore(
+    (s) => s.toggleAdjustmentLayerIgnoreBaked,
+  );
   const selectLayer = useEditorStore((s) => s.selectLayer);
   const alignLayerToClipAtTime = useEditorStore((s) => s.alignLayerToClipAtTime);
   const snapLayerEdgeToTime = useEditorStore((s) => s.snapLayerEdgeToTime);
@@ -679,9 +683,10 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             project.clips,
             activeLayer,
           ).length;
+          const ignoreBaked = Boolean(activeLayer.ignoreBakedClips);
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   data-testid="align-adj-clip-btn"
@@ -724,6 +729,24 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                   title="Incorporar efeito e ajustes desta camada diretamente nos clipes afetados"
                 >
                   <ArrowDownToLine size={13} /> Incorporar ({affectedClipCount})
+                </button>
+                <button
+                  type="button"
+                  data-testid="effects-ignore-baked-btn"
+                  aria-pressed={ignoreBaked}
+                  onClick={() => toggleAdjustmentLayerIgnoreBaked(activeLayer.id)}
+                  style={{
+                    ...subBtnStyle,
+                    background: ignoreBaked ? 'rgba(250, 204, 21, 0.2)' : '#1c1c21',
+                    borderColor: ignoreBaked
+                      ? 'rgba(250, 204, 21, 0.7)'
+                      : 'rgba(255,255,255,0.12)',
+                    color: ignoreBaked ? '#fef08a' : '#9ca3af',
+                  }}
+                  title="Não afetar clipes que já possuem efeitos incorporados"
+                >
+                  <ShieldCheck size={13} color={ignoreBaked ? '#fde047' : '#9ca3af'} />
+                  Ignorar incorporados
                 </button>
               </div>
               <div style={{ display: 'flex', gap: 6 }}>

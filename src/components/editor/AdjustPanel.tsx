@@ -13,6 +13,7 @@ import {
   Layers,
   Palette,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Sun,
   SunDim,
@@ -31,7 +32,10 @@ import {
   createDefaultAdjustments,
   isAdjustmentModified,
 } from '../../constants/adjustments';
-import { findClipsAffectedByAdjustmentLayer } from '../../engine/math/timelineOps';
+import {
+  findClipsAffectedByAdjustmentLayer,
+  isClipWithBakedEffects,
+} from '../../engine/math/timelineOps';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type {
   AdjustToolKey,
@@ -79,6 +83,10 @@ export const AdjustPanel: React.FC = () => {
   const resetActiveAdjustments = useEditorStore((s) => s.resetActiveAdjustments);
   const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
   const removeClipEffectPreset = useEditorStore((s) => s.removeClipEffectPreset);
+  const toggleAdjustmentLayerIgnoreBaked = useEditorStore(
+    (s) => s.toggleAdjustmentLayerIgnoreBaked,
+  );
+  const toggleClipBakedEffectsFlag = useEditorStore((s) => s.toggleClipBakedEffectsFlag);
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const [hslChannel, setHslChannel] = useState<HslChannelKey>('red');
@@ -216,30 +224,55 @@ export const AdjustPanel: React.FC = () => {
               project.clips,
               selectedAdjLayer,
             ).length;
+            const ignoreBaked = Boolean(selectedAdjLayer.ignoreBakedClips);
             return (
-              <button
-                type="button"
-                data-testid="bake-layer-to-clips-btn"
-                onClick={() => bakeAdjustmentLayerToClips(selectedAdjLayer.id)}
-                style={{
-                  ...topActionBtnStyle,
-                  background:
-                    affectedCount > 0 ? 'rgba(168, 85, 247, 0.22)' : '#1c1c21',
-                  borderColor:
-                    affectedCount > 0
-                      ? 'rgba(168, 85, 247, 0.7)'
+              <>
+                <button
+                  type="button"
+                  data-testid="bake-layer-to-clips-btn"
+                  onClick={() => bakeAdjustmentLayerToClips(selectedAdjLayer.id)}
+                  style={{
+                    ...topActionBtnStyle,
+                    background:
+                      affectedCount > 0 ? 'rgba(168, 85, 247, 0.22)' : '#1c1c21',
+                    borderColor:
+                      affectedCount > 0
+                        ? 'rgba(168, 85, 247, 0.7)'
+                        : 'rgba(255,255,255,0.12)',
+                    color: affectedCount > 0 ? '#e9d5ff' : '#9ca3af',
+                    fontWeight: 600,
+                  }}
+                  title="Incorporar ajustes e efeito desta camada diretamente nos clipes afetados"
+                >
+                  <ArrowDownToLine
+                    size={13}
+                    color={affectedCount > 0 ? '#c084fc' : '#9ca3af'}
+                  />
+                  <span>Incorporar ({affectedCount})</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="toggle-ignore-baked-btn"
+                  aria-pressed={ignoreBaked}
+                  onClick={() => toggleAdjustmentLayerIgnoreBaked(selectedAdjLayer.id)}
+                  style={{
+                    ...topActionBtnStyle,
+                    background: ignoreBaked ? 'rgba(250, 204, 21, 0.2)' : '#1c1c21',
+                    borderColor: ignoreBaked
+                      ? 'rgba(250, 204, 21, 0.7)'
                       : 'rgba(255,255,255,0.12)',
-                  color: affectedCount > 0 ? '#e9d5ff' : '#9ca3af',
-                  fontWeight: 600,
-                }}
-                title="Incorporar ajustes e efeito desta camada diretamente nos clipes afetados"
-              >
-                <ArrowDownToLine
-                  size={13}
-                  color={affectedCount > 0 ? '#c084fc' : '#9ca3af'}
-                />
-                <span>Incorporar ({affectedCount})</span>
-              </button>
+                    color: ignoreBaked ? '#fef08a' : '#9ca3af',
+                    fontWeight: ignoreBaked ? 600 : 500,
+                  }}
+                  title="Não afetar clipes que já possuem efeitos incorporados"
+                >
+                  <ShieldCheck
+                    size={13}
+                    color={ignoreBaked ? '#fde047' : '#9ca3af'}
+                  />
+                  <span>Ignorar incorporados</span>
+                </button>
+              </>
             );
           })()}
         </div>
@@ -277,67 +310,93 @@ export const AdjustPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Baked Effect Presets Strip (when editing a clip with incorporated effects) */}
+      {/* Baked Effect Presets Strip (when editing a clip with incorporated effects or baked flag) */}
       {adjustTarget === 'clip' &&
         selectedClip &&
-        selectedClip.effectPresets &&
-        selectedClip.effectPresets.length > 0 && (
-          <div
-            data-testid="clip-baked-effects-row"
-            className="no-scrollbar"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              overflowX: 'auto',
-              paddingBottom: 2,
-            }}
-          >
-            <span style={{ fontSize: 10, fontWeight: 700, color: '#a855f7', flexShrink: 0 }}>
-              Efeitos no clipe:
-            </span>
-            {selectedClip.effectPresets.map((preset) => (
-              <span
-                key={preset}
-                data-testid={`clip-baked-effect-${preset}`}
+        (isClipWithBakedEffects(selectedClip) ||
+          (selectedClip.effectPresets && selectedClip.effectPresets.length > 0)) && (() => {
+          const isBaked = isClipWithBakedEffects(selectedClip);
+          return (
+            <div
+              data-testid="clip-baked-effects-row"
+              className="no-scrollbar"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                overflowX: 'auto',
+                paddingBottom: 2,
+              }}
+            >
+              <button
+                type="button"
+                data-testid="toggle-clip-baked-flag-btn"
+                aria-pressed={isBaked}
+                onClick={() => toggleClipBakedEffectsFlag(selectedClip.id)}
                 style={{
                   flexShrink: 0,
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 4,
                   padding: '3px 8px',
                   borderRadius: 999,
-                  background: 'rgba(168, 85, 247, 0.2)',
-                  border: '1px solid rgba(168, 85, 247, 0.55)',
-                  color: '#f3e8ff',
+                  background: isBaked ? 'rgba(250, 204, 21, 0.18)' : '#1c1c21',
+                  border: isBaked
+                    ? '1px solid rgba(250, 204, 21, 0.65)'
+                    : '1px solid rgba(255,255,255,0.12)',
+                  color: isBaked ? '#fef08a' : '#9ca3af',
                   fontSize: 10,
-                  fontWeight: 600,
+                  fontWeight: 700,
+                  cursor: 'pointer',
                 }}
+                title="Alternar flag de efeitos já incorporados neste clipe"
               >
-                <Sparkles size={10} color="#c084fc" />
-                <span>{EFFECT_PRESET_LABELS[preset] || preset}</span>
-                <button
-                  type="button"
-                  data-testid={`remove-clip-effect-${preset}`}
-                  onClick={() => removeClipEffectPreset(selectedClip.id, preset)}
-                  aria-label={`Remover efeito ${EFFECT_PRESET_LABELS[preset] || preset}`}
+                <ShieldCheck size={10} color={isBaked ? '#fde047' : '#9ca3af'} />
+                <span>{isBaked ? 'Incorporado' : 'Marcar incorporado'}</span>
+              </button>
+              {(selectedClip.effectPresets || []).map((preset) => (
+                <span
+                  key={preset}
+                  data-testid={`clip-baked-effect-${preset}`}
                   style={{
-                    background: 'transparent',
-                    border: 'none',
-                    padding: 0,
-                    marginLeft: 2,
+                    flexShrink: 0,
                     display: 'inline-flex',
                     alignItems: 'center',
-                    color: '#d8b4fe',
-                    cursor: 'pointer',
+                    gap: 5,
+                    padding: '3px 8px',
+                    borderRadius: 999,
+                    background: 'rgba(168, 85, 247, 0.2)',
+                    border: '1px solid rgba(168, 85, 247, 0.55)',
+                    color: '#f3e8ff',
+                    fontSize: 10,
+                    fontWeight: 600,
                   }}
                 >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
+                  <Sparkles size={10} color="#c084fc" />
+                  <span>{EFFECT_PRESET_LABELS[preset] || preset}</span>
+                  <button
+                    type="button"
+                    data-testid={`remove-clip-effect-${preset}`}
+                    onClick={() => removeClipEffectPreset(selectedClip.id, preset)}
+                    aria-label={`Remover efeito ${EFFECT_PRESET_LABELS[preset] || preset}`}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      marginLeft: 2,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      color: '#d8b4fe',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          );
+        })()}
 
       {/* Mode: Filters / Looks OR Fine Adjustments */}
       {activeDrawer === 'filters' ? (

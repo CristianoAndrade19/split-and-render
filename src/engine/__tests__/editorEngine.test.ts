@@ -101,6 +101,7 @@ import {
   getEffectiveAdjustmentsAtTime,
   getMissingMediaRefs,
   getTotalTimelineDuration,
+  isClipWithBakedEffects,
   keyframePoseToViewportRect,
   matchFilesToMissingMedia,
   mergeAdjustments,
@@ -2708,5 +2709,77 @@ describe('Bake Adjustment / Effect Layer into Overlapped Clips (v1.15.0)', () =>
       ],
     };
     expect(bakeAdjustmentLayerIntoClips(noHitProj, 'adj_far')).toBeNull();
+  });
+
+  it('skips clips flagged as already baked when layer has ignoreBakedClips enabled (v1.16.0)', () => {
+    const baseProj = makeTestProject();
+    // Bake pure color layer (effectPreset: 'none') into c1 & c2 -> must flag hasBakedEffects = true
+    baseProj.adjustmentClips[0] = {
+      ...baseProj.adjustmentClips[0],
+      effectPreset: 'none',
+    };
+    const baked = bakeAdjustmentLayerIntoClips(baseProj, 'adj_target');
+    expect(baked).not.toBeNull();
+    const [b1, b2, unbakedC3] = baked!.updatedProject.clips;
+    expect(b1.hasBakedEffects).toBe(true);
+    expect(isClipWithBakedEffects(b1)).toBe(true);
+    expect(b2.hasBakedEffects).toBe(true);
+    expect(isClipWithBakedEffects(unbakedC3)).toBe(false);
+
+    // Add a full-timeline overlay effect layer with ignoreBakedClips = true
+    const fullAdj = createDefaultAdjustments();
+    fullAdj.brightness = 25;
+    fullAdj.contrast = 20;
+    const globalFxLayer = {
+      id: 'adj_global_fx',
+      name: 'Glitch Global',
+      timelineStart: 0,
+      duration: 9,
+      adjustments: fullAdj,
+      effectPreset: 'rgb-glitch' as const,
+      mask: createDefaultMask('adjustment'),
+      ignoreBakedClips: true,
+    };
+    const testProj: Project = {
+      ...baked!.updatedProject,
+      adjustmentClips: [globalFxLayer],
+    };
+
+    // Baked c1 (t=1.0) MUST skip adj_global_fx completely (no +25 brightness, no rgb-glitch)
+    const effBaked = getEffectiveAdjustmentsAtTime(b1, testProj, 1.0);
+    expect(effBaked.adjustments.brightness).toBe(20); // c1(5) + target(15) ONLY
+    expect(effBaked.adjustments.contrast).toBe(10); // c1(10) ONLY
+    expect(effBaked.effectPresets).toEqual([]);
+
+    // Non-baked c3 (t=7.0) MUST still receive adj_global_fx normally!
+    const effUnbaked = getEffectiveAdjustmentsAtTime(unbakedC3, testProj, 7.0);
+    expect(effUnbaked.adjustments.brightness).toBe(25);
+    expect(effUnbaked.adjustments.contrast).toBe(20);
+    expect(effUnbaked.effectPresets).toEqual(['rgb-glitch']);
+
+    // Turning ignoreBakedClips off makes it affect baked clips again
+    const testProjAffectAll: Project = {
+      ...testProj,
+      adjustmentClips: [{ ...globalFxLayer, ignoreBakedClips: false }],
+    };
+    const effReenabled = getEffectiveAdjustmentsAtTime(b1, testProjAffectAll, 1.0);
+    expect(effReenabled.adjustments.brightness).toBe(45); // 20 + 25
+    expect(effReenabled.effectPresets).toEqual(['rgb-glitch']);
+
+    // findClipsAffectedByAdjustmentLayer & bakeAdjustmentLayerIntoClips also skip baked clips when ignoreBakedClips = true
+    expect(findClipsAffectedByAdjustmentLayer(testProj.clips, globalFxLayer).map((c) => c.id)).toEqual([
+      'c3',
+    ]);
+    const bakedRemaining = bakeAdjustmentLayerIntoClips(testProj, 'adj_global_fx');
+    expect(bakedRemaining!.affectedClipIds).toEqual(['c3']);
+    // If all overlapped clips are already baked and ignoreBakedClips = true, bake returns null cleanly
+    const c1OnlyLayer = { ...globalFxLayer, timelineStart: 0, duration: 2.5 };
+    const projAllBakedUnder = { ...testProj, adjustmentClips: [c1OnlyLayer] };
+    expect(bakeAdjustmentLayerIntoClips(projAllBakedUnder, 'adj_global_fx')).toBeNull();
+
+    // Split preserves hasBakedEffects flag on both halves
+    const splitBaked = splitClipAtPlayhead(testProj.clips, 'c1', 1.2, () => 'c1_half2');
+    expect(splitBaked!.clips.find((c) => c.id === 'c1')?.hasBakedEffects).toBe(true);
+    expect(splitBaked!.clips.find((c) => c.id === 'c1_half2')?.hasBakedEffects).toBe(true);
   });
 });

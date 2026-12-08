@@ -9,6 +9,7 @@ import {
   FlipHorizontal,
   Minus,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Square,
   XCircle,
@@ -40,6 +41,9 @@ export const MaskPanel: React.FC = () => {
   const updateActiveMask = useEditorStore((s) => s.updateActiveMask);
   const resetActiveMask = useEditorStore((s) => s.resetActiveMask);
   const bakeAdjustmentLayerToClips = useEditorStore((s) => s.bakeAdjustmentLayerToClips);
+  const toggleAdjustmentLayerIgnoreBaked = useEditorStore(
+    (s) => s.toggleAdjustmentLayerIgnoreBaked,
+  );
   const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const beforeRef = useRef<NonNullable<typeof project> | null>(null);
@@ -51,12 +55,13 @@ export const MaskPanel: React.FC = () => {
   const hasSelectedAdjLayer = selectedLayer?.kind === 'adjustment';
 
   let currentMask: MaskConfig = project.globalMask || createDefaultMask('adjustment');
+  let activeAdjLayer = null;
   if (isOverlayTarget) {
     const ov = (project.overlayClips || []).find((o) => o.id === selectedLayer.id);
     currentMask = ov?.mask || createDefaultMask('cutout');
   } else if (maskTarget === 'layer' && hasSelectedAdjLayer) {
-    const layer = (project.adjustmentClips || []).find((l) => l.id === selectedLayer.id);
-    currentMask = layer?.mask || createDefaultMask('adjustment');
+    activeAdjLayer = (project.adjustmentClips || []).find((l) => l.id === selectedLayer.id) ?? null;
+    currentMask = activeAdjLayer?.mask || createDefaultMask('adjustment');
   } else if (maskTarget === 'clip' && selectedClipId) {
     const clip = project.clips.find((c) => c.id === selectedClipId);
     currentMask = clip?.mask || createDefaultMask('adjustment');
@@ -127,28 +132,60 @@ export const MaskPanel: React.FC = () => {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           {maskTarget === 'layer' && hasSelectedAdjLayer && selectedLayer?.kind === 'adjustment' && (
-            <button
-              type="button"
-              data-testid="mask-bake-layer-btn"
-              onClick={() => bakeAdjustmentLayerToClips(selectedLayer.id)}
-              style={{
-                background: 'rgba(168, 85, 247, 0.22)',
-                border: '1px solid rgba(168, 85, 247, 0.65)',
-                borderRadius: 999,
-                padding: '4px 9px',
-                color: '#e9d5ff',
-                fontSize: 10,
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-                cursor: 'pointer',
-              }}
-              title="Incorporar esta máscara, cor e efeito nos clipes afetados"
-            >
-              <ArrowDownToLine size={11} color="#c084fc" />
-              <span>Incorporar</span>
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid="mask-bake-layer-btn"
+                onClick={() => bakeAdjustmentLayerToClips(selectedLayer.id)}
+                style={{
+                  background: 'rgba(168, 85, 247, 0.22)',
+                  border: '1px solid rgba(168, 85, 247, 0.65)',
+                  borderRadius: 999,
+                  padding: '4px 9px',
+                  color: '#e9d5ff',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+                title="Incorporar esta máscara, cor e efeito nos clipes afetados"
+              >
+                <ArrowDownToLine size={11} color="#c084fc" />
+                <span>Incorporar</span>
+              </button>
+              <button
+                type="button"
+                data-testid="mask-ignore-baked-btn"
+                aria-pressed={Boolean(activeAdjLayer?.ignoreBakedClips)}
+                onClick={() => toggleAdjustmentLayerIgnoreBaked(selectedLayer.id)}
+                style={{
+                  background: activeAdjLayer?.ignoreBakedClips
+                    ? 'rgba(250, 204, 21, 0.2)'
+                    : '#1c1c21',
+                  border: activeAdjLayer?.ignoreBakedClips
+                    ? '1px solid rgba(250, 204, 21, 0.7)'
+                    : '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 999,
+                  padding: '4px 8px',
+                  color: activeAdjLayer?.ignoreBakedClips ? '#fef08a' : '#9ca3af',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+                title="Não afetar clipes que já possuem efeitos incorporados"
+              >
+                <ShieldCheck
+                  size={11}
+                  color={activeAdjLayer?.ignoreBakedClips ? '#fde047' : '#9ca3af'}
+                />
+                <span>Pular inc.</span>
+              </button>
+            </>
           )}
           <button
             type="button"
