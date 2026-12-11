@@ -4,6 +4,7 @@ import { createDefaultCanvasBackground } from '../../engine/math/timelineOps';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { CanvasBackgroundMode } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
+import { useProjectHistoryGesture } from '../../hooks/useProjectHistoryGesture';
 
 const SOLID_SWATCHES = [
   '#000000',
@@ -35,10 +36,9 @@ export const CanvasBackgroundPanel: React.FC = () => {
   const setActiveDrawer = useEditorStore((s) => s.setActiveDrawer);
   const updateCanvasBackground = useEditorStore((s) => s.updateCanvasBackground);
   const uploadCanvasBackgroundImage = useEditorStore((s) => s.uploadCanvasBackgroundImage);
-  const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const imgInputRef = useRef<HTMLInputElement | null>(null);
-  const beforeRef = useRef<NonNullable<typeof project> | null>(null);
+  const history = useProjectHistoryGesture(`${project?.id}:${activeDrawer}:${project?.canvasBackground.mode}`);
 
   if (!project || activeDrawer !== 'canvas') return null;
   const bg = project.canvasBackground || createDefaultCanvasBackground();
@@ -54,6 +54,13 @@ export const CanvasBackgroundPanel: React.FC = () => {
   return (
     <div
       data-testid="canvas-bg-panel"
+      onPointerDownCapture={(e) => {
+        if (e.target instanceof Element && e.target.closest('input')) return;
+        // Blur the native color field before the next slider starts its own gesture.
+        const focused = document.activeElement;
+        if (focused instanceof HTMLInputElement && e.currentTarget.contains(focused)) focused.blur();
+        history.finish();
+      }}
       style={{
         background: '#121215',
         borderTop: '1px solid rgba(255,255,255,0.08)',
@@ -129,15 +136,8 @@ export const CanvasBackgroundPanel: React.FC = () => {
           max={100}
           step={2}
           defaultValue={65}
-          onCommitStart={() => {
-            beforeRef.current = structuredClone(project);
-          }}
-          onCommitEnd={() => {
-            if (beforeRef.current) {
-              commitHistorySnapshot(beforeRef.current);
-              beforeRef.current = null;
-            }
-          }}
+          onCommitStart={history.begin}
+          onCommitEnd={history.finish}
           onChange={(v) => updateCanvasBackground({ blurStrength: v })}
         />
       )}
@@ -147,7 +147,12 @@ export const CanvasBackgroundPanel: React.FC = () => {
           <input
             type="color"
             value={bg.color}
-            onChange={(e) => updateCanvasBackground({ color: e.target.value, mode: 'color' })}
+            onFocus={history.begin}
+            onBlur={history.finish}
+            onChange={(e) => {
+              history.begin();
+              updateCanvasBackground({ color: e.target.value, mode: 'color' });
+            }}
             style={{
               width: 32,
               height: 32,
@@ -233,6 +238,8 @@ export const CanvasBackgroundPanel: React.FC = () => {
             max={360}
             step={5}
             defaultValue={135}
+            onCommitStart={history.begin}
+            onCommitEnd={history.finish}
             onChange={(v) => updateCanvasBackground({ gradientAngleDeg: v })}
           />
         </div>

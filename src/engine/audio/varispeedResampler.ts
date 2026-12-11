@@ -1,3 +1,4 @@
+import { throwIfAudioAborted, yieldAudioWork } from './audioTaskQueue';
 import type { SpeedRampConfig, SpeedRampPoint } from '../../types/editor';
 import { computeSpeedRampDuration } from '../math/speedRamp';
 
@@ -81,11 +82,13 @@ export interface VarispeedResampleParams {
  * - Speed Ramp (continuous pitch curve glued sample-for-sample to the video speed curve)
  * - Reversed playback (including reversed + speed ramp simultaneously)
  */
-export function resamplePcmVarispeed(params: VarispeedResampleParams): {
+export interface VarispeedResult {
   channels: Float32Array[];
   sampleRate: number;
   duration: number;
-} {
+}
+
+function* resamplePcmVarispeedSteps(params: VarispeedResampleParams): Generator<void, VarispeedResult, void> {
   const {
     srcChannels,
     srcSampleRate,
@@ -98,7 +101,7 @@ export function resamplePcmVarispeed(params: VarispeedResampleParams): {
   } = params;
 
   const numChannels = Math.max(1, srcChannels.length);
-  const sourceSpan = Math.max(0.05, trimEnd - trimStart);
+  const sourceSpan = Math.max(1e-6, trimEnd - trimStart);
   const outDuration = computeSpeedRampDuration(sourceSpan, speed, speedRamp);
   const totalOutSamples = Math.max(1, Math.round(outDuration * outSampleRate));
 
@@ -135,6 +138,7 @@ export function resamplePcmVarispeed(params: VarispeedResampleParams): {
     let sInSeg = 0;
 
     for (; outIdx < segEndIdx; outIdx++) {
+      if (outIdx > 0 && (outIdx & 16383) === 0) yield;
       const clampedOffset = Math.max(0, Math.min(sourceSpan, s0 + sInSeg));
       const srcSec = reversed ? trimEnd - clampedOffset : trimStart + clampedOffset;
       const srcPos = srcSec * srcSampleRate;
@@ -154,6 +158,25 @@ export function resamplePcmVarispeed(params: VarispeedResampleParams): {
     sampleRate: outSampleRate,
     duration: totalOutSamples / outSampleRate,
   };
+}
+
+export function resamplePcmVarispeed(params: VarispeedResampleParams): VarispeedResult {
+  const work = resamplePcmVarispeedSteps(params);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+/** Main-thread fallback processes at most 16K samples before yielding to playback/input. */
+export async function resamplePcmVarispeedCooperative(params: VarispeedResampleParams, signal?: AbortSignal): Promise<VarispeedResult> {
+  throwIfAudioAborted(signal);
+  const work = resamplePcmVarispeedSteps(params);
+  let step = work.next();
+  while (!step.done) {
+    await yieldAudioWork(signal);
+    step = work.next();
+  }
+  return step.value;
 }
 
 /**
@@ -195,7 +218,7 @@ export function buildVarispeedAudioBuffer(
  * Encodes multi-channel Float32 PCM buffers into a standard 16-bit little-endian WAV Blob
  * so native HTMLAudioElement can play sample-accurate speed curves on iOS Safari (even under mute switch).
  */
-export function encodePcmToWavBlob(channels: Float32Array[], sampleRate: number): Blob {
+function* encodePcmToWavSteps(channels: Float32Array[], sampleRate: number): Generator<void, Blob, void> {
   const numChannels = Math.max(1, Math.min(2, channels.length));
   const numFrames = channels[0]?.length ?? 0;
   const sr = Math.max(8000, Math.round(sampleRate));
@@ -226,6 +249,7 @@ export function encodePcmToWavBlob(channels: Float32Array[], sampleRate: number)
 
   let pos = 44;
   for (let i = 0; i < numFrames; i++) {
+    if (i > 0 && (i & 16383) === 0) yield;
     for (let ch = 0; ch < numChannels; ch++) {
       const sample = channels[ch][i] ?? 0;
       const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
@@ -236,6 +260,24 @@ export function encodePcmToWavBlob(channels: Float32Array[], sampleRate: number)
   }
 
   return new Blob([buffer], { type: 'audio/wav' });
+}
+
+export function encodePcmToWavBlob(channels: Float32Array[], sampleRate: number): Blob {
+  const work = encodePcmToWavSteps(channels, sampleRate);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+export async function encodePcmToWavBlobCooperative(channels: Float32Array[], sampleRate: number, signal?: AbortSignal): Promise<Blob> {
+  throwIfAudioAborted(signal);
+  const work = encodePcmToWavSteps(channels, sampleRate);
+  let step = work.next();
+  while (!step.done) {
+    await yieldAudioWork(signal);
+    step = work.next();
+  }
+  return step.value;
 }
 
 /**

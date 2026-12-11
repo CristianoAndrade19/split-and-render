@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -32,6 +32,7 @@ import type { PlaybackController } from '../../engine/playback/PlaybackControlle
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { EffectPresetId, TextStylePreset } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
+import { useProjectHistoryGesture } from '../../hooks/useProjectHistoryGesture';
 
 interface AudioTextEffectPanelsProps {
   playback: PlaybackController;
@@ -72,7 +73,6 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const updateAudioDucking = useEditorStore((s) => s.updateAudioDucking);
   const upsertAudioVolumeKeyframe = useEditorStore((s) => s.upsertAudioVolumeKeyframe);
   const deleteAudioVolumeKeyframe = useEditorStore((s) => s.deleteAudioVolumeKeyframe);
-  const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const addAdjustmentLayerAt = useEditorStore((s) => s.addAdjustmentLayerAt);
   const updateAdjustmentClip = useEditorStore((s) => s.updateAdjustmentClip);
@@ -93,9 +93,23 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const deleteTextClip = useEditorStore((s) => s.deleteTextClip);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
-  const audioBeforeRef = useRef<NonNullable<typeof project> | null>(null);
+  const volumeTimeRef = useRef<number | null>(null);
   const [audioTab, setAudioTab] = useState<'general' | 'beats' | 'ducking'>('general');
   const [beatSens, setBeatSens] = useState<BeatSensitivity>('medium');
+  const history = useProjectHistoryGesture(`${project?.id}:${activeDrawer}:${selectedLayer?.id}:${audioTab}`);
+  const [playheadSec, setPlayheadSec] = useState(playback.getTime());
+  useEffect(() => {
+    if (activeDrawer !== 'audio') return;
+    setPlayheadSec(playback.getTime());
+    let lastUpdate = 0;
+    return playback.subscribe((time, playing) => {
+      const now = performance.now();
+      if (!playing || now - lastUpdate >= 66) {
+        lastUpdate = now;
+        setPlayheadSec(time);
+      }
+    });
+  }, [activeDrawer, playback]);
 
   if (!project) return null;
 
@@ -194,15 +208,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             {audioTab === 'general' && (() => {
               const audioDur = getAudioClipDuration(activeAudio);
               const maxFadeSec = Number(Math.min(8, Math.max(4, Math.ceil(audioDur))).toFixed(1));
-              const handleAudioCommitStart = () => {
-                audioBeforeRef.current = structuredClone(project);
-              };
-              const handleAudioCommitEnd = () => {
-                if (audioBeforeRef.current) {
-                  commitHistorySnapshot(audioBeforeRef.current);
-                  audioBeforeRef.current = null;
-                }
-              };
+              const handleAudioCommitStart = history.begin;
+              const handleAudioCommitEnd = history.finish;
               return (
                 <>
                   <CapCutSlider
@@ -297,7 +304,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                 .filter((b) => b >= activeAudio.trimStart && b <= activeAudio.trimEnd)
                 .map((b) => activeAudio.timelineStart + (b - activeAudio.trimStart))
                 .sort((a, b) => a - b);
-              const nowT = playback.getTime();
+              const nowT = playheadSec;
               const prevBeat = [...visibleBeats].reverse().find((t) => t < nowT - 0.04);
               const nextBeat = visibleBeats.find((t) => t > nowT + 0.04);
 
@@ -432,7 +439,7 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             {audioTab === 'ducking' && (() => {
               const duck = activeAudio.ducking || createDefaultAudioDucking();
               const dur = getAudioClipDuration(activeAudio);
-              const localT = Math.max(0, Math.min(dur, playback.getTime() - activeAudio.timelineStart));
+              const localT = Math.max(0, Math.min(dur, playheadSec - activeAudio.timelineStart));
               const curVol = evaluateVolumeKeyframes(
                 activeAudio.volume,
                 activeAudio.volumeKeyframes,
@@ -484,6 +491,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                           max={95}
                           step={5}
                           defaultValue={70}
+                          onCommitStart={history.begin}
+                          onCommitEnd={history.finish}
                           onChange={(v) => updateAudioDucking(activeAudio.id, { reductionPct: v })}
                         />
                         <CapCutSlider
@@ -493,6 +502,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                           max={35}
                           step={1}
                           defaultValue={8}
+                          onCommitStart={history.begin}
+                          onCommitEnd={history.finish}
                           onChange={(v) =>
                             updateAudioDucking(activeAudio.id, { threshold: v / 100 })
                           }
@@ -506,6 +517,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                           max={0.8}
                           step={0.05}
                           defaultValue={0.15}
+                          onCommitStart={history.begin}
+                          onCommitEnd={history.finish}
                           onChange={(v) => updateAudioDucking(activeAudio.id, { attackSec: v })}
                         />
                         <CapCutSlider
@@ -515,6 +528,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                           max={1.5}
                           step={0.05}
                           defaultValue={0.45}
+                          onCommitStart={history.begin}
+                          onCommitEnd={history.finish}
                           onChange={(v) => updateAudioDucking(activeAudio.id, { releaseSec: v })}
                         />
                       </div>
@@ -538,10 +553,12 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                       <button
                         type="button"
                         onClick={() => {
-                          if (nearKf) {
-                            deleteAudioVolumeKeyframe(activeAudio.id, nearKf.id);
+                          const at = Math.max(0, Math.min(dur, playback.getTime() - activeAudio.timelineStart));
+                          const currentPoint = (activeAudio.volumeKeyframes || []).find((k) => Math.abs(k.time - at) < 0.1);
+                          if (currentPoint) {
+                            deleteAudioVolumeKeyframe(activeAudio.id, currentPoint.id);
                           } else {
-                            upsertAudioVolumeKeyframe(activeAudio.id, localT, curVol);
+                            upsertAudioVolumeKeyframe(activeAudio.id, at, evaluateVolumeKeyframes(activeAudio.volume, activeAudio.volumeKeyframes, at));
                           }
                         }}
                         style={{
@@ -569,7 +586,16 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                       max={200}
                       step={5}
                       defaultValue={100}
-                      onChange={(v) => upsertAudioVolumeKeyframe(activeAudio.id, localT, v / 100)}
+                      onCommitStart={() => {
+                        playback.pause();
+                        volumeTimeRef.current = Math.max(0, Math.min(dur, playback.getTime() - activeAudio.timelineStart));
+                        history.begin();
+                      }}
+                      onCommitEnd={() => {
+                        history.finish();
+                        volumeTimeRef.current = null;
+                      }}
+                      onChange={(v) => upsertAudioVolumeKeyframe(activeAudio.id, volumeTimeRef.current ?? localT, v / 100, false)}
                     />
                   </div>
                 </div>
@@ -858,7 +884,13 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
         : null;
 
     return (
-      <div data-testid="text-panel" style={drawerStyle}>
+      <div data-testid="text-panel" style={drawerStyle} onPointerDownCapture={(e) => {
+        if (e.target instanceof Element && e.target.closest('input')) return;
+        // Native blur must finish typing before a slider can capture its baseline.
+        const focused = document.activeElement;
+        if (focused instanceof HTMLInputElement && e.currentTarget.contains(focused)) focused.blur();
+        history.finish();
+      }}>
         <div style={headerStyle}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Type size={15} color="#f59e0b" />
@@ -957,7 +989,15 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             <input
               type="text"
               value={activeText.text}
-              onChange={(e) => updateTextClip(activeText.id, { text: e.target.value })}
+              onFocus={history.begin}
+              onBlur={history.finish}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur();
+              }}
+              onChange={(e) => {
+                history.begin();
+                updateTextClip(activeText.id, { text: e.target.value });
+              }}
               placeholder="Digite o texto da legenda..."
               style={{
                 width: '100%',
@@ -1005,6 +1045,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                 max={64}
                 step={2}
                 defaultValue={34}
+                onCommitStart={history.begin}
+                onCommitEnd={history.finish}
                 onChange={(v) => updateTextClip(activeText.id, { fontSize: v })}
               />
               <CapCutSlider
@@ -1014,6 +1056,8 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                 max={92}
                 step={2}
                 defaultValue={82}
+                onCommitStart={history.begin}
+                onCommitEnd={history.finish}
                 onChange={(v) => updateTextClip(activeText.id, { y: v / 100 })}
               />
             </div>

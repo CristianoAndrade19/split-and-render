@@ -1,0 +1,16 @@
+# Dependencies and local tool caches
+node_modules/
+.vite/
+coverage/
+*.tsbuildinfo
+*.log
+
+# Obsolete output; production still uses docs/ for Pages and Capacitor.
+dist/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

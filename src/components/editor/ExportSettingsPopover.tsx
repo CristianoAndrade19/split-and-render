@@ -1,5 +1,5 @@
 import React from 'react';
-import { estimateExportSizeMB, getBitrateBps } from '../../engine/export/VideoExporter';
+import { estimateExportSizeMB, getBitrateBps } from '../../engine/export/exportSettings';
 import type {
   ExportBitratePreset,
   ExportFps,

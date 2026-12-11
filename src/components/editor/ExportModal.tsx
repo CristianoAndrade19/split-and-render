@@ -1,11 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, Play, Share2, X } from 'lucide-react';
-import {
-  exportProjectVideo,
-  getBitrateBps,
-  type ExportProgress,
-  type ExportResult,
-} from '../../engine/export/VideoExporter';
+import type { ExportProgress, ExportResult } from '../../engine/export/VideoExporter';
+import { getBitrateBps } from '../../engine/export/exportSettings';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatBytes } from '../../utils/format';
@@ -40,6 +36,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
   const [retryNonce, setRetryNonce] = useState(0);
   const [showLargePreview, setShowLargePreview] = useState(false);
   const [isSharing, setIsSharing] = useState(false);
+  const [activateAudio, setActivateAudio] = useState<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const resultCleanupRef = useRef<(() => void) | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -72,6 +69,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     setErrorMsg(null);
     setShowLargePreview(false);
     setIsSharing(false);
+    setActivateAudio(null);
     setProgress({
       percent: 0,
       currentFrame: 0,
@@ -84,19 +82,50 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
     // Free live 4K preview hardware decoders & audio caches BEFORE starting 1080p60 export on iPhone!
     playback.suspendForExport();
 
-    exportProjectVideo(
-      project,
-      mediaMap,
-      (p) => setProgress(p),
-      controller.signal,
-    )
+    const requestAudioActivation = (activate: () => Promise<void>) => new Promise<void>((resolve, reject) => {
+      let started = false;
+      let finished = false;
+      const finish = (error?: unknown) => {
+        if (finished) return;
+        finished = true;
+        controller.signal.removeEventListener('abort', onAbort);
+        setActivateAudio((current) => current === start ? null : current);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => finish(new DOMException('Exportação cancelada.', 'AbortError'));
+      const start = () => {
+        if (started || finished) return;
+        started = true;
+        // Call resume synchronously within this click, preserving user activation.
+        try { void activate().then(() => finish(), finish); } catch (error) { finish(error); }
+      };
+      if (controller.signal.aborted) onAbort();
+      else {
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        setActivateAudio(() => start);
+      }
+    });
+
+    import('../../engine/export/VideoExporter')
+      .then(({ exportProjectVideo }) => {
+        controller.signal.throwIfAborted();
+        return exportProjectVideo(project, mediaMap, (p) => {
+          if (!controller.signal.aborted) setProgress(p);
+        }, controller.signal, requestAudioActivation);
+      })
       .then((res) => {
+        if (controller.signal.aborted) {
+          res.cleanup?.();
+          return;
+        }
         createdUrl = URL.createObjectURL(res.blob);
         resultCleanupRef.current = res.cleanup ?? null;
         setResult(res);
         setResultUrl(createdUrl);
       })
       .catch((err) => {
+        if (controller.signal.aborted) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       });
@@ -271,6 +300,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
               </button>
             </div>
           </div>
+        ) : activateAudio ? (
+          <div style={{ textAlign: 'center', maxWidth: 300 }}>
+            <p style={{ color: '#d1d5db', fontSize: 14 }}>Toque para continuar a exportação com áudio.</p>
+            <button type="button" className="cc-btn-cyan" onClick={activateAudio}
+              data-testid="activate-export-audio" style={{ padding: '12px 18px' }}>
+              Continuar com áudio
+            </button>
+          </div>
         ) : result && resultUrl ? (
           <>
             <div
@@ -356,14 +393,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                 }}
               >
                 <CheckCircle2 size={18} />
-                <span>Vídeo salvo com sucesso!</span>
+                <span>Vídeo pronto para salvar</span>
               </div>
               <div className="tabular-nums" style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
-                {result.width}×{result.height} · {result.fps} fps · {result.bitrateMbps} Mbps ·{' '}
-                {formatBytes(result.blob.size)}
+                {result.width}×{result.height} · {result.fps} fps{result.usedFallback ? ' (alvo)' : ''} · {result.bitrateMbps} Mbps ·{' '}
+                {formatBytes(result.blob.size)} · {result.extension.toUpperCase()}
               </div>
+              {result.usedFallback && (
+                <p style={{ fontSize: 12, color: '#d1d5db', maxWidth: 310, margin: '8px auto' }}>
+                  Modo de compatibilidade em tempo real. Confira a prévia antes de salvar o arquivo {result.extension.toUpperCase()}.
+                </p>
+              )}
               {result.diagnostics && (
-                <div
+                <details
                   data-testid="export-diagnostics"
                   className="tabular-nums"
                   style={{
@@ -375,8 +417,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                     wordBreak: 'break-word',
                   }}
                 >
+                  <summary style={{ cursor: 'pointer' }}>Detalhes da exportação</summary>
                   {result.diagnostics}
-                </div>
+                </details>
               )}
             </div>
 
@@ -564,7 +607,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ playback }) => {
                 {progress.stage === 'audio'
                   ? 'Mixando áudio...'
                   : progress.stage === 'finalizing'
-                    ? 'Finalizando MP4...'
+                    ? 'Finalizando arquivo...'
                     : 'Exportando vídeo...'}
               </div>
               <div className="tabular-nums" style={{ fontSize: 11, color: '#00E5DF', marginBottom: 8 }}>

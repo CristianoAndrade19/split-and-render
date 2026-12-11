@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link2, Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
 import { getMissingMediaRefs, getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { PlaybackController } from '../../engine/playback/PlaybackController';
+import { backgroundMediaWork } from '../../engine/media/backgroundMediaWork';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatTimePrecise } from '../../utils/format';
 import { AdjustPanel } from './AdjustPanel';
@@ -28,18 +29,29 @@ export const EditorScreen: React.FC = () => {
   const undoStackLen = useEditorStore((s) => s.undoStack.length);
   const redoStackLen = useEditorStore((s) => s.redoStack.length);
   const isFullscreenPreview = useEditorStore((s) => s.isFullscreenPreview);
+  const showExportModal = useEditorStore((s) => s.showExportModal);
   const setIsFullscreenPreview = useEditorStore((s) => s.setIsFullscreenPreview);
   const setShowRelinkModal = useEditorStore((s) => s.setShowRelinkModal);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
 
-  const playback = useMemo(() => new PlaybackController(), []);
+  const [playback, setPlayback] = useState<PlaybackController | null>(null);
   const timeTextRef = useRef<HTMLSpanElement | null>(null);
   const lastTimeStrRef = useRef(formatTimePrecise(0));
   const isPlayingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
 
   useEffect(() => {
+    // Media elements/decoders are external resources. Construct them in the
+    // owning effect so StrictMode never leaks a render-created controller or
+    // reuses one whose callbacks/audio have already been disposed.
+    const controller = new PlaybackController();
+    setPlayback(controller);
+    return () => controller.dispose();
+  }, []);
+
+  useEffect(() => {
+    if (!playback) return;
     const unsub = playback.subscribe((t, playing) => {
       // Update timecode directly on DOM node (0 React re-renders during playback!)
       const formatted = formatTimePrecise(t);
@@ -50,22 +62,29 @@ export const EditorScreen: React.FC = () => {
         }
       }
       if (playing !== isPlayingRef.current) {
+        backgroundMediaWork.setBusy(playback, playing);
         isPlayingRef.current = playing;
         setIsPlaying(playing);
       }
     });
     return () => {
       unsub();
-      playback.dispose();
+      backgroundMediaWork.setBusy(playback, false);
     };
   }, [playback]);
+
+  useEffect(() => {
+    const exportOwner = {};
+    backgroundMediaWork.setBusy(exportOwner, showExportModal);
+    return () => backgroundMediaWork.setBusy(exportOwner, false);
+  }, [showExportModal]);
 
   const missingMedia = useMemo(
     () => (project ? getMissingMediaRefs(project, mediaMap) : []),
     [project, mediaMap],
   );
 
-  if (!project) return null;
+  if (!project || !playback) return null;
   const totalDuration = getTotalProjectDuration(project);
 
   return (

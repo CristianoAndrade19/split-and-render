@@ -3,21 +3,26 @@ import { RotateCcw } from 'lucide-react';
 import { COLOR_WHEEL_TABS } from '../../constants/adjustments';
 import type { ColorWheelKey, ColorWheelsValues } from '../../types/editor';
 import { CapCutSlider } from './CapCutSlider';
+import { useCommitGesture } from '../../hooks/useCommitGesture';
 
 interface ColorWheelsEditorProps {
   wheels: ColorWheelsValues;
   onChange: (next: ColorWheelsValues) => void;
   onCommitStart?: () => void;
+  onCommitEnd?: () => void;
 }
 
 export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
   wheels,
   onChange,
   onCommitStart,
+  onCommitEnd,
 }) => {
   const [activeTab, setActiveTab] = useState<ColorWheelKey>('shadows');
   const [draggingWheel, setDraggingWheel] = useState(false);
   const wheelRef = useRef<HTMLDivElement | null>(null);
+  const gesture = useCommitGesture(onCommitStart, onCommitEnd);
+  const pointerIdRef = useRef<number | null>(null);
 
   const current = wheels[activeTab];
 
@@ -49,11 +54,19 @@ export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
   };
 
   const resetActiveWheel = () => {
-    onCommitStart?.();
+    gesture.begin();
     onChange({
       ...wheels,
       [activeTab]: { x: 0, y: 0, luma: 0 },
     });
+    gesture.finish();
+  };
+
+  const finishWheel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (pointerIdRef.current !== e.pointerId) return;
+    pointerIdRef.current = null;
+    setDraggingWheel(false);
+    gesture.finish();
   };
 
   const dotLeft = 50 + current.x * 46;
@@ -90,7 +103,14 @@ export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
 
         <button
           type="button"
-          onClick={resetActiveWheel}
+          aria-label={`Restaurar roda: ${COLOR_WHEEL_TABS.find((t) => t.key === activeTab)?.label}`}
+          title="Restaurar roda de cores"
+          disabled={current.x === 0 && current.y === 0 && current.luma === 0}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            resetActiveWheel();
+          }}
           style={{
             background: '#1c1c21',
             border: 'none',
@@ -114,20 +134,22 @@ export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
           ref={wheelRef}
           data-testid="color-wheel-disc"
           onPointerDown={(e) => {
+            if (e.button !== 0 || pointerIdRef.current !== null) return;
             e.stopPropagation();
+            pointerIdRef.current = e.pointerId;
             e.currentTarget.setPointerCapture(e.pointerId);
             setDraggingWheel(true);
-            onCommitStart?.();
+            gesture.begin();
             updateWheelFromPointer(e.clientX, e.clientY);
           }}
           onPointerMove={(e) => {
-            if (!draggingWheel) return;
+            if (!draggingWheel || pointerIdRef.current !== e.pointerId) return;
             e.stopPropagation();
             updateWheelFromPointer(e.clientX, e.clientY);
           }}
-          onPointerUp={() => setDraggingWheel(false)}
-          onPointerCancel={() => setDraggingWheel(false)}
-          onDoubleClick={resetActiveWheel}
+          onPointerUp={finishWheel}
+          onPointerCancel={finishWheel}
+          onLostPointerCapture={finishWheel}
           style={{
             width: 98,
             height: 98,
@@ -182,6 +204,7 @@ export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
             max={50}
             defaultValue={0}
             onCommitStart={onCommitStart}
+            onCommitEnd={onCommitEnd}
             onChange={(luma) =>
               onChange({
                 ...wheels,
@@ -190,7 +213,7 @@ export const ColorWheelsEditor: React.FC<ColorWheelsEditorProps> = ({
             }
           />
           <div style={{ fontSize: 10, color: '#6b7280', marginTop: 4 }}>
-            Arraste no disco para tingir {COLOR_WHEEL_TABS.find((t) => t.key === activeTab)?.label.toLowerCase()}. Duplo toque redefine.
+            Arraste no disco para tingir {COLOR_WHEEL_TABS.find((t) => t.key === activeTab)?.label.toLowerCase()}. Use o botão de restaurar para redefinir.
           </div>
         </div>
       </div>

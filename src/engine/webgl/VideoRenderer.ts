@@ -11,6 +11,8 @@ import type {
   TransitionType,
 } from '../../types/editor';
 import { buildCurvesRgbaLut } from '../math/curvesLut';
+import { getPreviewSourceBounds } from '../playback/previewRouting';
+import { AdaptivePreviewQuality, PreviewFramePacer, PreviewTextureUploadCache, PreviewTimingSamples } from '../playback/previewPerformance';
 import {
   encodeEffectPresetsBitmask,
   type AnimationPose,
@@ -157,6 +159,7 @@ function hexToRgbNorm(hex: string): [number, number, number] {
 
 export interface RenderFrameParams {
   source: TexImageSource;
+  sourceFrameId?: number | string;
   sourceNext?: TexImageSource | null;
   interpolationMode?: FrameInterpolationMode;
   interpolationAlpha?: number;
@@ -183,6 +186,7 @@ export interface RenderFrameParams {
 
 export interface RenderOverlayParams {
   source: TexImageSource;
+  sourceFrameId?: number | string;
   sourceWidth: number;
   sourceHeight: number;
   x: number;
@@ -292,6 +296,7 @@ export class VideoRenderer {
 
   private fboWidth = 0;
   private fboHeight = 0;
+  private previewPass1Targets = new Map<string, { fbo: WebGLFramebuffer; texture: WebGLTexture }>();
   private lastCurvesRef: ClipAdjustments['curves'] | null = null;
   private lastCurvesModified = false;
   private lastCurvesSig = '';
@@ -306,6 +311,16 @@ export class VideoRenderer {
 
   private isExport: boolean;
   private isLivePlaying = false;
+  private turboMode = false;
+  private previewQuality = new AdaptivePreviewQuality();
+  private previewWidth = 0;
+  private previewHeight = 0;
+  private previewFramePacer = new PreviewFramePacer();
+  private uploadCache = new PreviewTextureUploadCache<WebGLTexture, TexImageSource>();
+  private textureUploads = 0;
+  private reusedUploads = 0;
+  private timingSamples = new PreviewTimingSamples();
+  private lastDiagnosticsAt = 0;
   private videoUploadMode: 'direct' | 'probe' | 'staging';
   private maxShortDim: number;
   private maxLongDim: number;
@@ -316,16 +331,70 @@ export class VideoRenderer {
   public setLivePlaying(playing: boolean) {
     if (this.isExport || this.isLivePlaying === playing) return;
     this.isLivePlaying = playing;
-    // Compact GPU shader FBO during active WebGL playback (320p on iOS Metal, 360p on desktop) so live effects
-    // render pixel-accurately in real time without frame drops; crisp 480p when paused & 1080p on export!
-    if (playing) {
-      const isWebKitIos = detectWebKitOrIOS();
-      this.maxShortDim = isWebKitIos ? 320 : 360;
-      this.maxLongDim = isWebKitIos ? 568 : 640;
-    } else {
-      this.maxShortDim = LIVE_PREVIEW_MAX_SHORT;
-      this.maxLongDim = LIVE_PREVIEW_MAX_LONG;
+    this.updatePreviewBounds();
+  }
+
+  public setTurboMode(enabled: boolean) {
+    if (this.isExport || this.turboMode === enabled) return;
+    this.turboMode = enabled;
+    this.updatePreviewBounds();
+  }
+
+  public setPreviewSize(width: number, height: number) {
+    if (this.isExport) return;
+    this.previewWidth = width;
+    this.previewHeight = height;
+  }
+
+  public shouldRenderPreview(now: number): boolean {
+    return !this.isLivePlaying || this.previewFramePacer.shouldRender(now, this.previewQuality.minFrameIntervalMs);
+  }
+
+  public recordPreviewTiming(renderMs: number, frameGapMs: number, now: number) {
+    if (this.isExport || !this.isLivePlaying) return;
+    // Pace from draw start; adding CPU time to the interval would turn a 30fps
+    // budget into 20fps whenever a draw itself took several milliseconds.
+    this.previewFramePacer.recordDraw(renderMs, now);
+    this.timingSamples.record(renderMs, frameGapMs);
+    if (this.previewQuality.observe(renderMs, frameGapMs, now)) this.updatePreviewBounds();
+    if (now - this.lastDiagnosticsAt >= 1000) {
+      this.lastDiagnosticsAt = now;
+      this.canvas.dataset.previewPerformance = JSON.stringify(this.getPreviewDiagnostics());
     }
+  }
+
+  public getPreviewDiagnostics() {
+    return { qualityLevel: this.previewQuality.level, textureUploads: this.textureUploads,
+      reusedUploads: this.reusedUploads, width: this.canvas.width, height: this.canvas.height,
+      ...this.timingSamples.summary() };
+  }
+
+  private preparePreviewSurface() {
+    if (this.isExport) return;
+    if (!this.previewWidth || !this.previewHeight) {
+      this.previewWidth = this.canvas.width;
+      this.previewHeight = this.canvas.height;
+    }
+    const { width, height } = scaleSourceToBounds(
+      this.previewWidth, this.previewHeight, this.maxShortDim, this.maxLongDim,
+    );
+    // Resize immediately before drawing, never after presenting a frame: resizing
+    // clears the canvas. Text keeps its separate crisp 480p canvas.
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
+    const quality = String(this.previewQuality.level);
+    if (this.canvas.dataset.previewQuality !== quality) this.canvas.dataset.previewQuality = quality;
+  }
+
+  private updatePreviewBounds() {
+    const bounds = getPreviewSourceBounds(
+      this.isLivePlaying,
+      this.turboMode,
+      detectWebKitOrIOS(),
+      this.previewQuality.level,
+    );
+    this.maxShortDim = bounds.maxShort;
+    this.maxLongDim = bounds.maxLong;
   }
 
   private p1Locs: Record<string, WebGLUniformLocation | null> = {};
@@ -338,7 +407,8 @@ export class VideoRenderer {
     this.isExport = Boolean(options?.isExport);
     // On iOS/WebKit, auto-probe zero-copy GPU texImage2D(video) once before ever falling back to slow CPU stagingCanvas!
     this.videoUploadMode = detectWebKitOrIOS() ? 'probe' : 'direct';
-    // Live playback strictly runs at 480p (short<=480, long<=854) for effortless 60fps fluidity; export uses full 1080p!
+    // Preview starts at 480p; playback can lower internal resolution. Export
+    // keeps its own full-resolution bounds regardless of the preview mode.
     this.maxShortDim = this.isExport ? 1080 : LIVE_PREVIEW_MAX_SHORT;
     this.maxLongDim = this.isExport ? 1920 : LIVE_PREVIEW_MAX_LONG;
 
@@ -553,6 +623,32 @@ export class VideoRenderer {
   private ensurePass1FboSize(width: number, height: number) {
     if (this.fboWidth === width && this.fboHeight === height) return;
     const gl = this.gl;
+    if (!this.isExport) {
+      const key = `${width}x${height}`;
+      const cached = this.previewPass1Targets.get(key);
+      if (cached) {
+        this.previewPass1Targets.delete(key);
+        this.previewPass1Targets.set(key, cached);
+        this.fboPass1 = cached.fbo;
+        this.texPass1 = cached.texture;
+        this.fboWidth = width;
+        this.fboHeight = height;
+        return;
+      }
+      // Different aspect ratios in transitions/PiP used to reallocate the same
+      // framebuffer repeatedly. Retain at most three small preview targets.
+      if (this.previewPass1Targets.size >= 3) {
+        const oldestKey = this.previewPass1Targets.keys().next().value!;
+        const recycled = this.previewPass1Targets.get(oldestKey)!;
+        this.previewPass1Targets.delete(oldestKey);
+        this.fboPass1 = recycled.fbo;
+        this.texPass1 = recycled.texture;
+      } else if (this.previewPass1Targets.size > 0) {
+        this.fboPass1 = this.createFbo();
+        this.texPass1 = this.createLinearTexture();
+      }
+      this.previewPass1Targets.set(key, { fbo: this.fboPass1, texture: this.texPass1 });
+    }
     this.fboWidth = width;
     this.fboHeight = height;
 
@@ -623,6 +719,7 @@ export class VideoRenderer {
     w: number,
     h: number,
     slot: 'video' | 'videoNext' | 'overlay',
+    frameId?: number | string,
   ) {
     const gl = this.gl;
     gl.activeTexture(textureUnit);
@@ -634,6 +731,16 @@ export class VideoRenderer {
     const isVideoFrame =
       typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
     const isVideoSource = isVideoEl || isVideoFrame;
+    const revision = frameId ?? (isVideoFrame ? source.timestamp
+      : source instanceof HTMLImageElement ? source.currentSrc || source.src : undefined);
+    if (this.uploadCache.matches(tex, source, revision, w, h, this.videoUploadMode)) {
+      this.reusedUploads++;
+      return;
+    }
+    const uploaded = () => {
+      this.textureUploads++;
+      this.uploadCache.record(tex, source, revision, w, h, this.videoUploadMode);
+    };
 
     const allocW =
       slot === 'video'
@@ -683,6 +790,7 @@ export class VideoRenderer {
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, stage.width, stage.height);
         uploadCanvasOrImage(stage, stage.width, stage.height);
+        uploaded();
         return;
       }
     }
@@ -694,6 +802,7 @@ export class VideoRenderer {
       try {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
         setAlloc(0, 0);
+        uploaded();
         return;
       } catch {
         this.videoUploadMode = 'staging';
@@ -704,6 +813,7 @@ export class VideoRenderer {
         if (stage && this.stagingCtx) {
           this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, stage.width, stage.height);
           uploadCanvasOrImage(stage, stage.width, stage.height);
+          uploaded();
         }
         return;
       }
@@ -714,11 +824,13 @@ export class VideoRenderer {
 
     try {
       uploadCanvasOrImage(source, nativeW, nativeH);
+      uploaded();
     } catch {
       const stage = this.ensureStagingCanvas(w, h);
       if (stage && this.stagingCtx) {
         this.stagingCtx.drawImage(source as CanvasImageSource, 0, 0, w, h);
         uploadCanvasOrImage(stage, w, h);
+        uploaded();
       }
     }
   }
@@ -745,6 +857,7 @@ export class VideoRenderer {
       showMaskOverlay?: boolean;
       bypassAdjustments?: boolean;
       runWebKitProbe?: boolean;
+      sourceFrameId?: number | string;
     },
   ): { fboW: number; fboH: number; displayW: number; displayH: number } {
     const gl = this.gl;
@@ -762,7 +875,7 @@ export class VideoRenderer {
 
     const rawUploadW = swappedSrc ? fboH : fboW;
     const rawUploadH = swappedSrc ? fboW : fboH;
-    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video');
+    this.uploadTexSafe(gl.TEXTURE0, this.videoTex, source, rawUploadW, rawUploadH, 'video', opts?.sourceFrameId);
 
     const interpMode = opts?.interpolationMode ?? 'none';
     const interpAlpha = opts?.interpolationAlpha ?? 0;
@@ -932,6 +1045,7 @@ export class VideoRenderer {
       adjustments,
       {
         sourceNext: params.sourceNext,
+        sourceFrameId: params.sourceFrameId,
         interpolationMode: params.interpolationMode,
         interpolationAlpha: params.interpolationAlpha,
         mask,
@@ -1064,7 +1178,9 @@ export class VideoRenderer {
 
       let ovFlipY = 0;
       if (canUsePass1ForOv && ov.adjustments) {
-        this.runPass1Grading(ov.source, ov.sourceWidth, ov.sourceHeight, 0, ov.adjustments);
+        this.runPass1Grading(ov.source, ov.sourceWidth, ov.sourceHeight, 0, ov.adjustments, {
+          sourceFrameId: ov.sourceFrameId,
+        });
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.texPass1);
         ovFlipY = 1;
@@ -1075,7 +1191,7 @@ export class VideoRenderer {
           this.maxShortDim,
           this.maxLongDim,
         );
-        this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh, 'overlay');
+        this.uploadTexSafe(gl.TEXTURE1, this.overlayTex, ov.source, ow, oh, 'overlay', ov.sourceFrameId);
         ovFlipY = 0;
       }
 
@@ -1115,6 +1231,7 @@ export class VideoRenderer {
   }
 
   public renderFrame(params: RenderFrameParams, overlays: RenderOverlayParams[] = []) {
+    this.preparePreviewSurface();
     const gl = this.gl;
     if (
       params.sourceWidth <= 0 ||
@@ -1153,6 +1270,7 @@ export class VideoRenderer {
     progress: number,
     overlays: RenderOverlayParams[] = [],
   ) {
+    this.preparePreviewSurface();
     const gl = this.gl;
     if (this.canvas.width <= 0 || this.canvas.height <= 0) {
       this.clearBlack();
@@ -1208,6 +1326,7 @@ export class VideoRenderer {
   }
 
   public dispose() {
+    this.uploadCache.clear();
     const gl = this.gl;
     gl.deleteVertexArray(this.vao);
     gl.deleteBuffer(this.vbo);
@@ -1216,10 +1335,18 @@ export class VideoRenderer {
     gl.deleteTexture(this.curvesLutTex);
     gl.deleteTexture(this.bgImageTex);
     gl.deleteTexture(this.overlayTex);
-    gl.deleteTexture(this.texPass1);
+    if (this.previewPass1Targets.size > 0) {
+      for (const target of this.previewPass1Targets.values()) {
+        gl.deleteTexture(target.texture);
+        gl.deleteFramebuffer(target.fbo);
+      }
+      this.previewPass1Targets.clear();
+    } else {
+      gl.deleteTexture(this.texPass1);
+      gl.deleteFramebuffer(this.fboPass1);
+    }
     gl.deleteTexture(this.texScreenA);
     gl.deleteTexture(this.texScreenB);
-    gl.deleteFramebuffer(this.fboPass1);
     gl.deleteFramebuffer(this.fboScreenA);
     gl.deleteFramebuffer(this.fboScreenB);
     gl.deleteProgram(this.pass1Program);

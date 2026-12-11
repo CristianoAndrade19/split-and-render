@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
   Aperture,
@@ -37,6 +37,7 @@ import {
   isClipWithBakedEffects,
 } from '../../engine/math/timelineOps';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
+import { useProjectHistoryGesture } from '../../hooks/useProjectHistoryGesture';
 import type {
   AdjustToolKey,
   ClipAdjustments,
@@ -87,10 +88,11 @@ export const AdjustPanel: React.FC = () => {
     (s) => s.toggleAdjustmentLayerIgnoreBaked,
   );
   const toggleClipBakedEffectsFlag = useEditorStore((s) => s.toggleClipBakedEffectsFlag);
-  const commitHistorySnapshot = useEditorStore((s) => s.commitHistorySnapshot);
 
   const [hslChannel, setHslChannel] = useState<HslChannelKey>('red');
-  const beforeCommitRef = useRef<NonNullable<typeof project> | null>(null);
+  const history = useProjectHistoryGesture(
+    `${project?.id}:${activeDrawer}:${adjustTarget}:${selectedLayer?.id}:${selectedClipId}:${activeAdjustTool}`,
+  );
 
   if (!project || (activeDrawer !== 'adjust' && activeDrawer !== 'filters')) return null;
 
@@ -115,16 +117,8 @@ export const AdjustPanel: React.FC = () => {
           ? selectedClip.adjustments
           : project.globalAdjustments;
 
-  const handleCommitStart = () => {
-    beforeCommitRef.current = structuredClone(project);
-  };
-
-  const handleCommitEnd = () => {
-    if (beforeCommitRef.current) {
-      commitHistorySnapshot(beforeCommitRef.current);
-      beforeCommitRef.current = null;
-    }
-  };
+  const handleCommitStart = history.begin;
+  const handleCommitEnd = history.finish;
 
   const currentToolMeta = ADJUST_TOOLS.find((t) => t.key === activeAdjustTool) ?? ADJUST_TOOLS[0];
 
@@ -539,6 +533,7 @@ export const AdjustPanel: React.FC = () => {
               <CurvesEditor
                 curves={activeAdj.curves}
                 onCommitStart={handleCommitStart}
+                onCommitEnd={handleCommitEnd}
                 onChange={(curves) =>
                   updateAdjustments((prev) => ({
                     ...prev,
@@ -550,6 +545,7 @@ export const AdjustPanel: React.FC = () => {
               <ColorWheelsEditor
                 wheels={activeAdj.colorWheels}
                 onCommitStart={handleCommitStart}
+                onCommitEnd={handleCommitEnd}
                 onChange={(colorWheels) =>
                   updateAdjustments((prev) => ({
                     ...prev,
@@ -589,6 +585,7 @@ export const AdjustPanel: React.FC = () => {
                 </div>
                 <CapCutSlider
                   testId={`slider-${activeAdjustTool}`}
+                  ariaLabel={currentToolMeta.label}
                   value={activeAdj[activeAdjustTool as ScalarAdjustmentKey]}
                   min={currentToolMeta.min ?? -50}
                   max={currentToolMeta.max ?? 50}

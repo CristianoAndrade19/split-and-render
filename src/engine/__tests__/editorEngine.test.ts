@@ -935,10 +935,10 @@ describe('Direct Hardware 60fps Video Routing', () => {
         isPlaying: true,
         turboMode: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
 
     // Effects, Color/Lighting adjustments, Curves, HSL, Color Wheels & Masks render in real-time WebGL2
-    // during BOTH playback and pause (Turbo Mode or Bypass lets user force Direct Hardware 60fps)
+    // during BOTH playback and pause; Turbo changes resolution, not scene contents.
     const heavyColorAdj = createDefaultAdjustments();
     heavyColorAdj.sharpen = 35;
     heavyColorAdj.clarity = 28;
@@ -1058,7 +1058,7 @@ describe('Direct Hardware 60fps Video Routing', () => {
         isPlaying: true,
         turboMode: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
 
     project.canvasBackground = { ...createDefaultCanvasBackground(), mode: 'blur' };
     expect(

@@ -1,14 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, Monitor, Smartphone } from 'lucide-react';
-import { EditorScreen } from './components/editor/EditorScreen';
 import { HomeScreen } from './components/home/HomeScreen';
 import { MediaPickerModal } from './components/media/MediaPickerModal';
 import { useEdgeSwipeBack } from './hooks/useEdgeSwipeBack';
-import { useEditorStore } from './store/useEditorStore';
+import { flushPendingProjectSaves, useEditorStore } from './store/useEditorStore';
+
+const EditorScreen = lazy(() => import('./components/editor/EditorScreen')
+  .then((module) => ({ default: module.EditorScreen })));
 
 export const App: React.FC = () => {
   const initStore = useEditorStore((s) => s.initStore);
   const initialized = useEditorStore((s) => s.initialized);
+  const initializationError = useEditorStore((s) => s.initializationError);
   const activeProjectId = useEditorStore((s) => s.activeProjectId);
   const toastMessage = useEditorStore((s) => s.toastMessage);
 
@@ -21,6 +24,17 @@ export const App: React.FC = () => {
   useEffect(() => {
     initStore();
   }, [initStore]);
+
+  useEffect(() => {
+    const flush = () => { void flushPendingProjectSaves(); };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flush(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flush);
+    };
+  }, []);
 
   return (
     <div className="app-outer-stage">
@@ -43,6 +57,10 @@ export const App: React.FC = () => {
             style={{
               flex: 1,
               display: 'flex',
+              flexDirection: 'column',
+              gap: 16,
+              padding: 24,
+              textAlign: 'center',
               alignItems: 'center',
               justifyContent: 'center',
               color: '#00E5DF',
@@ -50,10 +68,19 @@ export const App: React.FC = () => {
               fontWeight: 600,
             }}
           >
-            Carregando estúdio...
+            <span role={initializationError ? 'alert' : 'status'}>
+              {initializationError || 'Carregando estúdio...'}
+            </span>
+            {initializationError && (
+              <button type="button" className="cc-btn" onClick={() => void initStore()}>
+                Tentar novamente
+              </button>
+            )}
           </div>
         ) : activeProjectId ? (
-          <EditorScreen />
+          <Suspense fallback={<div role="status" style={{ margin: 'auto', color: '#00E5DF' }}>Abrindo editor...</div>}>
+            <EditorScreen />
+          </Suspense>
         ) : (
           <HomeScreen />
         )}

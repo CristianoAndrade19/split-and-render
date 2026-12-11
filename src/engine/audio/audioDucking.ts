@@ -1,6 +1,8 @@
-import type { AudioTrackClip, MediaAsset, Project } from '../../types/editor';
+import type { AudioTrackClip, MediaAsset, Project, TimelineClip } from '../../types/editor';
+import { canDecodeAudioInMemory, decodeAudioBlobCached } from './audioDecodeCache';
+import { throwIfAudioAborted, waitForAudioTask, yieldAudioWork } from './audioTaskQueue';
+import { evaluateCachedVolumeKeyframes } from './audioGainEvaluator';
 import {
-  evaluateVolumeKeyframes,
   getAudioClipDuration,
   getClipDuration,
   getTotalTimelineDuration,
@@ -72,7 +74,7 @@ export function evaluateAudioClipGainAtTime(
   const local = Math.max(0, Math.min(dur, timeSec - clip.timelineStart));
   const rem = dur - local;
 
-  let gain = evaluateVolumeKeyframes(clip.volume, clip.volumeKeyframes, local);
+  let gain = evaluateCachedVolumeKeyframes(clip.volume, clip.volumeKeyframes, local);
 
   if (clip.fadeIn > 0.02 && local < clip.fadeIn) {
     gain *= Math.max(0, Math.min(1, local / clip.fadeIn));
@@ -98,6 +100,7 @@ export function evaluateAudioClipGainAtTime(
 export async function analyzeProjectVideoSpeechEnvelope(
   project: Project,
   mediaMap: Record<string, MediaAsset>,
+  signal?: AbortSignal,
 ): Promise<SpeechEnvelope | null> {
   const fps = 20;
   const totalDur = getTotalTimelineDuration(project.clips);
@@ -106,61 +109,62 @@ export async function analyzeProjectVideoSpeechEnvelope(
   const totalFrames = Math.max(1, Math.ceil(totalDur * fps));
   const rms = new Float32Array(totalFrames);
 
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return { fps, rms };
+  // Group by Blob rather than timeline order: an edit alternating more sources than
+  // the bounded cache can hold must not decode each source again at every cut.
+  const clipsBySource = new Map<Blob, TimelineClip[]>();
+  for (const clip of project.clips) {
+    throwIfAudioAborted(signal);
+    if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.01) continue;
+    const asset = mediaMap[clip.mediaId];
+    if (!asset || asset.kind === 'image' || !canDecodeAudioInMemory(asset.duration, asset.sizeBytes, 120 * 1024 * 1024)) continue;
+    const clips = clipsBySource.get(asset.blob);
+    if (clips) clips.push(clip);
+    else clipsBySource.set(asset.blob, [clip]);
+  }
 
-  const ctx = new AudioCtx();
-  const decodedCache = new Map<string, AudioBuffer | null>();
-
+  let processedFrames = 0;
   try {
-    for (const clip of project.clips) {
-      if (clip.muted || clip.isFreezeFrame || clip.volume <= 0.01) continue;
-      const asset = mediaMap[clip.mediaId];
-      if (!asset || asset.kind === 'image' || asset.sizeBytes > 120 * 1024 * 1024) continue;
-
-      let decoded = decodedCache.get(asset.id);
-      if (decoded === undefined) {
-        try {
-          const buf = await asset.blob.arrayBuffer();
-          decoded = await ctx.decodeAudioData(buf);
-        } catch {
-          decoded = null;
-        }
-        decodedCache.set(asset.id, decoded);
+    for (const [blob, clips] of clipsBySource) {
+      throwIfAudioAborted(signal);
+      let decoded: AudioBuffer;
+      try {
+        decoded = await waitForAudioTask(decodeAudioBlobCached(blob), signal);
+      } catch {
+        throwIfAudioAborted(signal);
+        continue;
       }
-      if (!decoded) continue;
-
       const ch = decoded.getChannelData(0);
       const sr = decoded.sampleRate;
-      const clipDur = getClipDuration(clip);
-      const startIdx = Math.max(0, Math.floor(clip.timelineStart * fps));
-      const endIdx = Math.min(totalFrames - 1, Math.ceil((clip.timelineStart + clipDur) * fps));
+      for (const clip of clips) {
+        const clipDur = getClipDuration(clip);
+        const startIdx = Math.max(0, Math.floor(clip.timelineStart * fps));
+        const endIdx = Math.min(totalFrames - 1, Math.ceil((clip.timelineStart + clipDur) * fps));
 
-      for (let f = startIdx; f <= endIdx; f++) {
-        const local = Math.max(0, f / fps - clip.timelineStart);
-        const srcTime = resolveClipSourceTime(clip, local).sourceTime;
-        const centerSample = Math.floor(srcTime * sr);
-        const win = Math.max(64, Math.floor(sr / fps));
-        const s0 = Math.max(0, centerSample);
-        const s1 = Math.min(ch.length, centerSample + win);
-        if (s1 <= s0) continue;
+        for (let f = startIdx; f <= endIdx; f++) {
+          if (++processedFrames % 128 === 0) await yieldAudioWork(signal);
+          const local = Math.max(0, f / fps - clip.timelineStart);
+          const srcTime = resolveClipSourceTime(clip, local).sourceTime;
+          const centerSample = Math.floor(srcTime * sr);
+          const win = Math.max(64, Math.floor(sr / fps));
+          const s0 = Math.max(0, centerSample);
+          const s1 = Math.min(ch.length, centerSample + win);
+          if (s1 <= s0) continue;
 
-        let sumSq = 0;
-        const stride = Math.max(1, Math.floor((s1 - s0) / 128));
-        let count = 0;
-        for (let i = s0; i < s1; i += stride) {
-          const v = ch[i];
-          sumSq += v * v;
-          count++;
+          let sumSq = 0;
+          const stride = Math.max(1, Math.floor((s1 - s0) / 128));
+          let count = 0;
+          for (let i = s0; i < s1; i += stride) {
+            const v = ch[i];
+            sumSq += v * v;
+            count++;
+          }
+          const val = count > 0 ? Math.sqrt(sumSq / count) * clip.volume : 0;
+          if (val > rms[f]) rms[f] = val;
         }
-        const val = count > 0 ? Math.sqrt(sumSq / count) * clip.volume : 0;
-        if (val > rms[f]) rms[f] = val;
       }
     }
   } finally {
-    ctx.close().catch(() => {});
+    clipsBySource.clear();
   }
 
   return { fps, rms };

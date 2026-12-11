@@ -1,3 +1,6 @@
+import { backgroundMediaWork } from './backgroundMediaWork';
+import { canDecodeAudioInMemory, decodeAudioBlobCached } from '../audio/audioDecodeCache';
+
 export interface FastVideoMeta {
   duration: number;
   width: number;
@@ -93,9 +96,19 @@ export async function extractThumbnailsProgressive(
   frameCount = 6,
   delayMs = 0,
 ): Promise<string[]> {
+  return backgroundMediaWork.enqueue(() => extractThumbnailsSerial(
+    objectUrl, duration, width, height, onBatch, frameCount, delayMs,
+  ));
+}
+
+async function extractThumbnailsSerial(
+  objectUrl: string, duration: number, width: number, height: number,
+  onBatch: (thumbnails: string[]) => void, frameCount: number, delayMs: number,
+): Promise<string[]> {
   if (delayMs > 0) {
     await new Promise((r) => setTimeout(r, delayMs));
   }
+  await backgroundMediaWork.waitForIdle();
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
@@ -146,11 +159,13 @@ export async function extractThumbnailsProgressive(
     if (!ctx) return thumbnails;
 
     for (let i = 0; i < frameCount; i++) {
+      await backgroundMediaWork.waitForIdle();
       const t = Math.min(
         Math.max(0.1, duration - 0.1),
         Math.max(0.1, ((i + 0.15) / frameCount) * duration),
       );
       await seekVideo(video, t);
+      await backgroundMediaWork.waitForIdle();
       try {
         ctx.drawImage(video, 0, 0, thumbW, thumbH);
         const url = canvas.toDataURL('image/jpeg', 0.52);
@@ -214,19 +229,12 @@ export async function extractAudioMetadataAndWaveform(
   );
 
   // Decode actual peaks for files <= 35 MB to keep mobile memory safe
-  if (blob.size > 35 * 1024 * 1024) {
+  if (!canDecodeAudioInMemory(duration, blob.size, 35 * 1024 * 1024)) {
     return { duration, waveform: fallbackWave };
   }
 
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return { duration, waveform: fallbackWave };
-    const ctx = new AudioCtx();
-    try {
-      const buf = await blob.arrayBuffer();
-      const decoded = await ctx.decodeAudioData(buf);
+      const decoded = await decodeAudioBlobCached(blob);
       if (decoded.duration > 0) duration = decoded.duration;
       const ch = decoded.getChannelData(0);
       const step = Math.max(1, Math.floor(ch.length / barCount));
@@ -242,9 +250,6 @@ export async function extractAudioMetadataAndWaveform(
         wave.push(Math.max(0.12, Math.min(1, Number(peak.toFixed(2)))));
       }
       return { duration, waveform: wave };
-    } finally {
-      ctx.close().catch(() => {});
-    }
   } catch {
     return { duration, waveform: fallbackWave };
   }

@@ -89,6 +89,45 @@ export function createDefaultSpeedRamp(): SpeedRampConfig {
   };
 }
 
+/** Keep only an interval of the playback-direction curve, preserving boundary speeds. */
+export function sliceSpeedRamp(
+  ramp: SpeedRampConfig | undefined,
+  startProgress: number,
+  endProgress: number,
+): SpeedRampConfig {
+  const original = ramp || createDefaultSpeedRamp();
+  if (!original.enabled || !original.points || original.points.length < 2) return structuredClone(original);
+
+  const start = Math.max(0, Math.min(1, startProgress));
+  const end = Math.max(start, Math.min(1, endProgress));
+  const points = sanitizePoints(original.points);
+  const speedAt = (t: number) => {
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      if (t <= b.t && b.t > a.t) {
+        return a.speed + (b.speed - a.speed) * ((t - a.t) / (b.t - a.t));
+      }
+    }
+    return points[points.length - 1].speed;
+  };
+  const span = end - start;
+  if (span < 1e-9) {
+    const speed = speedAt(start);
+    return { ...original, preset: 'custom', points: [{ t: 0, speed }, { t: 1, speed }] };
+  }
+  return {
+    ...original,
+    preset: 'custom',
+    points: [
+      { t: 0, speed: speedAt(start) },
+      ...points.filter((p) => p.t > start && p.t < end)
+        .map((p) => ({ t: (p.t - start) / span, speed: p.speed })),
+      { t: 1, speed: speedAt(end) },
+    ],
+  };
+}
+
 function sanitizePoints(points: SpeedRampPoint[]): SpeedRampPoint[] {
   if (!points || points.length < 2) {
     return [
@@ -125,7 +164,7 @@ export function computeSpeedRampDuration(
   constantSpeed: number,
   ramp?: SpeedRampConfig,
 ): number {
-  const safeSpan = Math.max(0.05, sourceSpan);
+  const safeSpan = Math.max(1e-6, sourceSpan);
   if (!ramp || !ramp.enabled || !ramp.points || ramp.points.length < 2) {
     return safeSpan / Math.max(0.1, constantSpeed || 1);
   }
@@ -147,7 +186,7 @@ export function mapLocalTimeToSourceOffset(
   constantSpeed: number,
   ramp?: SpeedRampConfig,
 ): { sourceOffset: number; instantSpeed: number } {
-  const safeSpan = Math.max(0.05, sourceSpan);
+  const safeSpan = Math.max(1e-6, sourceSpan);
   if (!ramp || !ramp.enabled || !ramp.points || ramp.points.length < 2) {
     const spd = Math.max(0.1, constantSpeed || 1);
     return {

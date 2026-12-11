@@ -31,6 +31,11 @@ interface StoredMediaRecord {
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error('O armazenamento local demorou para responder. Tente novamente.'));
+    }, 12000);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
@@ -40,8 +45,20 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_MEDIA, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Erro ao abrir IndexedDB'));
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      if (expired) req.result.close();
+      else resolve(req.result);
+    };
+    req.onerror = () => {
+      clearTimeout(timer);
+      reject(req.error || new Error('Erro ao abrir IndexedDB'));
+    };
+    req.onblocked = () => {
+      clearTimeout(timer);
+      expired = true;
+      reject(new Error('Feche outras abas do editor e tente novamente.'));
+    };
   });
 }
 
@@ -196,10 +213,13 @@ export async function dbLoadAllMediaAssets(): Promise<Record<string, MediaAsset>
 
 export async function dbSaveProject(project: Project): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(STORE_PROJECTS, 'readwrite');
-  tx.objectStore(STORE_PROJECTS).put(project);
-  await txComplete(tx);
-  db.close();
+  try {
+    const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+    tx.objectStore(STORE_PROJECTS).put(project);
+    await txComplete(tx);
+  } finally {
+    db.close();
+  }
 }
 
 export async function dbLoadAllProjects(): Promise<Project[]> {
@@ -236,12 +256,13 @@ export async function dbDeleteProjectAndOrphanMedia(projectId: string): Promise<
 
   projectStore.delete(projectId);
 
-  const allMedia = (await reqToPromise(mediaStore.getAll())) as StoredMediaRecord[];
+  // Keys avoid materializing every source video/ArrayBuffer just to remove orphans.
+  const allMediaIds = await reqToPromise(mediaStore.getAllKeys());
   const deletedMediaIds: string[] = [];
-  for (const m of allMedia) {
-    if (!usedMediaIds.has(m.id)) {
-      mediaStore.delete(m.id);
-      deletedMediaIds.push(m.id);
+  for (const mediaId of allMediaIds) {
+    if (typeof mediaId === 'string' && !usedMediaIds.has(mediaId)) {
+      mediaStore.delete(mediaId);
+      deletedMediaIds.push(mediaId);
     }
   }
 

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowUp, Check, ChevronDown, Download, Loader2, X } from 'lucide-react';
-import { getMissingMediaRefs, getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { AlertCircle, ArrowUp, Check, ChevronDown, Download, Loader2, X } from 'lucide-react';
+import { getMissingMediaRefs, getTotalProjectDuration } from '../../engine/math/timelineOps';
 import type { PlaybackController } from '../../engine/playback/PlaybackController';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { ExportSettingsPopover } from './ExportSettingsPopover';
@@ -24,7 +24,7 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
   const [showPopover, setShowPopover] = useState(false);
 
   if (!project) return null;
-  const totalDuration = getTotalTimelineDuration(project.clips);
+  const totalDuration = getTotalProjectDuration(project);
 
   const handleClose = async () => {
     playback.pause();
@@ -34,8 +34,8 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
 
   const handleManualSave = async () => {
     const thumb = playback.captureThumbnailDataUrl();
-    await saveProjectNow(thumb);
-    showToast('Projeto salvo no dispositivo');
+    const saved = await saveProjectNow(thumb);
+    showToast(saved ? 'Projeto salvo no dispositivo' : 'Não foi possível salvar. Tente novamente ou faça um backup JSON.');
   };
 
   const handleStartExport = async () => {
@@ -55,7 +55,7 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
     // Persist project + full mediaCatalog + thumbnail to IndexedDB BEFORE export starts
     const thumb = playback.captureThumbnailDataUrl();
     await saveProjectNow(thumb);
-    setShowExportModal(true);
+    if (useEditorStore.getState().activeProjectId === project.id) setShowExportModal(true);
   };
 
   return (
@@ -87,6 +87,7 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
           type="button"
           data-testid="save-project-btn"
           onClick={handleManualSave}
+          title={saveStatus === 'unsaved' ? 'Falha ao salvar. Toque para tentar novamente.' : 'Salvar projeto'}
           style={{
             background: '#151518',
             border: '1px solid rgba(255,255,255,0.08)',
@@ -105,6 +106,11 @@ export const TopBar: React.FC<TopBarProps> = ({ playback }) => {
             <>
               <Loader2 size={12} className="animate-spin" />
               <span>Salvando</span>
+            </>
+          ) : saveStatus === 'unsaved' ? (
+            <>
+              <AlertCircle size={12} color="#fbbf24" />
+              <span style={{ color: '#fbbf24' }}>Não salvo</span>
             </>
           ) : (
             <>

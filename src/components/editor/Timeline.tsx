@@ -18,7 +18,6 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
-  MIN_TIMELINE_PX_PER_SEC,
   assignTimelineLanes,
   collectTimelineSnapTargets,
   computeFitTimelinePxPerSec,
@@ -43,6 +42,13 @@ import type { PlaybackController } from '../../engine/playback/PlaybackControlle
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import type { Project, SelectedLayerItem } from '../../types/editor';
 import { formatTimeShort } from '../../utils/format';
+import {
+  createTimelineIntervalIndex,
+  getVisibleReorderIndices,
+  getVisibleTimelineCells,
+  getVisibleTimelineLanes,
+  resolveTimelineRenderWindow,
+} from './timelineVirtualization';
 
 interface TimelineProps {
   playback: PlaybackController;
@@ -161,6 +167,10 @@ type ActiveDragOp =
 
 export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const project = useEditorStore(getActiveProjectFromStore);
+  return project ? <ProjectTimeline key={project.id} project={project} playback={playback} /> : null;
+};
+
+const ProjectTimeline: React.FC<TimelineProps & { project: Project }> = ({ playback, project }) => {
   const mediaMap = useEditorStore((s) => s.mediaMap);
   const selectedLayer = useEditorStore((s) => s.selectedLayer);
   const multiSelectMode = useEditorStore((s) => s.multiSelectMode);
@@ -195,7 +205,17 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(390);
-  const [rulerCenterSec, setRulerCenterSec] = useState(() => playback.getTime());
+  const [renderWindow, setRenderWindow] = useState(() =>
+    resolveTimelineRenderWindow(null, playback.getTime(), 390, pxPerSec),
+  );
+  const visibleWindow = resolveTimelineRenderWindow(renderWindow, playback.getTime(), containerWidth, pxPerSec);
+  const renderWindowRef = useRef(visibleWindow);
+  renderWindowRef.current = visibleWindow;
+  const tracksViewportRef = useRef<HTMLDivElement | null>(null);
+  const tracksScrollTopRef = useRef(0);
+  const [verticalWindow, setVerticalWindow] = useState({ start: -128, end: 436 });
+  const verticalWindowRef = useRef(verticalWindow);
+  const [pinnedClipId, setPinnedClipId] = useState<string | null>(null);
   const [uniformReorder, setUniformReorder] = useState<UniformReorderState | null>(null);
   const [activeSnapSec, setActiveSnapSec] = useState<number | null>(null);
   const lastSnapSecRef = useRef<number | null>(null);
@@ -204,7 +224,6 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const stripRefs = useRef<(HTMLDivElement | null)[]>([]);
   const centerOffsetRef = useRef(195);
   const pxPerSecRef = useRef(pxPerSec);
-  const rulerBucketRef = useRef(rulerCenterSec);
   const uniformReorderRef = useRef<UniformReorderState | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressCandidateRef = useRef<{
@@ -241,21 +260,47 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   useEffect(() => {
     return playback.subscribe((t) => {
       applyTrackTransform(t);
-      // Only re-window ruler ticks if scrolled far away (~15s buffer) so React stays 100% idle during playback!
-      const halfWindowSec = Math.max(
-        15,
-        (centerOffsetRef.current / Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSecRef.current)) * 1.4,
+      // Normal frames only move the strips. React updates when entering the overscan buffer.
+      const next = resolveTimelineRenderWindow(
+        renderWindowRef.current, t, centerOffsetRef.current * 2, pxPerSecRef.current,
       );
-      if (Math.abs(t - rulerBucketRef.current) > halfWindowSec) {
-        rulerBucketRef.current = t;
-        setRulerCenterSec(t);
+      if (next !== renderWindowRef.current) {
+        renderWindowRef.current = next;
+        setRenderWindow(next);
       }
     });
   }, [playback]);
 
   useLayoutEffect(() => {
     applyTrackTransform(playback.getTime());
-  }, [containerWidth, pxPerSec, project?.id, playback, uniformReorder]);
+  });
+
+  useLayoutEffect(() => {
+    setRenderWindow(renderWindowRef.current);
+  }, [containerWidth, pxPerSec]);
+
+  const updateVerticalWindow = (el: HTMLDivElement) => {
+    const top = el.scrollTop;
+    const bottom = top + el.clientHeight;
+    tracksScrollTopRef.current = top;
+    const current = verticalWindowRef.current;
+    if (top < current.start + 64 || bottom > current.end - 64) {
+      const next = { start: top - 128, end: bottom + 128 };
+      verticalWindowRef.current = next;
+      setVerticalWindow(next);
+    }
+  };
+
+  const isReordering = uniformReorder !== null;
+  useLayoutEffect(() => {
+    const el = tracksViewportRef.current;
+    if (!el) return;
+    el.scrollTop = tracksScrollTopRef.current;
+    updateVerticalWindow(el);
+    const ro = new ResizeObserver(() => updateVerticalWindow(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isReordering]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -302,21 +347,15 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const ticks = useMemo(() => {
     const arr: { t: number; major: boolean }[] = [];
     const maxT = Math.max(8, Math.ceil(totalDuration + Math.max(4, tickStepSec)));
-    const visibleSpan = Math.max(
-      24,
-      (containerWidth / Math.max(MIN_TIMELINE_PX_PER_SEC, pxPerSec)) * 3.2,
-    );
-    const startSec = Math.max(0, Math.floor((rulerCenterSec - visibleSpan) / tickStepSec) * tickStepSec);
-    const endSec = Math.min(maxT, Math.ceil((rulerCenterSec + visibleSpan) / tickStepSec) * tickStepSec);
+    const startSec = Math.max(0, Math.floor(visibleWindow.start / tickStepSec) * tickStepSec);
+    const endSec = Math.min(maxT, Math.ceil(visibleWindow.end / tickStepSec) * tickStepSec);
     for (let t = startSec; t <= endSec + 0.001; t += tickStepSec) {
       const rounded = Number(t.toFixed(2));
       const major = Math.round(rounded / tickStepSec) % 2 === 0;
       arr.push({ t: rounded, major });
     }
     return arr;
-  }, [totalDuration, tickStepSec, rulerCenterSec, containerWidth, pxPerSec]);
-
-  if (!project) return null;
+  }, [totalDuration, tickStepSec, visibleWindow.start, visibleWindow.end]);
 
   const centerOffsetPx = containerWidth / 2;
   const initialTrackTransform = `translate3d(${(centerOffsetPx - playback.getTime() * pxPerSec).toFixed(2)}px, 0, 0)`;
@@ -698,6 +737,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
     }
     if (playback.getIsPlaying()) playback.pause();
     dragOpRef.current = op;
+    setPinnedClipId(op.kind === 'multi-free-move' ? op.tappedItem.id : op.clipId);
   };
 
   const updateSnapGuide = (snappedTo: number | null) => {
@@ -869,6 +909,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       commitHistorySnapshot(op.beforeSnapshot);
     }
     dragOpRef.current = null;
+    setPinnedClipId(null);
   };
 
   const handleFreeLayerPointerDown = (
@@ -976,6 +1017,49 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
   const audioTrackH = Math.max(30, audioLanes.laneCount * 32 - 2);
   const textTrackH = Math.max(30, textLanes.laneCount * 32 - 2);
 
+  const videoIndex = useMemo(
+    () => createTimelineIntervalIndex(project.clips, getClipDuration), [project.clips],
+  );
+  const overlayIndex = useMemo(
+    () => createTimelineIntervalIndex(overlayClips, getOverlayClipDuration, overlayLanes.laneById),
+    [overlayClips, overlayLanes],
+  );
+  const adjIndex = useMemo(
+    () => createTimelineIntervalIndex(adjClips, (clip) => clip.duration, adjLanes.laneById),
+    [adjClips, adjLanes],
+  );
+  const audioIndex = useMemo(
+    () => createTimelineIntervalIndex(audioClips, getAudioClipDuration, audioLanes.laneById),
+    [audioClips, audioLanes],
+  );
+  const textIndex = useMemo(
+    () => createTimelineIntervalIndex(textClips, (clip) => clip.duration, textLanes.laneById),
+    [textClips, textLanes],
+  );
+  const videoOrderById = useMemo(
+    () => new Map(project.clips.map((clip, index) => [clip.id, index])), [project.clips],
+  );
+  // Keep all lane geometry; filtering before lane assignment would make layers jump vertically.
+  const overlayTop = 6 + 54 + 6;
+  const adjTop = overlayTop + overlayTrackH + 6;
+  const audioTop = adjTop + adjTrackH + 6;
+  const textTop = audioTop + audioTrackH + 6;
+  const lanesInView = (top: number, count: number) =>
+    getVisibleTimelineLanes(top, count, verticalWindow.start, verticalWindow.end);
+  const queryStart = visibleWindow.start - 12 / pxPerSec;
+  const queryEnd = visibleWindow.end + 12 / pxPerSec;
+  const visibleVideoClips = videoIndex.query(queryStart, queryEnd,
+    verticalWindow.start <= 60 && verticalWindow.end >= 6 ? { first: 0, last: 0 } : { first: 1, last: 0 },
+    pinnedClipId,
+  );
+  const visibleOverlays = overlayIndex.query(queryStart, queryEnd, lanesInView(overlayTop, overlayLanes.laneCount), pinnedClipId);
+  const visibleAdjustments = adjIndex.query(queryStart, queryEnd, lanesInView(adjTop, adjLanes.laneCount), pinnedClipId);
+  const visibleAudio = audioIndex.query(queryStart, queryEnd, lanesInView(audioTop, audioLanes.laneCount), pinnedClipId);
+  const visibleText = textIndex.query(queryStart, queryEnd, lanesInView(textTop, textLanes.laneCount), pinnedClipId);
+  const renderStartPx = visibleWindow.start * pxPerSec;
+  const renderEndPx = visibleWindow.end * pxPerSec;
+  const isMarkerVisible = (position: number) => position >= renderStartPx - 8 && position <= renderEndPx + 8;
+
   const reorderLayout = uniformReorder
     ? computeUniformTileStripLayout(
         uniformReorder.movingIds.length >= 2
@@ -988,10 +1072,28 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
       )
     : null;
 
+  const reorderIndices = uniformReorder && reorderLayout
+    ? getVisibleReorderIndices(
+        uniformReorder.movingIds.length >= 2 ? uniformReorder.remainingClips.length : project.clips.length,
+        reorderLayout.baseOffsetX, uniformReorder.scrollX, reorderLayout.stride, containerWidth,
+        uniformReorder.movingIds.length >= 2 ? undefined : uniformReorder.fromIndex,
+      )
+    : [];
+  const movingIds = uniformReorder?.movingIds;
+  const reorderBlockClips = useMemo(() => {
+    if (!movingIds || movingIds.length < 2) return [];
+    const movingSet = new Set(movingIds);
+    return project.clips.filter((clip) => movingSet.has(clip.id));
+  }, [project.clips, movingIds]);
+
   return (
     <div
       ref={containerRef}
       data-testid="timeline-container"
+      data-rendered-clips={isReordering
+        ? reorderIndices.length + (reorderBlockClips.length > 0 ? 1 : 0)
+        : visibleVideoClips.length + visibleOverlays.length + visibleAdjustments.length + visibleAudio.length + visibleText.length}
+      data-total-clips={project.clips.length + overlayClips.length + adjClips.length + audioClips.length + textClips.length}
       className="cc-timeline-container"
       onPointerDown={handleContainerPointerDown}
       onPointerMove={handleContainerPointerMove}
@@ -1044,8 +1146,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
             {uniformReorder.movingIds.length >= 2 ? (
               (() => {
-                const movingSet = new Set(uniformReorder.movingIds);
-                const blockClips = project.clips.filter((c) => movingSet.has(c.id));
+                const blockClips = reorderBlockClips;
                 const blockDur = blockClips.reduce((acc, c) => acc + getClipDuration(c), 0);
                 const firstClip = blockClips[0];
                 const firstAsset = firstClip ? mediaMap[firstClip.mediaId] : undefined;
@@ -1059,10 +1160,11 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 );
                 return (
                   <>
-                    {uniformReorder.remainingClips.map((clip, rIdx) => {
+                    {reorderIndices.map((rIdx) => {
+                      const clip = uniformReorder.remainingClips[rIdx];
                       const dur = getClipDuration(clip);
                       const slot = rIdx >= uniformReorder.toIndex ? rIdx + 1 : rIdx;
-                      const origIdx = project.clips.findIndex((c) => c.id === clip.id);
+                      const origIdx = videoOrderById.get(clip.id) ?? 0;
                       const thumbSrc = mediaMap[clip.mediaId]?.thumbnails?.[0];
                       const left =
                         reorderLayout.baseOffsetX -
@@ -1209,7 +1311,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 );
               })()
             ) : (
-              project.clips.map((clip, idx) => {
+              reorderIndices.map((idx) => {
+                const clip = project.clips[idx];
                 const dur = getClipDuration(clip);
                 const asset = mediaMap[clip.mediaId];
                 const thumbs = asset?.thumbnails ?? [];
@@ -1509,6 +1612,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
       {/* Scrollable Multi-Layer Tracks (4 CapCut Layers: Vídeo, Efeito/Ajuste, Áudio, Legendas) */}
       <div
+        ref={tracksViewportRef}
+        onScroll={(e) => updateVerticalWindow(e.currentTarget)}
         className="no-scrollbar"
         style={{
           flex: 1,
@@ -1568,7 +1673,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               willChange: 'transform',
             }}
           >
-            {project.clips.map((clip, clipIdx) => {
+            {visibleVideoClips.map(({ item: clip, index: clipIdx }) => {
               const dur = getClipDuration(clip);
               const left = clip.timelineStart * pxPerSec;
               const width = Math.max(3, dur * pxPerSec);
@@ -1580,8 +1685,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   selectedLayer.id === clip.id);
               const asset = mediaMap[clip.mediaId];
               const thumbs = asset?.thumbnails ?? [];
-              const thumbCount =
-                width < 18 ? 1 : Math.max(1, Math.min(60, Math.ceil(width / 42)));
+              const thumbCount = Math.max(1, Math.ceil(width / 42));
+              const visibleThumbs = getVisibleTimelineCells(left, width, thumbCount, renderStartPx, renderEndPx);
 
               const inWidth =
                 clip.animation.inType !== 'none'
@@ -1624,7 +1729,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                       borderRadius: 4,
                     }}
                   >
-                    {Array.from({ length: thumbCount }).map((_, idx) => {
+                    {visibleThumbs.map(({ index: idx, left: cellLeft, width: cellWidth }) => {
                       const thumbSrc =
                         thumbs.length > 0
                           ? thumbs[
@@ -1641,8 +1746,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                           alt=""
                           draggable={false}
                           style={{
-                            flex: '1 1 0',
-                            minWidth: 0,
+                            position: 'absolute',
+                            left: cellLeft,
+                            width: cellWidth,
                             height: '100%',
                             objectFit: 'cover',
                             pointerEvents: 'none',
@@ -1652,7 +1758,10 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                         <div
                           key={idx}
                           style={{
-                            flex: 1,
+                            position: 'absolute',
+                            left: cellLeft,
+                            width: cellWidth,
+                            height: '100%',
                             background: 'linear-gradient(135deg, #1f242c, #14161a)',
                           }}
                         />
@@ -1687,7 +1796,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   )}
 
                   {/* Keyframe Diamond Markers (Vegas/CapCut Zoom Keyframes) */}
-                  {(clip.keyframes || []).map((kf) => (
+                  {(clip.keyframes || []).filter((kf) =>
+                    isMarkerVisible(left + Math.max(4, Math.min(width - 4, kf.time * pxPerSec))),
+                  ).map((kf) => (
                     <div
                       key={kf.id}
                       title={`Keyframe ${kf.time.toFixed(1)}s · ${Math.round(kf.zoom * 100)}%`}
@@ -1847,12 +1958,14 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
             {/* Transition [|] Nodes between consecutive video clips */}
             {!uniformReorder &&
-              project.clips.slice(0, -1).map((clip, idx) => {
+              visibleVideoClips.map(({ item: clip, index: idx }) => {
                 const nextClip = project.clips[idx + 1];
+                if (!nextClip) return null;
                 const prevW = getClipDuration(clip) * pxPerSec;
                 const nextW = nextClip ? getClipDuration(nextClip) * pxPerSec : 0;
                 if (prevW < 24 || nextW < 24) return null;
                 const boundaryX = (clip.timelineStart + getClipDuration(clip)) * pxPerSec;
+                if (!isMarkerVisible(boundaryX)) return null;
                 const hasTransition =
                   !!clip.transitionOut && clip.transitionOut.type !== 'none';
                 return (
@@ -1941,7 +2054,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               willChange: 'transform',
             }}
           >
-            {overlayClips.map((ov) => {
+            {visibleOverlays.map(({ item: ov }) => {
               const dur = getOverlayClipDuration(ov);
               const left = ov.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
@@ -2081,7 +2194,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               willChange: 'transform',
             }}
           >
-            {adjClips.map((adj) => {
+            {visibleAdjustments.map(({ item: adj }) => {
               const left = adj.timelineStart * pxPerSec;
               const width = Math.max(6, adj.duration * pxPerSec);
               const lane = adjLanes.laneById[adj.id] ?? 0;
@@ -2210,7 +2323,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               willChange: 'transform',
             }}
           >
-            {audioClips.map((aud) => {
+            {visibleAudio.map(({ item: aud }) => {
               const dur = getAudioClipDuration(aud);
               const left = aud.timelineStart * pxPerSec;
               const width = Math.max(6, dur * pxPerSec);
@@ -2221,6 +2334,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                 selectedLayer?.kind === 'audio' &&
                 selectedLayer.id === aud.id;
               const wave = mediaMap[aud.mediaId]?.waveform ?? [];
+              const waveWidth = Math.max(0, width - 8);
+              const waveCount = Math.min(wave.length, Math.max(1, Math.floor(waveWidth / 4)));
+              const visibleWave = getVisibleTimelineCells(left + 4, waveWidth, waveCount, renderStartPx, renderEndPx);
 
               return (
                 <div
@@ -2254,6 +2370,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                   {/* Visual Waveform Bars */}
                   {wave.length > 0 && (
                     <div
+                      data-testid={`timeline-waveform-${aud.id}`}
+                      data-rendered-bars={visibleWave.length}
                       style={{
                         position: 'absolute',
                         inset: '2px 4px',
@@ -2265,13 +2383,16 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                         overflow: 'hidden',
                       }}
                     >
-                      {wave.map((amp, i) => (
+                      {visibleWave.map(({ index: i, left: cellLeft, width: cellWidth }) => (
                         <div
                           key={i}
                           style={{
-                            flex: 1,
-                            minWidth: 1.5,
-                            height: `${Math.round(amp * 100)}%`,
+                            position: 'absolute',
+                            left: cellLeft,
+                            width: Math.max(1, cellWidth - 2),
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            height: `${Math.round(wave[Math.min(wave.length - 1, Math.floor(i / waveCount * wave.length))] * 100)}%`,
                             background: '#34d399',
                             borderRadius: 1,
                           }}
@@ -2367,7 +2488,8 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
 
                   {/* Beat Marker Dots (Yellow CapCut Beats) */}
                   {(aud.beats || [])
-                    .filter((b) => b >= aud.trimStart && b <= aud.trimEnd)
+                    .filter((b) => b >= aud.trimStart && b <= aud.trimEnd &&
+                      isMarkerVisible(left + Math.max(2, Math.min(width - 2, (b - aud.trimStart) * pxPerSec))))
                     .map((b, idx) => (
                       <div
                         key={idx}
@@ -2388,7 +2510,9 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
                     ))}
 
                   {/* Volume Keyframe Diamonds */}
-                  {(aud.volumeKeyframes || []).map((vkf) => (
+                  {(aud.volumeKeyframes || []).filter((vkf) =>
+                    isMarkerVisible(left + Math.max(3, Math.min(width - 3, vkf.time * pxPerSec))),
+                  ).map((vkf) => (
                     <div
                       key={vkf.id}
                       style={{
@@ -2485,7 +2609,7 @@ export const Timeline: React.FC<TimelineProps> = ({ playback }) => {
               willChange: 'transform',
             }}
           >
-            {textClips.map((txt) => {
+            {visibleText.map(({ item: txt }) => {
               const left = txt.timelineStart * pxPerSec;
               const width = Math.max(6, txt.duration * pxPerSec);
               const lane = textLanes.laneById[txt.id] ?? 0;

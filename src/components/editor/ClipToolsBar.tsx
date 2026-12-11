@@ -727,6 +727,12 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
         onClick: () => setActiveDrawer('color-match', 'clip'),
       },
       {
+        id: 'filters',
+        label: 'Filtros',
+        icon: Palette,
+        onClick: () => setActiveDrawer('filters', 'clip'),
+      },
+      {
         id: 'to-overlay',
         label: 'Camada 2',
         icon: Layers,
@@ -937,6 +943,12 @@ export const ClipToolsBar: React.FC<ClipToolsBarProps> = ({ playback }) => {
       label: 'Efeitos',
       icon: Sparkles,
       onClick: () => setActiveDrawer('effects'),
+    },
+    {
+      id: 'filters',
+      label: 'Filtros',
+      icon: Palette,
+      onClick: () => setActiveDrawer('filters', 'global'),
     },
     {
       id: 'adjust-layer',

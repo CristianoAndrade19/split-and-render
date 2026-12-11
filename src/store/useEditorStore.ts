@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { createProjectSaveQueue } from './projectSaveQueue';
 import {
   EFFECT_PRESET_LABELS,
   cloneAdjustments,
@@ -159,6 +160,7 @@ export type SaveStatus = 'saved' | 'saving' | 'unsaved';
 
 interface EditorState {
   initialized: boolean;
+  initializationError: string | null;
   projects: Project[];
   mediaMap: Record<string, MediaAsset>;
   activeProjectId: string | null;
@@ -208,7 +210,7 @@ interface EditorState {
   renameProject: (projectId: string, name: string) => Promise<void>;
   duplicateProject: (projectId: string) => Promise<void>;
   deleteProject: (projectId: string) => Promise<void>;
-  saveProjectNow: (thumbnailDataUrl?: string) => Promise<void>;
+  saveProjectNow: (thumbnailDataUrl?: string) => Promise<boolean>;
 
   // Selection & UI
   selectClip: (clipId: string | null) => void;
@@ -358,7 +360,7 @@ interface EditorState {
     patch: Partial<AudioDuckingConfig>,
     commit?: boolean,
   ) => void;
-  upsertAudioVolumeKeyframe: (audioClipId: string, timeLocal: number, volume: number) => void;
+  upsertAudioVolumeKeyframe: (audioClipId: string, timeLocal: number, volume: number, commit?: boolean) => void;
   deleteAudioVolumeKeyframe: (audioClipId: string, kfId: string) => void;
 
   // Text / Subtitles Layer clips
@@ -443,20 +445,27 @@ export function resolveBackAction(state: {
   return null;
 }
 
-let saveTimer: number | null = null;
 let toastTimer: number | null = null;
 
-function scheduleAutoSave(project: Project, set: (partial: Partial<EditorState>) => void) {
-  set({ saveStatus: 'saving' });
-  if (saveTimer !== null) clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(async () => {
-    try {
-      await dbSaveProject(project);
-      set({ saveStatus: 'saved' });
-    } catch {
-      set({ saveStatus: 'unsaved' });
+const projectSaves = createProjectSaveQueue<Project>({
+  write: dbSaveProject,
+  onStatus: (projectId, saveStatus) => {
+    const state = useEditorStore.getState();
+    if (state.activeProjectId === projectId && state.saveStatus !== saveStatus) {
+      useEditorStore.setState({ saveStatus });
     }
-  }, 650);
+  },
+});
+
+export function flushPendingProjectSaves(): Promise<boolean[]> {
+  return projectSaves.flushAll();
+}
+
+function scheduleAutoSave(project: Project, _set: (partial: Partial<EditorState>) => void) {
+  // Callers often pass the object from before replaceActiveProject stamped it.
+  // Persist the current immutable snapshot, including catalog/thumbnail updates.
+  const current = useEditorStore.getState().projects.find((item) => item.id === project.id);
+  if (current) projectSaves.schedule(current);
 }
 
 function getActiveProject(state: EditorState): Project | null {
@@ -699,6 +708,7 @@ function buildClipFromAsset(asset: MediaAsset): TimelineClip {
 }
 
 export const useEditorStore = create<EditorState>((set, get) => {
+  let initializationTask: Promise<void> | null = null;
   const handleBackgroundThumbs = (mediaId: string, thumbnails: string[]) => {
     const projectsToPersist: Project[] = [];
     set((state) => {
@@ -736,12 +746,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
       return { mediaMap: nextMediaMap, projects: nextProjects };
     });
     for (const p of projectsToPersist) {
-      void dbSaveProject(p).catch(() => {});
+      scheduleAutoSave(p, set);
     }
   };
 
   return {
     initialized: false,
+    initializationError: null,
     projects: [],
     mediaMap: {},
     activeProjectId: null,
@@ -771,20 +782,23 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     initStore: async () => {
       if (get().initialized) return;
-      const withTimeout = <T,>(promise: Promise<T>, fallback: T, ms = 6000): Promise<T> =>
-        Promise.race([
-          promise.catch(() => fallback),
-          new Promise<T>((resolve) => window.setTimeout(() => resolve(fallback), ms)),
+      if (initializationTask) return initializationTask;
+      set({ initializationError: null });
+      initializationTask = (async () => {
+        const [projects, media] = await Promise.allSettled([
+          dbLoadAllProjects(), dbLoadAllMediaAssets(),
         ]);
-      try {
-        const [projects, mediaMap] = await Promise.all([
-          withTimeout(dbLoadAllProjects(), [] as Project[]),
-          withTimeout(dbLoadAllMediaAssets(), {} as Record<string, MediaAsset>),
-        ]);
-        set({ projects, mediaMap, initialized: true });
-      } catch {
-        set({ initialized: true });
-      }
+        if (projects.status === 'fulfilled' && media.status === 'fulfilled') {
+          set({ projects: projects.value, mediaMap: media.value, initialized: true });
+        } else {
+          if (media.status === 'fulfilled') {
+            for (const asset of Object.values(media.value)) URL.revokeObjectURL(asset.objectUrl);
+          }
+          // Failure is recoverable; an unread database must never look empty.
+          set({ initializationError: 'Não foi possível carregar seus projetos. Tente novamente para abrir o armazenamento local.' });
+        }
+      })().finally(() => { initializationTask = null; });
+      return initializationTask;
     },
 
     showToast: (msg: string) => {
@@ -1008,8 +1022,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
       proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
       proj.mediaCatalog = mergeMediaCatalog(proj.mediaCatalog, assets);
 
-      void dbSaveProject(proj).catch(() => {});
-
       const firstClipId = proj.clips[0]?.id ?? null;
       set((state) => ({
         mediaMap: newMediaMap,
@@ -1025,6 +1037,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         saveStatus: 'saved',
         showMediaPicker: false,
       }));
+      scheduleAutoSave(proj, set);
+      void projectSaves.flush(proj.id);
     },
 
     createProjectWithSampleClips: async () => {
@@ -1050,8 +1064,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
       proj.clips = recomputeTimelineStarts(assets.map(buildClipFromAsset));
       proj.mediaCatalog = mergeMediaCatalog(proj.mediaCatalog, assets);
 
-      void dbSaveProject(proj).catch(() => {});
-
       const firstClipId = proj.clips[0]?.id ?? null;
       set((state) => ({
         mediaMap: newMediaMap,
@@ -1067,6 +1079,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         saveStatus: 'saved',
         showMediaPicker: false,
       }));
+      scheduleAutoSave(proj, set);
+      void projectSaves.flush(proj.id);
     },
 
     addMediaFilesToActiveProject: async (files) => {
@@ -1223,13 +1237,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
         showRelinkModal: missing.length > 0,
         undoStack: [],
         redoStack: [],
-        saveStatus: 'saved',
+        saveStatus: projectSaves.getStatus(proj.id),
         isFullscreenPreview: false,
       });
     },
 
     closeProject: async (thumbnailDataUrl) => {
-      await get().saveProjectNow(thumbnailDataUrl);
+      const closingId = get().activeProjectId;
+      const saved = await get().saveProjectNow(thumbnailDataUrl);
+      if (get().activeProjectId !== closingId) return;
+      if (!saved) {
+        get().showToast('Não foi possível salvar. Seu projeto continua aberto para tentar novamente.');
+        return;
+      }
       set({
         activeProjectId: null,
         selectedClipId: null,
@@ -1301,10 +1321,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const target = get().projects.find((p) => p.id === projectId);
       if (!target) return;
       const updated = { ...target, name: clean, updatedAt: Date.now() };
-      await dbSaveProject(updated);
       set((s) => ({
         projects: s.projects.map((p) => (p.id === projectId ? updated : p)),
       }));
+      scheduleAutoSave(updated, set);
+      await projectSaves.flush(projectId);
     },
 
     duplicateProject: async (projectId) => {
@@ -1324,7 +1345,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     deleteProject: async (projectId) => {
-      const deletedMediaIds = await dbDeleteProjectAndOrphanMedia(projectId);
+      await projectSaves.cancel(projectId);
+      let deletedMediaIds: string[];
+      try {
+        deletedMediaIds = await dbDeleteProjectAndOrphanMedia(projectId);
+      } catch (error) {
+        projectSaves.forget(projectId);
+        const current = get().projects.find((p) => p.id === projectId);
+        if (current) scheduleAutoSave(current, set);
+        throw error;
+      }
       set((s) => {
         const nextMedia = { ...s.mediaMap };
         for (const mId of deletedMediaIds) {
@@ -1339,32 +1369,24 @@ export const useEditorStore = create<EditorState>((set, get) => {
           activeProjectId: s.activeProjectId === projectId ? null : s.activeProjectId,
         };
       });
+      projectSaves.forget(projectId);
     },
 
     saveProjectNow: async (thumbnailDataUrl) => {
       const state = get();
       const project = getActiveProject(state);
-      if (!project) return;
-      if (saveTimer !== null) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      set({ saveStatus: 'saving' });
+      if (!project) return false;
       const enriched = backfillProjectMediaCatalog(project, state.mediaMap);
       const stamped: Project = {
         ...enriched,
         updatedAt: Date.now(),
         ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
       };
-      try {
-        await dbSaveProject(stamped);
-        set((s) => ({
-          saveStatus: 'saved',
-          projects: s.projects.map((p) => (p.id === stamped.id ? stamped : p)),
-        }));
-      } catch {
-        set({ saveStatus: 'unsaved' });
-      }
+      // Apply metadata before awaiting I/O. A completed save never replaces edits
+      // performed while IndexedDB was writing an earlier revision.
+      set((s) => ({ projects: s.projects.map((p) => p.id === stamped.id ? stamped : p) }));
+      projectSaves.schedule(stamped);
+      return await projectSaves.flush(stamped.id);
     },
 
     selectClip: (clipId) =>
@@ -3086,7 +3108,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
       set({ isDetectingBeats: true });
       try {
-        const res = await detectBeatsFromBlob(asset.blob, sensitivity);
+        const res = await detectBeatsFromBlob(asset.blob, sensitivity, asset.duration);
         const freshState = get();
         const freshProject = getActiveProject(freshState);
         if (!freshProject) return;
@@ -3216,7 +3238,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       scheduleAutoSave(updated, set);
     },
 
-    upsertAudioVolumeKeyframe: (audioClipId, timeLocal, volume) => {
+    upsertAudioVolumeKeyframe: (audioClipId, timeLocal, volume, commit = true) => {
       const state = get();
       const project = getActiveProject(state);
       if (!project) return;
@@ -3240,7 +3262,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           return { ...a, volumeKeyframes: list };
         }),
       };
-      set(replaceActiveProject(state, updated, project));
+      set(replaceActiveProject(state, updated, commit ? project : undefined));
       scheduleAutoSave(updated, set);
     },
 

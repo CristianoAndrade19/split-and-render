@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Move, RotateCw, SplitSquareHorizontal } from 'lucide-react';
 import { hasAnyAdjustment } from '../../constants/adjustments';
-import { resolveAspectNumber } from '../../engine/export/VideoExporter';
+import { resolveAspectNumber } from '../../engine/export/exportSettings';
 import {
   MAX_KEYFRAME_ZOOM,
   getClipDuration,
@@ -182,10 +182,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         overlay.style.height = `${roundH}px`;
       }
 
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
+      rendererRef.current?.setPreviewSize(targetW, targetH);
       if (overlay && (overlay.width !== targetW || overlay.height !== targetH)) {
         overlay.width = targetW;
         overlay.height = targetH;
@@ -663,7 +660,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           ...directBgStyle,
         }}
       >
-        {/* Zero-copy Native Hardware <video> Stage (60fps AVPlayerLayer on iOS Metal / GPU overlay on Chrome) */}
+        {/* Native video stage for scenes that do not require shader composition. */}
         <div
           ref={videoStageRef}
           data-testid="direct-video-stage"
@@ -676,7 +673,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
           }}
         />
 
-        {/* GPU CSS Color Grade, Effects & Vignette Overlays for Direct Hardware / Turbo 60fps Mode */}
+        {/* DOM overlays used by native video composition. */}
         <div
           ref={colorOverlayRef}
           data-testid="color-overlay-layer"
@@ -1104,7 +1101,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         )}
       </div>
 
-      {/* Live Preview Engine Mode Pill — 1-tap toggle for ⚡ TURBO 60fps Hardware Playback */}
+      {/* Turbo lowers the preview shader resolution while retaining every edit. */}
       <button
         type="button"
         data-testid="preview-480p-badge"
@@ -1114,8 +1111,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         }}
         title={
           turboMode
-            ? 'Turbo 60fps ativo: playback sempre em hardware direto (shaders completos ao pausar e na exportação). Toque para voltar ao Auto.'
-            : 'Toque para ativar ⚡ Turbo 60fps (força playback em hardware direto mesmo com efeitos pesados)'
+            ? 'Turbo ativo: reduz a resolução interna durante a reprodução e mantém efeitos, máscaras e sobreposições. Pausa e exportação mantêm sua resolução. Toque para voltar ao Auto.'
+            : 'Ativar Turbo: resolução interna menor para reduzir o custo da prévia, preservando todas as edições. A fluidez depende do dispositivo e do vídeo.'
         }
         style={{
           position: 'absolute',
@@ -1141,17 +1138,17 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         {turboMode ? (
           <>
             <span>⚡ TURBO</span>
-            <span style={{ color: '#34d399' }}>60fps</span>
+            <span style={{ color: '#34d399' }}>{isPlaying ? 'PRÉVIA LEVE' : 'PAUSADO'}</span>
           </>
         ) : renderMode === 'hardware' ? (
           <>
             <span>DIRETO</span>
-            <span style={{ color: '#34d399' }}>60fps</span>
+            <span style={{ color: '#34d399' }}>VÍDEO</span>
           </>
         ) : !isPlaying ? (
           <>
             <span>GPU</span>
-            <span style={{ color: '#00E5DF' }}>EXATO</span>
+            <span style={{ color: '#00E5DF' }}>PRÉVIA</span>
           </>
         ) : (
           <>

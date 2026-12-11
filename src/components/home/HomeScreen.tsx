@@ -12,14 +12,14 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  User,
-  Bell,
+  CircleHelp,
+  X,
 } from 'lucide-react';
 import {
   deleteOpfsExportFile,
   findRecoverableOpfsExport,
 } from '../../engine/export/opfsExportSink';
-import { getMissingMediaRefs, getTotalTimelineDuration } from '../../engine/math/timelineOps';
+import { getMissingMediaRefs, getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { useEditorStore } from '../../store/useEditorStore';
 import { formatBytes, formatProjectDate, formatTimeShort } from '../../utils/format';
 
@@ -37,6 +37,7 @@ export const HomeScreen: React.FC = () => {
   const showToast = useEditorStore((s) => s.showToast);
 
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const helpDialogRef = useRef<HTMLDialogElement | null>(null);
   const [menuProjectId, setMenuProjectId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
@@ -81,6 +82,8 @@ export const HomeScreen: React.FC = () => {
     setLoadingDemo(true);
     try {
       await createProjectWithSampleClips();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Não foi possível abrir os exemplos');
     } finally {
       setLoadingDemo(false);
     }
@@ -91,7 +94,11 @@ export const HomeScreen: React.FC = () => {
     if (!proj) return 0;
     const seen = new Set<string>();
     let total = 0;
-    for (const c of proj.clips) {
+    const references = [
+      ...proj.clips, ...(proj.overlayClips || []), ...(proj.audioClips || []),
+      ...(proj.canvasBackground.imageMediaId ? [{ mediaId: proj.canvasBackground.imageMediaId }] : []),
+    ];
+    for (const c of references) {
       if (!seen.has(c.mediaId)) {
         seen.add(c.mediaId);
         total += mediaMap[c.mediaId]?.sizeBytes ?? proj.mediaCatalog?.[c.mediaId]?.sizeBytes ?? 0;
@@ -110,6 +117,19 @@ export const HomeScreen: React.FC = () => {
         color: '#ffffff',
       }}
     >
+      <dialog ref={helpDialogRef} aria-labelledby="studio-help-title" style={{
+        background: '#17171b', color: '#ffffff', border: '1px solid #3f3f46',
+        borderRadius: 16, padding: 22, maxWidth: 380, width: 'calc(100% - 48px)', lineHeight: 1.5,
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h2 id="studio-help-title" style={{ fontSize: 18, margin: 0 }}>Seu estúdio</h2>
+          <button type="button" className="cc-icon-btn" aria-label="Fechar ajuda" onClick={() => helpDialogRef.current?.close()}><X size={20} /></button>
+        </div>
+        <p>Crie um projeto com seus vídeos ou explore os exemplos. Toque em um clipe para cortar, ajustar a cor e adicionar movimento.</p>
+        <p>Os projetos são salvos neste navegador. Use o menu do projeto para guardar um backup da edição e mantenha os arquivos originais: eles não estão dentro do backup.</p>
+        <p>Arquivos grandes podem precisar ser reconectados quando você voltar. Seus cortes e ajustes continuam no projeto.</p>
+        <p>Ao exportar, confira a prévia e toque em Baixar ou Compartilhar para guardar o vídeo no dispositivo.</p>
+      </dialog>
       <input
         ref={backupInputRef}
         type="file"
@@ -430,7 +450,7 @@ export const HomeScreen: React.FC = () => {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {projects.map((proj) => {
-              const duration = getTotalTimelineDuration(proj.clips);
+              const duration = getTotalProjectDuration(proj);
               const sizeStr = formatBytes(getProjectSizeBytes(proj.id));
               const missingCount = getMissingMediaRefs(proj, mediaMap).length;
               const thumb =
@@ -656,20 +676,18 @@ export const HomeScreen: React.FC = () => {
         }}
       >
         {[
-          { label: 'Editar', icon: Scissors, active: true },
-          { label: 'Modelos', icon: Sparkles, active: false },
-          { label: 'Caixa de entrada', icon: Bell, active: false },
-          { label: 'Eu', icon: User, active: false },
+          { label: 'Novo projeto', icon: Scissors, active: true, onClick: () => setShowMediaPicker(true) },
+          { label: 'Exemplos', icon: Sparkles, active: false, onClick: () => void handleLoadDemo() },
+          { label: 'Restaurar', icon: Upload, active: false, onClick: () => backupInputRef.current?.click() },
+          { label: 'Ajuda', icon: CircleHelp, active: false, onClick: () => helpDialogRef.current?.showModal() },
         ].map((tab) => {
           const Icon = tab.icon;
           return (
             <button
               key={tab.label}
               type="button"
-              onClick={() => {
-                if (tab.label === 'Editar') return;
-                if (tab.label === 'Modelos') handleLoadDemo();
-              }}
+              onClick={tab.onClick}
+              disabled={tab.label === 'Exemplos' && loadingDemo}
               style={{
                 background: 'transparent',
                 border: 'none',

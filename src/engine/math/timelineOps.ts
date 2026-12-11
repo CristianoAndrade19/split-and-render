@@ -31,6 +31,7 @@ import {
   computeSpeedRampDuration,
   createDefaultSpeedRamp,
   mapLocalTimeToSourceOffset,
+  sliceSpeedRamp,
 } from './speedRamp';
 
 export const MIN_CLIP_DURATION_SEC = 0.1;
@@ -429,7 +430,7 @@ export function matchFilesToMissingMedia(
 export function getClipDuration(
   clip: Pick<TimelineClip, 'trimStart' | 'trimEnd' | 'speed' | 'speedRamp'>,
 ): number {
-  const sourceSpan = Math.max(0.05, clip.trimEnd - clip.trimStart);
+  const sourceSpan = Math.max(1e-6, clip.trimEnd - clip.trimStart);
   return Math.max(
     MIN_CLIP_DURATION_SEC,
     computeSpeedRampDuration(sourceSpan, clip.speed || 1, clip.speedRamp),
@@ -494,7 +495,7 @@ export function resolveClipSourceTime(
   if (clip.isFreezeFrame) {
     return { sourceTime: 0, instantSpeed: 1 };
   }
-  const sourceSpan = Math.max(0.05, clip.trimEnd - clip.trimStart);
+  const sourceSpan = Math.max(1e-6, clip.trimEnd - clip.trimStart);
   const { sourceOffset, instantSpeed } = mapLocalTimeToSourceOffset(
     localTime,
     sourceSpan,
@@ -1211,10 +1212,20 @@ export function splitClipAtPlayhead(
     return null;
   }
 
-  const splitSourceTime = target.isFreezeFrame
-    ? target.trimStart + localTime
-    : resolveClipSourceTime(target, localTime).sourceTime;
+  // Still images use a virtual source span for their duration. Their render
+  // source stays at frame zero, but their cut must honor the same time map.
+  const splitSourceTime = resolveClipSourceTime(
+    target.isFreezeFrame ? { ...target, isFreezeFrame: false } : target,
+    localTime,
+  ).sourceTime;
   const rightId = generateId();
+
+  // Ramp coordinates advance in playback direction, including reversed clips.
+  // Reusing the full curve on each half changes both the cut time and motion.
+  const sourceSpan = Math.max(1e-6, target.trimEnd - target.trimStart);
+  const splitProgress = target.reversed
+    ? (target.trimEnd - splitSourceTime) / sourceSpan
+    : (splitSourceTime - target.trimStart) / sourceSpan;
 
   const kfs = target.keyframes || [];
   let leftKeyframes: TransformKeyframe[] = [];
@@ -1261,7 +1272,7 @@ export function splitClipAtPlayhead(
     trimEnd: leftTrimEnd,
     crop: { ...(target.crop || createDefaultCrop()) },
     mask: { ...(target.mask || createDefaultMask('adjustment')) },
-    speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
+    speedRamp: sliceSpeedRamp(target.speedRamp, 0, splitProgress),
     keyframes: leftKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
     effectPresets: [...(target.effectPresets || [])],
@@ -1282,7 +1293,7 @@ export function splitClipAtPlayhead(
     trimEnd: rightTrimEnd,
     crop: { ...(target.crop || createDefaultCrop()) },
     mask: { ...(target.mask || createDefaultMask('adjustment')) },
-    speedRamp: structuredClone(target.speedRamp || createDefaultSpeedRamp()),
+    speedRamp: sliceSpeedRamp(target.speedRamp, splitProgress, 1),
     keyframes: rightKeyframes,
     adjustments: cloneAdjustments(target.adjustments),
     effectPresets: [...(target.effectPresets || [])],

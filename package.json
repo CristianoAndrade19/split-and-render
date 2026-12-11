@@ -1,15 +1,20 @@
 {
   "name": "capcut-mobile-clone",
   "private": true,
-  "version": "1.17.0",
+  "version": "1.19.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "check": "npm test && npm run build",
     "cap:sync": "npx cap sync",
     "deploy": "npm run build && gh-pages -d docs -t"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "dependencies": {
     "@capacitor/core": "^7.4.0",

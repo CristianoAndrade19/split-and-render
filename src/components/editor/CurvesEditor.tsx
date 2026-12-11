@@ -3,21 +3,26 @@ import { RotateCcw } from 'lucide-react';
 import { CURVE_CHANNELS } from '../../constants/adjustments';
 import { evaluateCurveLut256 } from '../../engine/math/curvesLut';
 import type { CurveChannelKey, CurvePoint, CurvesValues } from '../../types/editor';
+import { useCommitGesture } from '../../hooks/useCommitGesture';
 
 interface CurvesEditorProps {
   curves: CurvesValues;
   onChange: (next: CurvesValues) => void;
   onCommitStart?: () => void;
+  onCommitEnd?: () => void;
 }
 
 export const CurvesEditor: React.FC<CurvesEditorProps> = ({
   curves,
   onChange,
   onCommitStart,
+  onCommitEnd,
 }) => {
   const [channel, setChannel] = useState<CurveChannelKey>('master');
   const [activePtIdx, setActivePtIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const gesture = useCommitGesture(onCommitStart, onCommitEnd);
+  const pointerIdRef = useRef<number | null>(null);
 
   const points = curves[channel];
   const activeChannelMeta = CURVE_CHANNELS.find((c) => c.key === channel)!;
@@ -44,9 +49,11 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.button !== 0 || pointerIdRef.current !== null) return;
     e.stopPropagation();
+    pointerIdRef.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
-    onCommitStart?.();
+    gesture.begin();
     const pt = toNormalized(e.clientX, e.clientY);
 
     // Find closest existing point within radius
@@ -74,7 +81,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (activePtIdx === null) return;
+    if (activePtIdx === null || pointerIdRef.current !== e.pointerId) return;
     e.stopPropagation();
     const pt = toNormalized(e.clientX, e.clientY);
     const next = [...points];
@@ -92,12 +99,15 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
     onChange({ ...curves, [channel]: next });
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (pointerIdRef.current !== e.pointerId) return;
+    pointerIdRef.current = null;
     setActivePtIdx(null);
+    gesture.finish();
   };
 
   const resetChannel = () => {
-    onCommitStart?.();
+    gesture.begin();
     onChange({
       ...curves,
       [channel]: [
@@ -105,14 +115,15 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
         { x: 1, y: 1 },
       ],
     });
+    gesture.finish();
   };
 
   const applyCurvePreset = (type: 's-curve' | 'matte' | 'linear') => {
-    onCommitStart?.();
     if (type === 'linear') {
       resetChannel();
       return;
     }
+    gesture.begin();
     if (type === 's-curve') {
       onChange({
         ...curves,
@@ -124,6 +135,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
           { x: 1, y: 1 },
         ],
       });
+      gesture.finish();
       return;
     }
     // matte lifted blacks
@@ -136,6 +148,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
         { x: 1, y: 0.94 },
       ],
     });
+    gesture.finish();
   };
 
   return (
@@ -209,6 +222,7 @@ export const CurvesEditor: React.FC<CurvesEditorProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
           style={{
             width: 152,
             height: 116,
