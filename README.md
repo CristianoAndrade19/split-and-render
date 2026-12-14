@@ -1,6 +1,6 @@
 # Split and Render
 
-Editor de vídeo local, com interface inspirada no CapCut e foco em celulares. React + TypeScript + Zustand, prévia em vídeo nativo/WebGL2, áudio Web Audio e exportação WebCodecs/MediaRecorder. Versão 1.20.3.
+Editor de vídeo local, com interface inspirada no CapCut e foco em celulares. React + TypeScript + Zustand, prévia em vídeo nativo/WebGL2, áudio Web Audio e exportação WebCodecs/MediaRecorder. Versão 1.20.4.
 
 ## Executar
 

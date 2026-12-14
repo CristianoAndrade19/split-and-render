@@ -213,7 +213,9 @@ export const ExportSettingsPopover: React.FC<ExportSettingsPopoverProps> = ({
             })}
           </div>
           <div style={{ fontSize: 10, color: '#6b7280', marginTop: 5, lineHeight: 1.3 }}>
-            Cria quadros intermediários na GPU para câmera lenta e 30→60fps mais fluidos.
+            {(settings.frameInterpolation || 'none') === 'none'
+              ? 'Padrão usa os quadros originais. Para preservar um vídeo de 60 fps, escolha 60 fps acima; não é necessário interpolar.'
+              : 'Cria quadros intermediários para câmera lenta e conversão de 30 para 60 fps.'}
           </div>
         </div>
 

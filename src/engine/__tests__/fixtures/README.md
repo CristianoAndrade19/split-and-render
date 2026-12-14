@@ -12,3 +12,22 @@ The integration test uses its real packets in place of native codec callbacks.
 Production audio preparation, packet normalization, MP4 muxing and Blob output
 run normally. Set `EXPORT_AUDIO_ARTIFACTS` to a local directory to save the four
 resulting files for independent probing/decoding. FFmpeg is not required in CI.
+
+`motion-60fps.mp4` and `motion-60fps-bframes.mp4` contain one second of FFmpeg's
+synthetic test pattern at 160x90/60 fps, without audio. The first uses independent
+H.264 Baseline frames; the second uses High profile with B-frames.
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=160x90:rate=60:duration=1' -an -c:v libx264 -profile:v baseline -pix_fmt yuv420p -g 1 -bf 0 -crf 18 -movflags +faststart motion-60fps.mp4
+ffmpeg -f lavfi -i 'testsrc2=size=160x90:rate=60:duration=1' -an -c:v libx264 -profile:v high -pix_fmt yuv420p -g 60 -bf 3 -crf 18 -movflags +faststart motion-60fps-bframes.mp4
+```
+
+The 60 fps integration test runs the real demuxer, frame stepper, exporter, muxer
+and output verification. Native decoder/encoder callbacks and the renderer are
+substituted: the encoder returns the fixture packet corresponding to the frame
+selected by the stepper. This tests source-frame routing, not native codec/GPU
+performance. Set `EXPORT_VIDEO_ARTIFACTS` to save seven outputs. `ffprobe` must
+report 60/1 and 60 frames in one second; `ffmpeg -i FILE -f framemd5 -` must yield
+the original's 60 distinct decoded-frame hashes in order (reversed in the
+reverse scenario). Output pixels match because the test copies encoded packets;
+normal app export re-encodes the rendered image and is not lossless.

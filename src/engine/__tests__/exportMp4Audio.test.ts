@@ -140,7 +140,7 @@ function project(mode: FrameInterpolationMode): Project {
 }
 
 describe('complete MP4 export with imported music at maximum settings', () => {
-  for (const mode of ['blend', 'optical-flow'] as const) {
+  for (const mode of ['none', 'blend', 'optical-flow'] as const) {
     it.each(['empty-config', 'adts'] as const)(`${mode} preserves decodable AAC with %s encoder output`, async (format) => {
       packetFormat = format;
       const blob = new Blob([fixture], { type: 'video/mp4' });
@@ -175,6 +175,19 @@ describe('complete MP4 export with imported music at maximum settings', () => {
       }
     });
   }
+
+  it('does not silently switch 60 fps to real-time recording when AAC encoding fails', async () => {
+    vi.stubGlobal('AudioEncoder', undefined);
+    const blob = new Blob([fixture], { type: 'video/mp4' });
+    const asset: MediaAsset = { id: 'video', name: 'Video', kind: 'video', duration: 0.5, width: 1920,
+      height: 1080, sizeBytes: blob.size, blob, objectUrl: 'blob:video', thumbnails: [] };
+    // A volume change needs an actual mix, so copying source AAC is not eligible.
+    const edited = project('none');
+    edited.audioClips[0].volume = 0.5;
+    await expect(exportProjectVideo(edited, { video: asset, music: { ...asset, id: 'music', kind: 'audio' } }, vi.fn()))
+      .rejects.toThrow('60 fps');
+    expect(draws).not.toHaveBeenCalled();
+  });
 
   it('rejects a damaged output file instead of offering it as a successful audio export', async () => {
     await expect(verifyMp4AudioTrack(new Blob(['broken mp4']), {

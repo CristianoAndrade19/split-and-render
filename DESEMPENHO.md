@@ -1,10 +1,24 @@
-# Desempenho da edição — 1.20.3
+# Desempenho da edição — 1.20.4
 
 As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação da 1.20.3: 302 testes em 16 arquivos, TypeScript e build de produção em `npm run check`. São 15 testes adicionais em relação à 1.20.2. Os cenários de playback exercitam o controlador e o renderer com eventos, relógios de mídia e chamadas WebGL simulados. Isso não substitui medir decodificação e apresentação no Safari físico.
+Validação da 1.20.4: 320 testes em 17 arquivos, TypeScript e build de produção em `npm run check`. São 18 testes adicionais em relação à 1.20.3. Os cenários de playback exercitam o controlador e o renderer com eventos, relógios de mídia e chamadas WebGL simulados. Isso não substitui medir decodificação e apresentação no Safari físico.
 
 O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## 60 fps originais sem interpolação — 1.20.4
+
+Para fonte de 60 fps constantes em velocidade 1×, a combinação é exportação a 60 fps e fluidez Padrão. O projeto já nasce com 60 fps; escolher explicitamente outra taxa continua sendo respeitado. A interface explica que Mesclar/Fluxo óptico não são necessários nesse caso. Fonte 59,94 fps, taxa variável ou câmera lenta não tem correspondência universal de um quadro original por quadro de saída a 60 fps.
+
+- O decoder consulta a tabela de timestamps do original para confirmar que recebeu o quadro necessário. Foi reproduzida na versão anterior a repetição do penúltimo quadro quando o decoder omitia o último. A nova versão rejeita a ausência, em vez de reutilizar silenciosamente outro quadro.
+- A decodificação pode entregar assim que chegam os quadros necessários, sem a antiga antecipação fixa de 85 ms. A seleção respeita a ordem de apresentação de B-frames. O contrato do decoder está na [especificação WebCodecs](https://www.w3.org/TR/webcodecs/).
+- Os timestamps e durações de saída usam diferenças entre limites de quadros em microssegundos; 60 quadros totalizam exatamente um segundo. Contagem, sequência de timestamps e integridade da faixa de vídeo no MP4 final são verificadas. Esperas do encoder têm limite e aceitam cancelamento.
+- Exportação a 60 fps exige o caminho quadro a quadro: a aplicação informa erro quando só há gravação em tempo real ou busca aproximada em HTMLVideo. Isso inclui falha do encoder AAC que exigiria MediaRecorder. Não há redução automática de FPS nem remoção do áudio. Em navegadores sem esses codecs, exportar a 60 fps pode ficar indisponível; esse limite é explícito.
+- Vídeo reverso também usa o decoder de pacotes, com `trimEnd` exclusivo. Em fontes com GOP longo, isso pode exigir repetição de decodificação ao retroceder.
+
+O teste integrado percorre demuxer, stepper, exportador, muxer e validação final reais. Substitui codecs nativos e renderer por callbacks que retornam o pacote do quadro selecionado. Os sete MP4s de teste cobrem sequência normal, cortes no mesmo arquivo e entre arquivos, reverso, entrega assíncrona, encoder lento e quadros retidos até flush. Verificação independente com ffprobe/ffmpeg: todos têm 60/1, 60 quadros, duração de 1,000000 s e 60 hashes de imagens distintos, na sequência do original (invertida no teste reverso). Há teste adicional da tabela de amostras de um MP4 real com B-frames, omissões, timestamps duplicados e codecs indisponíveis. Música com AAC também é testada em Padrão.
+
+Isso verifica identidade e cadência no pipeline controlado, não os codecs nativos do Safari. Não garante pixels idênticos numa exportação normal, que recodifica o vídeo, nem elimina limitações de hardware. Falta validação no iPhone físico. Fixtures e reprodução: `src/engine/__tests__/fixtures/README.md`.
 
 ## Música ausente no MP4 — 1.20.3
 

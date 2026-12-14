@@ -1,13 +1,10 @@
 /**
- * Zero-RAM ISO BMFF (MP4 & Apple QuickTime .MOV) Video Demuxer + Hardware WebCodecs `VideoDecoder` Stepper.
- *
- * Why this replaces `HTMLVideoElement.currentTime = t` during export:
- * 1. On iOS Safari, rapid paused `video.currentTime = t` seeks round to ~25–30fps (duplicate frames, choppy 60fps!)
- *    and eventually hit AVPlayer's seek deadlock, freezing one frame permanently until the end of the exported video!
- * 2. Reading compressed `hvc1` (iPhone 4K60 HEVC) and `avc1` (H.264) packets directly from `blob.slice()` and feeding
- *    them sequentially into hardware `VideoDecoder` produces **every single unique 60.000 fps frame** in exact `ctts`
- *    presentation order, 5x–10x faster, with ZERO frozen frames and ~2 MB read-ahead RAM!
+ * MP4/MOV demuxer and WebCodecs frame stepper. Reads compressed samples through
+ * a 2 MiB cache and selects decoded frames by source presentation timestamps,
+ * avoiding HTMLVideo seek precision and real-time playback scheduling.
  */
+
+import { waitForExportOperation } from './audio/exportAbort';
 
 const MAX_VIDEO_MOOV_BYTES = 48 * 1024 * 1024;
 const READ_CACHE_BYTES = 2 * 1024 * 1024; // 2 MiB sequential read-ahead window
@@ -548,8 +545,7 @@ export async function parseMp4VideoTrackFromBlob(blob: Blob): Promise<Mp4VideoTr
 }
 
 /**
- * Hardware WebCodecs `VideoDecoder` sequential frame stepper for exact 60.000fps export with ZERO seeks
- * on HTMLVideoElement and ZERO frozen frames on iOS Safari VideoToolbox!
+ * Sequential VideoDecoder with source-sample verification and explicit frame ownership.
  */
 export class Mp4HardwareVideoStepper {
   public readonly track: Mp4VideoTrackInfo;
@@ -565,6 +561,7 @@ export class Mp4HardwareVideoStepper {
   private flushedEof = false;
   private outputSeq = 0;
   private notifyFrame: (() => void) | null = null;
+  private presentationPts: number[];
 
   // 2 MiB sequential read-ahead buffer for low-overhead blob.slice() I/O
   private cacheStart = -1;
@@ -575,6 +572,7 @@ export class Mp4HardwareVideoStepper {
     this.blob = blob;
     this.track = track;
     this.decoderConfig = config;
+    this.presentationPts = track.samples.map((sample) => sample.ptsUs).sort((a, b) => a - b);
     this.initDecoder();
   }
 
@@ -781,9 +779,30 @@ export class Mp4HardwareVideoStepper {
     const { samples } = this.track;
     const targetUs = Math.max(0, Math.round(sourceTimeSec * 1_000_000));
 
+    // Use the source sample table to know which frames must actually arrive.
+    // A nearby decoded frame is not evidence that the requested one exists.
+    let lo = 0;
+    let hi = this.presentationPts.length - 1;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (this.presentationPts[mid] <= targetUs) lo = mid;
+      else hi = mid - 1;
+    }
+    const ptsA = this.presentationPts[lo];
+    const ptsB = this.presentationPts[lo + 1] ?? null;
+    const expected = resolveDecodedFrameSelection(ptsA, ptsB, targetUs, wantInterpolation);
+    const expectedPrimary = expected.useNextAsPrimary ? ptsB! : ptsA;
+    const expectedNext = expected.interpolatePair ? ptsB : null;
+    const requiredFramesReady = () => {
+      const has = (pts: number) => this.currentFrame?.timestamp === pts ||
+        this.frameQueue.some((frame) => frame.timestamp === pts);
+      return has(expectedPrimary) && (expectedNext === null || has(expectedNext));
+    };
+
     // Fast path when currentFrame & queued next frame already bracket targetUs strictly!
     if (
       this.currentFrame &&
+      requiredFramesReady() &&
       this.currentPtsUs >= 0 &&
       targetUs >= this.currentPtsUs - 500 &&
       this.frameQueue.length > 0 &&
@@ -825,9 +844,8 @@ export class Mp4HardwareVideoStepper {
       this.resetToKeyframeFor(targetUs);
     }
 
-    // Keep open VideoFrame count strictly bounded (<= 5 total: 1 current + <= 4 queued future frames)
-    // so Chrome & iOS VideoToolbox hardware CVPixelBuffer pools NEVER stall waiting for frames to close!
-    const REORDER_LOOKAHEAD_US = 85_000;
+    // Stop feeding when four future frames are queued. In-flight decoder output
+    // may add more; release obsolete frames promptly to free native surfaces.
     const MAX_QUEUED_FUTURE_FRAMES = 4;
     const frameStepUs = Math.max(12_000, this.track.avgFrameDurationUs || 16_667);
 
@@ -856,11 +874,6 @@ export class Mp4HardwareVideoStepper {
 
       drainObsoleteFrames();
 
-      const lastQueuedTs =
-        this.frameQueue.length > 0
-          ? this.frameQueue[this.frameQueue.length - 1].timestamp
-          : this.currentPtsUs;
-
       const haveAnyFrame = Boolean(this.currentFrame || this.frameQueue.length > 0);
       const hasCurrentCoveringTarget = Boolean(
         this.currentFrame && this.currentPtsUs >= targetUs - frameStepUs * 1.15,
@@ -871,17 +884,9 @@ export class Mp4HardwareVideoStepper {
         !wantInterpolation || this.frameQueue.length > 0 || this.nextSampleIdx >= samples.length;
       const reachedEofInput = this.nextSampleIdx >= samples.length;
 
-      // Wait until frameQueue drains to 0 before calling decoder.flush() at EOF so we NEVER exceed
-      // Chrome / iOS VideoToolbox's hardware VideoFrame buffer pool limit during flush!
-      if (
-        this.flushedEof ||
-        (haveAnyFrame &&
-          (hasCurrentCoveringTarget || hasFutureFrame) &&
-          interpReady &&
-          (lastQueuedTs >= targetUs + REORDER_LOOKAHEAD_US ||
-            this.frameQueue.length >= MAX_QUEUED_FUTURE_FRAMES ||
-            (reachedEofInput && this.frameQueue.length > 0)))
-      ) {
+      // WebCodecs outputs in presentation order. Stop as soon as the exact
+      // source frame(s) arrive, without decoding another 85 ms for every frame.
+      if (this.flushedEof || requiredFramesReady()) {
         break;
       }
 
@@ -906,14 +911,11 @@ export class Mp4HardwareVideoStepper {
           await this.waitForNextOutput(seqBefore);
         }
       } else if (reachedEofInput && !this.flushedEof) {
-        this.flushedEof = true;
         try {
-          await Promise.race([
-            this.decoder.flush(),
-            new Promise<void>((r) => setTimeout(r, 1500)),
-          ]);
+          await waitForExportOperation(this.decoder.flush(), undefined, 3000);
+          this.flushedEof = true;
         } catch {
-          // ignore
+          return null;
         }
         drainObsoleteFrames();
         break;
@@ -949,14 +951,11 @@ export class Mp4HardwareVideoStepper {
       this.decoder &&
       this.decoder.state === 'configured'
     ) {
-      this.flushedEof = true;
       try {
-        await Promise.race([
-          this.decoder.flush(),
-          new Promise<void>((r) => setTimeout(r, 800)),
-        ]);
+        await waitForExportOperation(this.decoder.flush(), undefined, 3000);
+        this.flushedEof = true;
       } catch {
-        // ignore
+        return null;
       }
       drainObsoleteFrames();
     }
@@ -968,7 +967,7 @@ export class Mp4HardwareVideoStepper {
       this.currentPtsUs = first.timestamp;
     }
 
-    if (!this.currentFrame) return null;
+    if (!this.currentFrame || !requiredFramesReady()) return null;
 
     const nextQueued = this.frameQueue[0] ?? null;
     const sel = resolveDecodedFrameSelection(

@@ -11,6 +11,7 @@ import { prepareExportAudio, renderMixedAudioBuffer, type PreparedAudioTrack, ty
 import { recordCanvasExport, type AudioActivationRequest } from './audio/mediaRecorderExport';
 import { throwIfExportAborted, waitForExportOperation } from './audio/exportAbort';
 import { verifyMp4AudioTrack } from './audio/exportAudioValidation';
+import { exportFrameTiming, requireOfflineFrameExport, verifyMp4VideoFrames } from './exportFrameTiming';
 export { buildPassThroughAacTimeline } from './audio/exportAudio';
 export type { PreparedAudioTrack, EncodedAudioPacket } from './audio/exportAudio';
 import {
@@ -322,7 +323,7 @@ export async function exportProjectVideo(
   const fps = project.exportSettings.fps;
   const bitrate = getBitrateBps(project.exportSettings);
   const bitrateMbps = Number((bitrate / 1_000_000).toFixed(1));
-  const totalFrames = Math.max(1, Math.ceil(totalDuration * fps));
+  const totalFrames = Math.max(1, Math.ceil(totalDuration * fps - 1e-7));
 
   onProgress({
     percent: 0,
@@ -338,6 +339,7 @@ export async function exportProjectVideo(
     onProgress({ percent: 2, currentFrame: 0, totalFrames, fpsSpeed: 0, stage: 'audio' });
     const audioPlan = await prepareExportAudio(project, mediaMap, totalDuration, signal);
     if (audioPlan.mode === 'record') {
+      requireOfflineFrameExport(fps, 'o codificador de áudio exige gravação em tempo real');
       return await exportWithMediaRecorder({ project, mediaMap, totalDuration, width, height, fps,
         bitrate, bitrateMbps, totalFrames, audioBuffer: audioPlan.audioBuffer,
         audioDiag: audioPlan.diagnostics, onProgress, signal, onAudioActivationRequired });
@@ -359,6 +361,7 @@ export async function exportProjectVideo(
     });
   }
 
+  requireOfflineFrameExport(fps, 'o codificador de vídeo quadro a quadro não está disponível');
   return await exportWithMediaRecorder({
     project,
     mediaMap,
@@ -680,10 +683,15 @@ async function resolveClipParamsForExport(
       project.exportSettings.frameInterpolation,
     );
     let decodedFrame: VideoFrame | null = null;
-    if (!clip.reversed) {
+    {
       const stepper = await getOrCreateSlotStepper(res, slot, asset);
       if (stepper) {
-        const pair = await stepper.getFramePairAt(safeDecoderTime, effectiveInterp !== 'none');
+        // trimEnd is exclusive. Reverse begins with its preceding source frame.
+        // The packet decoder does not need the HTMLVideo EOF seek margin.
+        const packetTime = clip.reversed
+          ? Math.max(clip.trimStart, sourceTime - stepper.track.avgFrameDurationUs / 1_000_000)
+          : sourceTime;
+        const pair = await stepper.getFramePairAt(packetTime, effectiveInterp !== 'none');
         if (pair && pair.frameA.codedWidth > 0 && pair.frameA.codedHeight > 0) {
           decodedFrame = pair.frameA;
           sourceRotation = stepper.track.displayRotationDeg;
@@ -719,6 +727,7 @@ async function resolveClipParamsForExport(
       sourceWidth = decodedFrame.displayWidth || decodedFrame.codedWidth;
       sourceHeight = decodedFrame.displayHeight || decodedFrame.codedHeight;
     } else {
+      requireOfflineFrameExport(project.exportSettings.fps, `não foi possível decodificar os quadros de "${asset.name}"`);
       res.fallbackFramesUsed++;
       const vid = await seekFallbackVideoWithWatchdog(res, slot, asset, safeDecoderTime);
       source = vid;
@@ -839,6 +848,7 @@ async function resolveOverlaysForExport(
           adjustments: clip.adjustments,
         });
       } else {
+        requireOfflineFrameExport(project.exportSettings.fps, `não foi possível decodificar os quadros de "${asset.name}"`);
         const vid = await seekOverlayFallbackVideo(res, clip.id, asset, sourceTime);
         list.push({
           source: vid,
@@ -1040,21 +1050,19 @@ async function exportWithWebCodecs(opts: {
 
   let encoderError: Error | null = null;
   const savedVideoDesc = { current: null as Uint8Array | null };
-  let lastVideoTs = -1;
   let encodedVideoFrames = 0;
-  const frameDurationUs = Math.round(1_000_000 / fps);
 
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
       try {
-        const rawTs = Math.max(0, Math.round(chunk.timestamp));
-        const safeTs = lastVideoTs >= 0 ? Math.max(lastVideoTs + 1, rawTs) : rawTs;
-        lastVideoTs = safeTs;
+        const timing = exportFrameTiming(encodedVideoFrames, fps);
+        if (Math.abs(chunk.timestamp - timing.timestamp) > 1 || chunk.byteLength === 0) {
+          throw new Error('O codificador perdeu ou reordenou quadros. Tente exportar novamente.');
+        }
         const safeMeta = sanitizeVideoChunkMeta(meta, savedVideoDesc);
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
-        const safeDur = Math.max(1, Math.round(chunk.duration ?? frameDurationUs));
-        muxer.addVideoChunkRaw(data, chunk.type, safeTs, safeDur, safeMeta);
+        muxer.addVideoChunkRaw(data, chunk.type, timing.timestamp, timing.duration, safeMeta);
         encodedVideoFrames++;
       } catch (err) {
         encoderError = err instanceof Error ? err : new Error(String(err));
@@ -1124,18 +1132,20 @@ async function exportWithWebCodecs(opts: {
       );
 
       // Keep hardware encoder queue tightly bounded (<= 2 frames) to avoid 1080p GPU frame backlog on iOS!
+      const queueWaitStart = performance.now();
       while (videoEncoder.encodeQueueSize > 2) {
         await new Promise((r) => setTimeout(r, 4));
         if (signal?.aborted) {
           throw new DOMException('Exportação cancelada pelo usuário.', 'AbortError');
         }
         if (encoderError) throw encoderError;
+        if (performance.now() - queueWaitStart > 30_000) throw new Error('O codificador de vídeo parou de processar os quadros.');
       }
 
-      const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
+      const timing = exportFrameTiming(frameIdx, fps);
+      const timestampUs = timing.timestamp;
       const vf = new VideoFrame(frameSourceCanvas, {
-        timestamp: timestampUs,
-        duration: frameDurationUs,
+        ...timing,
       });
       videoEncoder.encode(vf, { keyFrame: frameIdx % (fps * 2) === 0 });
       vf.close();
@@ -1166,9 +1176,12 @@ async function exportWithWebCodecs(opts: {
       stage: 'finalizing',
     });
 
-    await videoEncoder.flush();
+    await waitForExportOperation(videoEncoder.flush(), signal);
     videoEncoder.close();
     if (encoderError) throw encoderError;
+    if (encodedVideoFrames !== totalFrames) {
+      throw new Error(`O codificador entregou ${encodedVideoFrames} de ${totalFrames} quadros. Tente exportar novamente.`);
+    }
 
     // Emit any remaining tail audio packets before finalizing moov!
     flushInterleavedAudioUpTo(Number.MAX_SAFE_INTEGER);
@@ -1191,16 +1204,17 @@ async function exportWithWebCodecs(opts: {
 
     muxer.finalize();
     const { blob, cleanup } = await sink.finish();
-    if (hasValidAudio && preparedAudio) {
-      try {
+    try {
+      await waitForExportOperation(verifyMp4VideoFrames(blob, totalFrames, fps), signal);
+      if (hasValidAudio && preparedAudio) {
         await waitForExportOperation(verifyMp4AudioTrack(blob, {
           packets: totalAudioPackets, sampleRate: preparedAudio.sampleRate,
           numberOfChannels: preparedAudio.numberOfChannels, duration: totalDuration,
         }), signal);
-      } catch (error) {
-        cleanup?.();
-        throw error;
       }
+    } catch (error) {
+      cleanup?.();
+      throw error;
     }
     sinkFinished = true;
 
