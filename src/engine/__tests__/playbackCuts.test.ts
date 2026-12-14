@@ -550,6 +550,8 @@ describe('music and transport recovery regressions', () => {
     const asset = { ...media.a, id: 'music', kind: 'audio' as const, objectUrl: 'blob:music' };
     controller.updateScene({ ...project, audioClips: [{ ...musicClip(), fadeIn: 0, fadeOut: 0 }] }, { ...media, music: asset });
     const gain = ctx.createGain.mock.results[0].value.gain;
+    internal.audioElements.get('music')!.el.metadata();
+    internal.audioElements.get('music')!.el.decoded();
     controller.pause();
     gain.setTargetAtTime.mockClear();
     controller.play();
@@ -659,6 +661,222 @@ describe('music and transport recovery regressions', () => {
     internal.tick(now += 20);
     expect(internal.externalAudioVoices.size).toBe(1);
     expect(ctx.createBufferSource).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('music clock coordination across repeated Play', () => {
+  it('resumes interrupted audio even when video is waiting for that audio device', async () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    ctx.state = 'interrupted';
+    ctx.resume.mockImplementation(async () => { ctx.state = 'running'; });
+    internal.videoA.readyState = 0;
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    internal.videoA.decoded();
+    internal.videoA.nativeTime(0.02);
+    ctx.currentTime = 0.02;
+    internal.tick(now += 20);
+    expect(controller.getTime()).toBeGreaterThan(0);
+    expect(internal.externalAudioVoices.size).toBe(1);
+  });
+
+  it('does not carry an unresolved suspend operation into the next Play', async () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    let finishSuspend!: () => void;
+    ctx.suspend.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSuspend = resolve; }));
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    internal.videoA.nativeTime(0.6);
+    internal.tick(now += 600);
+    expect(ctx.suspend).toHaveBeenCalledOnce();
+    controller.pause();
+    controller.play();
+    internal.videoA.nativeTime(0.62);
+    ctx.currentTime = 0.62;
+    internal.tick(now += 20);
+    expect(internal.externalAudioVoices.size).toBe(1);
+    finishSuspend();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.resume).not.toHaveBeenCalled();
+  });
+
+  it('keeps one music voice when video time is reported in coarse 200ms steps', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx, sources } = attachMusic(internal);
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    for (let frame = 1; frame <= 40; frame++) {
+      ctx.currentTime = frame * 0.02;
+      internal.videoA.nativeTime(Math.floor(frame / 10) * 0.2);
+      internal.tick(now += 20);
+    }
+    expect(ctx.createBufferSource).toHaveBeenCalledOnce();
+    expect(sources[0].stop).not.toHaveBeenCalled();
+  });
+
+  it('lets a slow initial audio clock start without a suspend or source restart storm', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    for (let frame = 1; frame <= 15; frame++) {
+      internal.videoA.nativeTime(frame * 0.02);
+      internal.tick(now += 20);
+    }
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    expect(ctx.createBufferSource).toHaveBeenCalledOnce();
+  });
+
+  it('recovers a frozen audio clock while the video clock is also frozen', async () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    for (let frame = 0; frame < 35; frame++) internal.tick(now += 20);
+    expect(ctx.suspend).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.resume).toHaveBeenCalledOnce();
+    internal.videoA.nativeTime(0.02);
+    ctx.currentTime = 0.02;
+    internal.tick(now += 20);
+    expect(controller.getTime()).toBeGreaterThan(0);
+    expect(internal.externalAudioVoices.size).toBe(1);
+  });
+
+  it('does not interrupt added music for the intentional video seeks of a reversed clip', () => {
+    const reversed = { ...clip('a', 'a', 0, 10), reversed: true };
+    const { internal, controller, project, media } = setup([reversed]);
+    attachMusic(internal);
+    internal.videoA.paused = true;
+    internal.videoA.seeking = true;
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    expect(internal.externalAudioVoices.size).toBe(1);
+  });
+
+  it('starts active streaming music once in the Play gesture without immediately aborting it', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    attachMusic(internal, true);
+    const asset = { ...media.a, id: 'music', kind: 'audio' as const, objectUrl: 'blob:music' };
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, { ...media, music: asset });
+    const song = internal.audioElements.get('music')!.el;
+    song.metadata();
+    song.decoded();
+    controller.pause();
+    song.play.mockClear();
+    song.pause.mockClear();
+    controller.play();
+    expect(song.play).toHaveBeenCalledOnce();
+    expect(song.pause).not.toHaveBeenCalled();
+  });
+
+  it('uses real audio clock progress even if the native resume promise has not settled', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    ctx.state = 'interrupted';
+    ctx.resume.mockImplementation(() => new Promise(() => {}));
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    ctx.state = 'running';
+    ctx.currentTime = 0.02;
+    internal.videoA.nativeTime(0.02);
+    internal.tick(now += 20);
+    expect(internal.externalAudioVoices.size).toBe(1);
+    expect(controller.getIsPlaying()).toBe(true);
+  });
+
+  it('waits for audio recovery before restarting a video paused by the shared device', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    ctx.state = 'interrupted';
+    ctx.resume.mockImplementation(() => new Promise(() => {}));
+    internal.videoA.paused = true;
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    internal.videoA.play.mockClear();
+    for (let frame = 0; frame < 10; frame++) internal.tick(now += 20);
+    expect(internal.videoA.play).not.toHaveBeenCalled();
+    ctx.state = 'running';
+    ctx.currentTime = 0.02;
+    internal.tick(now += 20);
+    internal.tick(now += 20);
+    expect(internal.videoA.play).toHaveBeenCalledOnce();
+    internal.videoA.nativeTime(0.02);
+    ctx.currentTime = 0.04;
+    internal.tick(now += 20);
+    expect(controller.getTime()).toBeGreaterThan(0);
+  });
+
+  it('silences a streaming song during buffering and seeks it only once when video resumes', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal, true);
+    const asset = { ...media.a, id: 'music', kind: 'audio' as const, objectUrl: 'blob:music' };
+    internal.currentTime = 0.5;
+    internal.videoA.nativeTime(0.5);
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, { ...media, music: asset });
+    const song = internal.audioElements.get('music')!.el;
+    song.decoded();
+    song.nativeTime(0.5);
+    song.seeks = [];
+    song.play.mockClear();
+    song.pause.mockClear();
+    internal.videoA.readyState = 0;
+    const gain = ctx.createGain.mock.results[0].value.gain;
+    gain.setTargetAtTime.mockClear();
+    for (let frame = 1; frame <= 40; frame++) {
+      ctx.currentTime = frame * 0.02;
+      song.nativeTime(0.5 + ctx.currentTime);
+      internal.tick(now += 20);
+    }
+    expect(song.pause).not.toHaveBeenCalled();
+    expect(song.play).not.toHaveBeenCalled();
+    expect(song.seeks).toEqual([]);
+    internal.videoA.readyState = 2;
+    internal.videoA.nativeTime(0.52);
+    ctx.currentTime += 0.02;
+    internal.tick(now += 20);
+    expect(song.seeks).toEqual([0.52]);
+    expect(song.play).not.toHaveBeenCalled();
+    expect(gain.setTargetAtTime).not.toHaveBeenCalled();
+    song.decoded();
+    song.nativeTime(0.54);
+    internal.videoA.nativeTime(0.54);
+    ctx.currentTime += 0.02;
+    internal.tick(now += 20);
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.7, ctx.currentTime, 0.015);
+  });
+
+  it('recreates a failed audio device on the next Play without repeatedly reloading the video', () => {
+    const { internal, controller, project, media } = setup([clip('a', 'a', 0, 10)]);
+    const { ctx } = attachMusic(internal);
+    ctx.state = 'interrupted';
+    ctx.resume.mockImplementation(() => new Promise(() => {}));
+    internal.videoA.readyState = 0;
+    internal.videoA.load.mockClear();
+    controller.updateScene({ ...project, audioClips: [musicClip(10)] }, media);
+    for (let frame = 0; frame < 330; frame++) internal.tick(now += 20);
+    expect(controller.getIsPlaying()).toBe(false);
+    expect(controller.getPlaybackStatus().message).toContain('áudio');
+    expect(internal.videoA.load).not.toHaveBeenCalled();
+    const diagnostics = controller.getFailureDiagnostics()!;
+    expect(diagnostics.reason).toBe('AudioTimeoutError');
+    expect(diagnostics.audio.waitingMs).toBeGreaterThan(6000);
+    expect(diagnostics.audio.requestPending).toBe(true);
+    expect(diagnostics.video.readyState).toBe(0);
+    expect(JSON.stringify(diagnostics)).not.toContain('blob:');
+    diagnostics.audio.waitingMs = 0;
+    expect(controller.getFailureDiagnostics()!.audio.waitingMs).toBeGreaterThan(6000);
+    const healthy = { ...ctx, state: 'running', currentTime: 1,
+      resume: vi.fn(async () => {}), close: vi.fn(async () => {}) };
+    const createContext = vi.fn(function () { return healthy; });
+    vi.stubGlobal('window', { setTimeout, clearTimeout, AudioContext: createContext });
+    internal.videoA.decoded();
+    controller.play();
+    healthy.currentTime = 1.02;
+    internal.videoA.nativeTime(0.02);
+    internal.tick(now += 20);
+    expect(createContext).toHaveBeenCalledOnce();
+    expect(ctx.close).toHaveBeenCalledOnce();
+    expect(internal.externalAudioCtx).toBe(healthy);
+    expect(internal.externalAudioVoices.size).toBe(1);
+    expect(controller.getPlaybackStatus().phase).toBe('playing');
+    expect(controller.getFailureDiagnostics()).toBeNull();
   });
 });
 

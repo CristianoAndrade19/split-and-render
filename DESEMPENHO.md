@@ -1,10 +1,27 @@
-# Desempenho da edição — 1.20.0
+# Desempenho da edição — 1.20.1
 
 As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação da 1.20.0: `npm run check` aprovou 239 testes em 14 arquivos, TypeScript e build de produção. São 21 testes adicionais em relação à 1.19.1. Os cenários de playback exercitam o controlador com eventos e relógios de mídia simulados.
+Validação da 1.20.1: `npm run check` aprovou 250 testes em 14 arquivos, TypeScript e build de produção. São 11 testes adicionais em relação à 1.20.0. Os cenários de playback exercitam o controlador com eventos e relógios de mídia simulados.
 
 O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## Música simples e segundo Play — 1.20.1
+
+O novo relato mostrou que a 1.20.0 não resolveu o problema no aparelho: bastava adicionar música para o primeiro Play travar, e o segundo podia terminar em “A mídia não respondeu”. A revisão encontrou falhas na coordenação dos relógios, além do custo das análises. Oito cenários adicionais falharam antes das respectivas correções; a rodada acrescenta onze regressões ao controlador.
+
+| Falha reproduzida | Tratamento |
+| --- | --- |
+| Vídeo parado impedia executar a recuperação do AudioContext | Recupera o áudio antes de esperar o vídeo; continua verificando o dispositivo mesmo com vozes temporariamente suspensas |
+| Suspend/resume pendente sobrevivia ao Pause e bloqueava o próximo Play | Cada tentativa invalida callbacks anteriores; pedidos pendentes têm limite e relógio avançando permite prosseguir mesmo com promessa de resume atrasada |
+| Relógio do vídeo atualizado em passos de 200 ms gerava cinco inícios de música em 800 ms | Corrige drift apenas quando os dois relógios avançam; nesse teste, uma única voz permanece ativa sem stop |
+| Inicialização de áudio lenta disparava suspend/resume após 120 ms | Dá margem de 500 ms ao relógio nativo, sem recriar fontes enquanto não há evidência de avanço para comparar |
+| Uma música ativa recebia Play, Pause e Play no mesmo toque | Inicia uma única vez no gesto; durante espera pelo vídeo, silencia o ganho do streaming e reposiciona uma vez ao retomar, preservando o elemento e restaurando o ganho após o seek |
+| Vídeo reverso em seek interrompia a música | Só usa o vídeo para bloquear a música quando ele realmente controla o relógio da timeline |
+| Recuperação do vídeo chamava Play ou recarregava o decoder durante a recuperação do áudio | Evita as duas recuperações concorrentes; após falha de áudio confirmada, o próximo Play cria um contexto e conexões novos |
+| Mensagem genérica ocultava qual motor parou | Distingue áudio de vídeo e oferece “Copiar diagnóstico”, com os relógios/estados capturados antes da limpeza, sem nomes de arquivos, URLs ou conteúdo do projeto |
+
+O cenário de dois relógios parados é compatível com [relatos do WebKit envolvendo áudio e vídeo](https://bugs.webkit.org/show_bug.cgi?id=263627), mas os testes não demonstram que esse seja o defeito específico do aparelho do usuário. O caso de 200 ms é uma condição de estresse simulada, não uma medição da frequência de atualização do Safari. Não houve teste em iPhone físico nesta rodada.
 
 ## Reprodução com música e recuperação — 1.20.0
 
@@ -13,12 +30,12 @@ O relato confirmado na 1.19.1 era: Safari no iPhone, botão muda para Pause, mas
 | Caminho | Correção e verificação |
 | --- | --- |
 | Música ultrapassa o fim da faixa de vídeo | O relógio sai do último vídeo e continua até o fim das demais camadas; Play no ponto exato do fim do vídeo também avança |
-| Vídeo esperando decoder/seek | Música é suspensa uma vez e reposicionada ao retomar, evitando recriar vozes a cada 160 ms de atraso |
+| Vídeo esperando decoder/seek | Vozes de buffer são suspensas; streaming é silenciado e reposicionado ao retomar, evitando reinícios contínuos |
 | Safari com AudioContext interrompido | Recupera estados não ativos nas rotas de buffer e streaming; não agenda novas vozes enquanto o contexto não roda |
 | AudioContext diz `running`, mas seu relógio está parado | Detecta ausência de avanço, tenta suspend/resume e impede reinícios contínuos de fontes; espera limitada |
 | Promessa de Play rejeitada ou exceção em áudio/render | Limpa o transporte e apresenta uma mensagem; o botão permite tentar novamente, sem estado de reprodução preso e sem rAF |
 | Pre-roll recusado pelo navegador | Aplica uma espera entre novas tentativas, evitando chamar Play a cada quadro; a ativação no corte cancela essa espera |
-| Vídeo sem progresso | Mostra carregamento, tenta uma recarga após 2 s e interrompe a tentativa com mensagem após 6 s sem avanço |
+| Vídeo sem progresso | Mostra carregamento, tenta uma recarga após 2 s e interrompe a tentativa após 6 s; uma recuperação de áudio pendente assume a espera e evita recargas concorrentes |
 | Música em streaming futura | Conserva elementos próximos e conexões autorizadas no toque; não destrói o próximo elemento imediatamente após desbloqueá-lo |
 | Pause/Play com música em streaming | Restaura o ganho após o desbloqueio silencioso e ignora promessas antigas; busca inicial separada das correções de drift |
 | Preparação de música | Não inicia decode integral no Play. Reusa PCM já pronto com teto agregado de 16 MiB na prévia; demais fontes usam streaming com GainNode, preservando volume, fades, automação e ducking |

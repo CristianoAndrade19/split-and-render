@@ -42,6 +42,9 @@ export const EditorScreen: React.FC = () => {
   const isPlayingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>({ phase: 'paused', message: null });
+  const [diagnosticCopied, setDiagnosticCopied] = useState(false);
+
+  useEffect(() => { setDiagnosticCopied(false); }, [playbackStatus.phase]);
 
   useEffect(() => {
     // Media elements/decoders are external resources. Construct them in the
@@ -233,6 +236,20 @@ export const EditorScreen: React.FC = () => {
         <div data-testid="playback-status" role={playbackStatus.phase === 'error' ? 'alert' : 'status'}
           style={{ padding: '5px 12px', fontSize: 11, color: playbackStatus.phase === 'error' ? '#ff8a80' : '#a1a1aa', flexShrink: 0 }}>
           {playbackStatus.message}
+          {playbackStatus.phase === 'error' && (
+            <button type="button" data-testid="copy-playback-diagnostics" onClick={async () => {
+              const report = JSON.stringify({ version: __APP_VERSION__, ...playback.getFailureDiagnostics() }, null, 2);
+              try {
+                await navigator.clipboard.writeText(report);
+                setDiagnosticCopied(true);
+              } catch {
+                window.prompt('Diagnóstico da reprodução — copie este texto:', report);
+              }
+            }} style={{ marginLeft: 8, padding: '6px 10px', fontSize: 11, color: '#e4e4e7',
+              background: '#27272a', border: '1px solid #52525b', borderRadius: 6 }}>
+              {diagnosticCopied ? 'Copiado' : 'Copiar diagnóstico'}
+            </button>
+          )}
         </div>
       )}
 

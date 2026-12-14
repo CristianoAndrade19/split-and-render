@@ -38,7 +38,7 @@ import { drawTextOverlays } from '../render/textOverlayRenderer';
 import type { RenderFrameParams, RenderOverlayParams, VideoRenderer } from '../webgl/VideoRenderer';
 import { canUseDirectHardwareVideo } from './previewRouting';
 import { settleCutClockOffset, timeAtForwardCut, type PlaybackCutSample } from './cutPlayback';
-import { playbackErrorMessage, type PlaybackStatus } from './playbackStatus';
+import { mediaPlaybackState, playbackErrorMessage, type PlaybackFailureDiagnostics, type PlaybackStatus } from './playbackStatus';
 import { backgroundMediaWork } from '../media/backgroundMediaWork';
 import {
   PreparedPreviewOverlays, PreparedPreviewTimeline, PreviewAdjustmentCache,
@@ -677,11 +677,14 @@ export class PlaybackController {
   private audioElements = new Map<string, StreamingAudioEntry>();
   private externalAudioCtx: AudioContext | null = null;
   private externalAudioCtxUnlocked = false;
-  private lastExternalCtxResumePerf = 0;
-  private externalCtxResumePending = false;
+  private lastExternalCtxResumePerf = -Infinity;
+  private externalCtxRequest: { startedAt: number; cycle: boolean } | null = null;
+  private externalAudioNeedsReset = false;
   private externalContextWaitAt: number | null = null;
   private lastExternalClock = -1;
   private lastExternalClockAt = 0;
+  private externalClockAdvanced = false;
+  private lastExternalTimelineTime = Number.NaN;
   private decodedExternalAudioCache = new Map<string, AudioBuffer | null>();
   private externalAudioVoices = new Map<string, ExternalAudioVoice>();
   private streamingAudioNodes = new Map<string, { source: MediaElementAudioSourceNode; gain: GainNode; lastGain: number }>();
@@ -761,6 +764,7 @@ export class PlaybackController {
   private lastTimelineTime = 0;
   private playbackRecoveryAttempted = false;
   private playbackStatus: PlaybackStatus = { phase: 'paused', message: null };
+  private lastPlaybackFailure: PlaybackFailureDiagnostics | null = null;
   private statusListeners = new Set<(status: PlaybackStatus) => void>();
   private lastReverseSeekPerf = 0;
 
@@ -1227,7 +1231,8 @@ export class PlaybackController {
   }
 
   private ensureExternalAudioContext(): AudioContext | null {
-    if (this.externalAudioCtx?.state === 'closed') {
+    if (this.externalAudioCtx && (this.externalAudioCtx.state === 'closed' || this.externalAudioNeedsReset)) {
+      const previous = this.externalAudioCtx;
       this.stopAllExternalAudioVoices();
       for (const nodes of this.streamingAudioNodes.values()) { nodes.source.disconnect(); nodes.gain.disconnect(); }
       this.streamingAudioNodes.clear();
@@ -1235,9 +1240,10 @@ export class PlaybackController {
       this.audioElements.clear();
       this.externalAudioCtx = null;
       this.externalAudioCtxUnlocked = false;
-      this.externalCtxResumePending = false;
-      this.lastExternalClock = -1;
+      this.resetExternalAudioRecovery();
+      if (previous.state !== 'closed') void previous.close().catch(() => {});
     }
+    this.externalAudioNeedsReset = false;
     if (this.externalAudioCtx) return this.externalAudioCtx;
     const AudioCtx =
       typeof window !== 'undefined'
@@ -1253,33 +1259,55 @@ export class PlaybackController {
     }
   }
 
+  private resetExternalAudioRecovery() {
+    // Native promises cannot be cancelled. Retire their callbacks so a previous
+    // Play cannot suspend/resume or keep the next Play waiting indefinitely.
+    this.externalCtxRequest = null;
+    this.lastExternalCtxResumePerf = -Infinity;
+    this.externalContextWaitAt = null;
+    this.lastExternalClock = -1;
+    this.lastExternalClockAt = performance.now();
+    this.externalClockAdvanced = false;
+    this.lastExternalTimelineTime = Number.NaN;
+  }
+
+  private requestExternalAudioResume(ctx: AudioContext, cycle: boolean) {
+    const request = { startedAt: performance.now(), cycle };
+    this.externalCtxRequest = request;
+    this.lastExternalCtxResumePerf = request.startedAt;
+    const isCurrent = () => this.externalCtxRequest === request && this.externalAudioCtx === ctx;
+    const pending = cycle ? ctx.suspend().then(() => {
+      if (isCurrent() && this.isPlaying) return ctx.resume();
+    }) : ctx.resume();
+    void pending.catch(() => {}).finally(() => {
+      if (!isCurrent()) return;
+      this.externalCtxRequest = null;
+      this.lastExternalClockAt = performance.now();
+    });
+  }
+
   private resumeExternalAudioContext(force = false): boolean {
     const ctx = this.externalAudioCtx;
     if (!ctx) return false;
     const now = performance.now();
+    this.externalClockAdvanced = ctx.currentTime > this.lastExternalClock + 0.0001 || this.lastExternalClock < 0;
+    if (force || (this.externalCtxRequest && now - this.externalCtxRequest.startedAt >= 1500)) {
+      this.externalCtxRequest = null;
+    }
     if (ctx.state === 'running') {
-      const hasVoice = this.externalAudioVoices.size > 0 || [...this.audioElements.values()].some((entry) => !entry.el.paused);
-      const advanced = ctx.currentTime > this.lastExternalClock + 0.0001 || this.lastExternalClock < 0;
-      if (advanced || (!hasVoice && this.externalContextWaitAt === null)) {
+      if (this.externalClockAdvanced) {
         this.lastExternalClock = ctx.currentTime;
         this.lastExternalClockAt = now;
-        if (advanced) this.externalContextWaitAt = null;
+        this.externalContextWaitAt = null;
+        // A progressing device is authoritative even if its resume promise is late.
+        if (this.externalCtxRequest && !this.externalCtxRequest.cycle) this.externalCtxRequest = null;
       }
-      if (this.externalCtxResumePending) return false;
-      // WebKit can report "running" with a frozen audio clock after returning
-      // from another app. One suspend/resume cycle replaces endless voice resets.
-      if ((hasVoice || this.externalContextWaitAt !== null) && now - this.lastExternalClockAt > 120) {
+      if (this.externalCtxRequest) return false;
+      // Allow native startup/clock quantization before changing the audio device.
+      // Monitor even while voices are held: video may depend on this same device.
+      if (now - this.lastExternalClockAt > 500) {
         if (now - this.lastExternalCtxResumePerf < 1000) return false;
-        this.externalCtxResumePending = true;
-        this.lastExternalCtxResumePerf = now;
-        void ctx.suspend().then(() => {
-          if (this.isPlaying && this.externalAudioCtx === ctx) return ctx.resume();
-        }).catch(() => {}).finally(() => {
-          if (this.externalAudioCtx === ctx) {
-            this.externalCtxResumePending = false;
-            this.lastExternalClockAt = performance.now();
-          }
-        });
+        this.requestExternalAudioResume(ctx, true);
         return false;
       }
       return this.externalContextWaitAt === null;
@@ -1287,12 +1315,8 @@ export class PlaybackController {
     if (ctx.state === 'closed') return false;
     // Safari also exposes "interrupted". Both buffered and streaming voices
     // must wait for a running context instead of repeatedly starting at time 0.
-    if (force || (!this.externalCtxResumePending && now - this.lastExternalCtxResumePerf >= 500)) {
-      this.lastExternalCtxResumePerf = now;
-      this.externalCtxResumePending = true;
-      void ctx.resume().catch(() => {}).finally(() => {
-        if (this.externalAudioCtx === ctx) this.externalCtxResumePending = false;
-      });
+    if (!this.externalCtxRequest && (force || now - this.lastExternalCtxResumePerf >= 500)) {
+      this.requestExternalAudioResume(ctx, false);
     }
     return false;
   }
@@ -1322,9 +1346,15 @@ export class PlaybackController {
       if (!nodes) continue;
       nodes.gain.gain.setValueAtTime(0, ctx.currentTime);
       nodes.lastGain = Number.NaN;
-      const started = entry.el.play();
-      entry.el.pause();
-      started?.catch(() => {});
+      if (this.isPlaying && this.currentTime >= clip.timelineStart - 0.02 &&
+        this.currentTime < clip.timelineStart + getAudioClipDuration(clip) - 0.01) {
+        this.stageStreamingAudio(entry, clip, true);
+        this.playStreamingAudio(clip.id, entry);
+      } else {
+        const started = entry.el.play();
+        entry.el.pause();
+        started?.catch(() => {});
+      }
     }
   }
 
@@ -1383,7 +1413,9 @@ export class PlaybackController {
       const asset = this.mediaMap[clip.mediaId];
       if (asset && this.decodedExternalAudioCache.get(clip.mediaId) === null) {
         const entry = this.getOrCreateFallbackAudioEntry(clip, asset.objectUrl);
-        this.stageStreamingAudio(entry, clip, false);
+        if (!this.isPlaying || clip.timelineStart > this.currentTime + 0.02) {
+          this.stageStreamingAudio(entry, clip, false);
+        }
       }
     }
   }
@@ -1420,12 +1452,12 @@ export class PlaybackController {
     return created;
   }
 
-  private stageStreamingAudio(entry: StreamingAudioEntry, clip: AudioTrackClip, force: boolean) {
+  private stageStreamingAudio(entry: StreamingAudioEntry, clip: AudioTrackClip, force: boolean, correctDrift = true) {
     if (force) { entry.needsSeek = true; entry.playRequest = null; entry.playPending = false; }
     const el = entry.el;
     const sourceTime = clip.trimStart + Math.max(0, Math.min(getAudioClipDuration(clip), this.currentTime - clip.timelineStart));
     const now = performance.now();
-    const drifted = !el.paused && !entry.playPending && now - entry.lastSeekAt >= 500 &&
+    const drifted = correctDrift && !el.paused && !entry.playPending && now - entry.lastSeekAt >= 500 &&
       Math.abs(el.currentTime - sourceTime) > 0.14;
     if (el.readyState < 1 || el.seeking || (!entry.needsSeek && !drifted)) return;
     if (Math.abs(el.currentTime - sourceTime) > 0.015) {
@@ -1492,6 +1524,7 @@ export class PlaybackController {
 
   private resetAudioPreparation(suspended: boolean) {
     this.audioPreparationSuspended = suspended;
+    this.resetExternalAudioRecovery();
     this.audioLifecycle.abort();
     this.audioLifecycle = new AbortController();
     this.speechAnalysisController?.abort();
@@ -1600,6 +1633,10 @@ export class PlaybackController {
 
   public getPlaybackStatus(): PlaybackStatus { return { ...this.playbackStatus }; }
 
+  public getFailureDiagnostics(): PlaybackFailureDiagnostics | null {
+    return this.lastPlaybackFailure ? structuredClone(this.lastPlaybackFailure) : null;
+  }
+
   public subscribeAudioPreparation(listener: (pending: boolean) => void): () => void {
     this.audioPreparationListeners.add(listener);
     listener(this.speechAnalysisController !== null);
@@ -1628,6 +1665,25 @@ export class PlaybackController {
   }
 
   private failPlayback(error: unknown) {
+    // Capture before pause clears the clock/request state. No media URLs, file
+    // names or project content are included in this bounded, on-demand report.
+    const now = performance.now();
+    this.lastPlaybackFailure = {
+      reason: error && typeof error === 'object' && 'name' in error ? String(error.name) : 'Error',
+      timelineTime: this.currentTime,
+      timelineStalledMs: Math.max(0, now - this.lastTimelineAdvanceAt),
+      activeSlot: this.activeSlot,
+      video: mediaPlaybackState(this.getActiveVideo()),
+      audio: {
+        state: this.externalAudioCtx?.state ?? 'unavailable',
+        contextTime: this.externalAudioCtx?.currentTime ?? null,
+        waitingMs: this.externalContextWaitAt === null ? 0 : Math.max(0, now - this.externalContextWaitAt),
+        requestPending: this.externalCtxRequest !== null,
+        bufferVoices: this.externalAudioVoices.size,
+        streamCount: this.audioElements.size,
+        streams: Array.from(this.audioElements.values()).slice(0, 8).map((entry) => mediaPlaybackState(entry.el)),
+      },
+    };
     // A thrown media/GPU operation must never leave isPlaying=true with no RAF.
     try { this.pause(); } catch { /* A failed paused redraw must not prevent cleanup. */ }
     this.isPlaying = false;
@@ -2174,20 +2230,12 @@ export class PlaybackController {
       this.currentTime = 0;
     }
     this.setPlaybackStatus('starting', 'Preparando reprodução…');
+    this.lastPlaybackFailure = null;
     backgroundMediaWork.setBusy(this, true);
 
     configurePlaybackAudioSession();
-    const hitNow = this.previewTimeline.findClip(this.currentTime);
+    const hitNow = this.currentTime < this.previewTimeline.duration ? this.previewTimeline.findClip(this.currentTime) : null;
     const hasVarispeedClips = this.project.clips.some((c) => clipNeedsWebAudioVarispeed(c));
-    if (hasVarispeedClips) {
-      this.prewarmVarispeedAudioIfNeeded(this.project);
-      // Unlock <audio> inside the user tap gesture BEFORE activeVideo starts so iOS never blocks curved/varispeed audio!
-      this.unlockVarispeedAudioInUserGesture(hitNow?.clip);
-    }
-    if ((this.project.audioClips || []).length > 0) {
-      this.prewarmExternalAudioBuffers(this.project);
-      this.unlockExternalAudioInUserGesture();
-    }
     this.isPlaying = true;
     this.isSeeking = false;
     this.pendingSeekTime = null;
@@ -2209,8 +2257,7 @@ export class PlaybackController {
     this.lastTimelineAdvanceAt = this.lastPerfNow;
     this.lastTimelineTime = this.currentTime;
     this.playbackRecoveryAttempted = false;
-    this.externalContextWaitAt = null;
-    this.lastExternalClock = -1;
+    this.resetExternalAudioRecovery();
 
     if (hitNow && !hitNow.clip.isFreezeFrame) {
       const jumpNow = this.nextJump(hitNow.index);
@@ -2223,9 +2270,19 @@ export class PlaybackController {
       this.unlockStandbySlotInUserGesture();
     }
 
+    if (hasVarispeedClips) {
+      this.prewarmVarispeedAudioIfNeeded(this.project);
+      this.unlockVarispeedAudioInUserGesture(hitNow?.clip);
+    }
+    if ((this.project.audioClips || []).length > 0) {
+      this.prewarmExternalAudioBuffers(this.project);
+      this.unlockExternalAudioInUserGesture();
+    }
     this.syncActiveClipForPlayback(true);
     this.syncOverlayVideosPlayback(true);
-    this.syncExternalAudioClips(true);
+    // Active streams were positioned/started in this gesture. Do not invalidate
+    // their new play requests or abort them with a second forced start.
+    this.syncExternalAudioClips(false);
     this.notifyListeners();
 
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -2237,7 +2294,7 @@ export class PlaybackController {
     this.isPlaying = false;
     backgroundMediaWork.setBusy(this, false);
     this.setPlaybackStatus('paused');
-    this.externalContextWaitAt = null;
+    this.resetExternalAudioRecovery();
     this.cancelPausedSeek();
     this.invalidatePlayRequest('A');
     this.invalidatePlayRequest('B');
@@ -2774,7 +2831,7 @@ export class PlaybackController {
 
     this.recordCutProgress(video);
 
-    if (video.paused) {
+    if (video.paused && this.externalContextWaitAt === null) {
       this.safePlayVideo(this.activeSlot, video, !forceSeek);
     }
     if (this.activeSlot === 'A') this.unlockedSlotA = true;
@@ -2841,6 +2898,8 @@ export class PlaybackController {
     if (this.audioPreparationSuspended) return;
     if (forceSeek || performance.now() - this.lastExternalPrewarmPerf >= 500) this.prewarmExternalAudioBuffers(this.project);
     const clips: AudioTrackClip[] = this.isPlaying ? this.audioTimelineIndex.activeAt(this.currentTime) : [];
+    const timelineAdvanced = !Number.isFinite(this.lastExternalTimelineTime) || this.currentTime > this.lastExternalTimelineTime + 0.001;
+    this.lastExternalTimelineTime = this.currentTime;
     const activeIds = new Set(clips.map((clip) => clip.id));
     const retainedIds = new Set(this.audioTimelineIndex.preloadAt(this.currentTime).map((clip) => clip.id));
     for (const id of this.externalAudioVoices.keys()) if (!activeIds.has(id)) this.stopExternalAudioVoice(id);
@@ -2864,34 +2923,42 @@ export class PlaybackController {
     }
     if (clips.length === 0) {
       this.stopAllExternalAudioVoices();
+      this.lastExternalClock = -1;
+      this.externalContextWaitAt = null;
+      this.externalCtxRequest = null;
       return;
     }
 
-    const mainHit = this.previewTimeline && this.currentTime < this.previewTimeline.duration
-      ? this.previewTimeline.findClip(this.currentTime) : null;
-    const main = this.videoA && this.getActiveVideo();
-    const waitingForVideo = mainHit && !mainHit.clip.isFreezeFrame && main && (
-      main.readyState < 2 || main.seeking || (!mainHit.clip.reversed && main.paused) ||
-      (this.currentTime === this.lastTimelineTime && performance.now() - this.lastTimelineAdvanceAt > 120)
-    );
-    if (waitingForVideo) {
-      // A stopped master clock must not restart music at the same offset every
-      // drift-tolerance interval. Resume once at the new time when video moves.
-      this.holdExternalAudio();
-      this.updateExternalAudioDomDiagnostics('waiting-video', 0, 0);
-      return;
-    }
+    // Recover the audio device BEFORE waiting for video. On WebKit both clocks
+    // can stop together; waiting for video first prevents audio from ever resuming.
     this.ensureExternalAudioContext();
     if (this.externalAudioCtx && !this.resumeExternalAudioContext()) {
       this.holdExternalAudio();
       this.updateExternalAudioDomDiagnostics('waiting-context', 0, 0);
       this.externalContextWaitAt ??= performance.now();
       if (performance.now() - this.externalContextWaitAt > 6000) {
-        this.failPlayback(new DOMException('Audio context did not resume', 'TimeoutError'));
+        this.externalAudioNeedsReset = true;
+        this.failPlayback(new DOMException('Audio context did not resume', 'AudioTimeoutError'));
       }
       return;
     }
 
+    const mainHit = this.previewTimeline && this.currentTime < this.previewTimeline.duration
+      ? this.previewTimeline.findClip(this.currentTime) : null;
+    const main = this.videoA && this.getActiveVideo();
+    const videoIsMaster = mainHit && !mainHit.clip.isFreezeFrame && !mainHit.clip.reversed &&
+      !mainHit.clip.speedRamp?.enabled && this.activeVarispeedClipId !== mainHit.clip.id;
+    const waitingForVideo = videoIsMaster && main && (
+      main.readyState < 2 || main.seeking || main.paused ||
+      performance.now() - this.lastTimelineAdvanceAt > 500
+    );
+    if (waitingForVideo) {
+      this.holdExternalAudio();
+      this.updateExternalAudioDomDiagnostics('waiting-video', 0, 0);
+      return;
+    }
+    // Sampling two native clocks between their updates is not evidence of drift.
+    const correctDrift = timelineAdvanced && (!this.externalAudioCtx || this.externalClockAdvanced);
     let activeWebAudioVoices = 0;
     let activeFallbackVoices = 0;
     let sampleGain = 0;
@@ -2944,7 +3011,7 @@ export class PlaybackController {
           forceSeek,
           voice ? voice.ended : true,
           voice ? voice.mediaId !== clip.mediaId : true,
-          0.16,
+          correctDrift ? 0.16 : Number.POSITIVE_INFINITY,
         );
 
         if (needRestart || !voice) {
@@ -3019,54 +3086,31 @@ export class PlaybackController {
         this.failPlayback(new Error('Não foi possível preparar a mixagem de áudio.'));
         return;
       }
-      const shouldMute = targetGain <= 0.001;
+      this.stageStreamingAudio(entry, clip, forceSeek, correctDrift);
+      // A held stream may have advanced silently. Keep it silent until its
+      // corrective seek finishes, then restore volume/fades on the next frame.
+      const audibleGain = el.seeking || entry.needsSeek ? 0 : targetGain;
+      const shouldMute = audibleGain <= 0.001;
       if (streaming) {
         el.muted = false;
         el.volume = 1;
-        if (!Number.isFinite(streaming.lastGain) || Math.abs(streaming.lastGain - targetGain) > 0.002) {
-          streaming.gain.gain.setTargetAtTime(targetGain, this.externalAudioCtx!.currentTime, 0.015);
-          streaming.lastGain = targetGain;
+        if (!Number.isFinite(streaming.lastGain) || Math.abs(streaming.lastGain - audibleGain) > 0.002) {
+          streaming.gain.gain.setTargetAtTime(audibleGain, this.externalAudioCtx!.currentTime, 0.015);
+          streaming.lastGain = audibleGain;
         }
       } else {
         if (el.muted !== shouldMute) el.muted = shouldMute;
       }
       if (!streaming && !shouldMute) {
-        const targetVol = Math.max(0, Math.min(1, targetGain));
+        const targetVol = Math.max(0, Math.min(1, audibleGain));
         if (Math.abs(el.volume - targetVol) > 0.008) {
           el.volume = targetVol;
         }
       }
 
-      this.stageStreamingAudio(entry, clip, forceSeek);
-      const nowPerf = performance.now();
-      if (
-        el.paused &&
-        (!entry.playPending || nowPerf - entry.playPendingAt >= 350)
-      ) {
-        entry.playPending = true;
-        entry.playPendingAt = nowPerf;
-        const request = {};
-        entry.playRequest = request;
-        const isCurrent = () => this.isPlaying && this.audioElements.get(clip.id) === entry && entry.playRequest === request;
-        const p = el.play();
-        if (p && typeof p.then === 'function') {
-          p.then(() => {
-            if (!isCurrent()) return;
-            entry.playPending = false;
-            entry.playPendingAt = 0;
-          }).catch((error) => {
-            if (!isCurrent()) return;
-            entry.playPending = false;
-            entry.playPendingAt = 0;
-            if (error?.name !== 'AbortError') this.failPlayback(error);
-          });
-        } else {
-          entry.playPending = false;
-          entry.playPendingAt = 0;
-        }
-      }
+      this.playStreamingAudio(clip.id, entry);
       activeFallbackVoices++;
-      sampleGain = Math.min(1, targetGain);
+      sampleGain = Math.min(1, audibleGain);
     }
 
     const mode =
@@ -3082,14 +3126,49 @@ export class PlaybackController {
     );
   }
 
+  private playStreamingAudio(clipId: string, entry: StreamingAudioEntry) {
+    const el = entry.el;
+    const nowPerf = performance.now();
+    if (!el.paused || (entry.playPending && nowPerf - entry.playPendingAt < 350)) return;
+    entry.playPending = true;
+    entry.playPendingAt = nowPerf;
+    const request = {};
+    entry.playRequest = request;
+    const isCurrent = () => this.isPlaying && this.audioElements.get(clipId) === entry && entry.playRequest === request;
+    const p = el.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (!isCurrent()) return;
+        entry.playPending = false;
+        entry.playPendingAt = 0;
+      }).catch((error) => {
+        if (!isCurrent()) return;
+        entry.playPending = false;
+        entry.playPendingAt = 0;
+        if (error?.name !== 'AbortError') this.failPlayback(error);
+      });
+    } else {
+      entry.playPending = false;
+      entry.playPendingAt = 0;
+    }
+  }
+
   private holdExternalAudio() {
     for (const id of this.externalAudioVoices.keys()) this.stopExternalAudioVoice(id);
-    for (const entry of this.audioElements.values()) {
+    for (const [id, entry] of this.audioElements) {
       entry.playRequest = null;
       entry.playPending = false;
       entry.playPendingAt = 0;
       entry.needsSeek = true;
-      if (!entry.el.paused) entry.el.pause();
+      const nodes = this.streamingAudioNodes.get(id);
+      if (nodes && this.externalAudioCtx) {
+        // Silence while waiting without tearing down the native audio stream.
+        // Reposition once when the master clock resumes.
+        if (nodes.lastGain !== 0) {
+          nodes.gain.gain.setValueAtTime(0, this.externalAudioCtx.currentTime);
+          nodes.lastGain = 0;
+        }
+      } else if (!entry.el.paused) entry.el.pause();
     }
   }
 
@@ -3151,7 +3230,7 @@ export class PlaybackController {
         if (Math.abs(video.currentTime - this.lastObservedVideoCt) > 0.001) {
           this.lastObservedVideoCt = video.currentTime;
           this.lastVideoAdvancePerf = now;
-        } else if (now - this.lastVideoAdvancePerf > 900) {
+        } else if (this.externalContextWaitAt === null && now - this.lastVideoAdvancePerf > 900) {
           this.lastVideoAdvancePerf = now;
           video.pause();
           this.safePlayVideo(this.activeSlot, video, false);
@@ -3183,11 +3262,12 @@ export class PlaybackController {
       this.setPlaybackStatus('playing');
     } else if (now - this.lastTimelineAdvanceAt > 400) {
       this.setPlaybackStatus('buffering', 'Carregando trecho…');
-      if (now - this.lastTimelineAdvanceAt > 6000) {
-        this.failPlayback(new DOMException('Playback clock did not advance', 'TimeoutError'));
+      if (this.externalContextWaitAt === null && now - this.lastTimelineAdvanceAt > 6000) {
+        this.failPlayback(new DOMException('Playback clock did not advance', 'VideoTimeoutError'));
         return;
       }
-      if (!this.playbackRecoveryAttempted && hit && !hit.clip.isFreezeFrame && now - this.lastTimelineAdvanceAt > 2000) {
+      if (this.externalContextWaitAt === null && !this.playbackRecoveryAttempted && hit &&
+        !hit.clip.isFreezeFrame && now - this.lastTimelineAdvanceAt > 2000) {
         this.playbackRecoveryAttempted = true;
         this.invalidatePlayRequest(this.activeSlot);
         this.pendingActiveSeek = hit.clip.id;
