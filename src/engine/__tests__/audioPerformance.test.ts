@@ -92,11 +92,11 @@ describe('bounded audio preparation', () => {
     await expect(detectBeatsFromBlob(new Blob(['tiny compressed file']), 'medium', 1800)).rejects.toThrow('longo demais');
   });
 
-  it('admits only one of ten overlapping 69 MB PCM sources, including pending decodes in the budget', async () => {
+  it('prepares ten overlapping long songs without decoding 690 MB of PCM for playback', async () => {
     type Harness = {
       prewarmExternalAudioBuffers: (project: Project) => void;
       decodedExternalAudioCache: Map<string, AudioBuffer | null>;
-      decodingExternalAudioIds: Set<string>;
+      audioElements: Map<string, unknown>;
       audioTimelineIndex: AudioTimelineIndex;
     };
     const controller = Object.create(PlaybackController.prototype) as Harness;
@@ -104,24 +104,24 @@ describe('bounded audio preparation', () => {
     const mediaMap: Record<string, MediaAsset> = {};
     for (const clip of clips) mediaMap[clip.mediaId] = { id: clip.mediaId, name: clip.name, kind: 'audio',
       duration: 180, width: 0, height: 0, blob: new Blob([clip.id]), objectUrl: `blob:${clip.id}`, sizeBytes: 20, thumbnails: [] };
-    const result = deferred<AudioBuffer>();
-    const decode = vi.fn(() => result.promise);
+    const decode = vi.fn();
+    vi.stubGlobal('document', { createElement: () => ({ readyState: 0, paused: true,
+      addEventListener: vi.fn(), load: vi.fn(), pause: vi.fn() }) });
     Object.assign(controller, { audioPreparationSuspended: false, currentTime: 0, lastExternalPrewarmPerf: 0,
       mediaMap, isPlaying: false, audioLifecycle: new AbortController(), externalAudioBlobs: new Map(),
       decodedExternalAudioCache: new Map(), decodingExternalAudioIds: new Set(), audioTimelineIndex: new AudioTimelineIndex(),
+      audioElements: new Map(), domHost: { appendChild: vi.fn() },
       getDecodeAudioContext: () => ({ decodeAudioData: decode }) });
     controller.audioTimelineIndex.update(clips);
     const project = { audioClips: clips, globalMuted: false } as Project;
     controller.prewarmExternalAudioBuffers(project);
     controller.prewarmExternalAudioBuffers(project);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(decode).toHaveBeenCalledOnce();
-    expect(controller.decodingExternalAudioIds.size).toBe(1);
-    expect([...controller.decodedExternalAudioCache.values()].filter((value) => value === null)).toHaveLength(9);
-    result.resolve(fakeBuffer(180 * 48000 * 2 * 4));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(decode).not.toHaveBeenCalled();
+    expect(controller.audioElements.size).toBe(10);
+    expect([...controller.decodedExternalAudioCache.values()].filter((value) => value === null)).toHaveLength(10);
     const retained = [...controller.decodedExternalAudioCache.values()].reduce((sum, value) => sum + (value ? value.length * 4 : 0), 0);
-    expect(retained).toBeLessThanOrEqual(AUDIO_DECODE_CACHE_BYTES);
+    expect(retained).toBe(0);
   });
 
   it('streams long audio through one gain node and releases it when its timeline range ends', async () => {
@@ -130,6 +130,7 @@ describe('bounded audio preparation', () => {
     const gain = { connect: vi.fn(), disconnect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
     const context = { currentTime: 0, state: 'running', destination: {}, createMediaElementSource: vi.fn(() => source), createGain: vi.fn(() => gain) };
     const element = { paused: true, readyState: 1, seeking: false, currentTime: 0, volume: 1, muted: false,
+      addEventListener: vi.fn(),
       play: vi.fn(async () => {}), pause: vi.fn(), removeAttribute: vi.fn(), load: vi.fn(), remove: vi.fn() };
     vi.stubGlobal('document', { createElement: () => element });
     type Harness = { syncExternalAudioClips: (force: boolean) => void; currentTime: number; audioElements: Map<string, unknown> };
@@ -141,6 +142,7 @@ describe('bounded audio preparation', () => {
       audioTimelineIndex: index, lastExternalPrewarmPerf: Infinity, externalAudioVoices: new Map(),
       decodedExternalAudioCache: new Map([['long', null]]), duckingGainCache: new Map(), audioElements: new Map(),
       streamingAudioNodes: new Map(), externalAudioCtx: context, lastExternalDiagSig: '',
+      externalContextWaitAt: null, lastExternalClock: -1, lastExternalClockAt: 0,
       domHost: { appendChild: vi.fn(), setAttribute: vi.fn() } });
     controller.syncExternalAudioClips(false);
     controller.syncExternalAudioClips(false);
@@ -185,6 +187,25 @@ describe('bounded audio preparation', () => {
       // Inspect inside each cut, avoiding its shared boundary with the next source.
       expect(result!.rms[index * 20 + 10]).toBeCloseTo((index % 7 + 1) * 0.05, 6);
     }
+  });
+
+  it('waits for playback to yield before beginning a background speech decode', async () => {
+    const ready = deferred<void>();
+    const channel = new Float32Array(48000).fill(0.25);
+    const decode = vi.spyOn(sharedAudioDecodeCache, 'decode').mockResolvedValue({ duration: 1,
+      numberOfChannels: 1, length: channel.length, sampleRate: 48000, getChannelData: () => channel } as unknown as AudioBuffer);
+    try {
+      const clip = { id: 'clip', mediaId: 'source', trimStart: 0, trimEnd: 1, timelineStart: 0,
+        speed: 1, muted: false, volume: 1, reversed: false, isFreezeFrame: false } as TimelineClip;
+      const asset = { kind: 'video', duration: 1, sizeBytes: 10, blob: new Blob(['source']) } as MediaAsset;
+      const pending = analyzeProjectVideoSpeechEnvelope({ clips: [clip], globalMuted: false } as Project,
+        { source: asset }, undefined, () => ready.promise);
+      await Promise.resolve();
+      expect(decode).not.toHaveBeenCalled();
+      ready.resolve();
+      expect((await pending)!.rms[10]).toBeCloseTo(0.25);
+      expect(decode).toHaveBeenCalledOnce();
+    } finally { decode.mockRestore(); }
   });
 });
 
@@ -278,5 +299,26 @@ describe('PCM work outside long UI tasks', () => {
     expect(terminate).toHaveBeenCalledOnce();
     expect(remove).toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('handles worker startup failure after yielding to copy a long audio source', async () => {
+    const terminate = vi.fn();
+    class FailedStartupWorker {
+      onerror: (() => void) | null = null;
+      terminate = terminate;
+      constructor() { queueMicrotask(() => this.onerror?.()); }
+      postMessage() {}
+    }
+    vi.stubGlobal('Worker', FailedStartupWorker);
+    const source = new Float32Array(300_000).fill(0.25);
+    let inputRan = false;
+    setTimeout(() => { inputRan = true; }, 0);
+    const result = await buildVarispeedWavAsync({ srcChannels: [source], srcSampleRate: 48000,
+      outSampleRate: 48000, trimStart: 0, trimEnd: 0.002, speed: 1 });
+    expect(inputRan).toBe(true);
+    expect(result.blob.size).toBeGreaterThan(44);
+    expect(terminate).toHaveBeenCalledOnce();
+    expect(source.length).toBe(300_000);
+    expect(source[299_999]).toBe(0.25);
   });
 });

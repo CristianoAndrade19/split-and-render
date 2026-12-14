@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -98,28 +98,31 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
   const [beatSens, setBeatSens] = useState<BeatSensitivity>('medium');
   const history = useProjectHistoryGesture(`${project?.id}:${activeDrawer}:${selectedLayer?.id}:${audioTab}`);
   const [playheadSec, setPlayheadSec] = useState(playback.getTime());
+  const [duckingPending, setDuckingPending] = useState(false);
+  useEffect(() => playback.subscribeAudioPreparation(setDuckingPending), [playback]);
+  const activeAudio = selectedLayer?.kind === 'audio'
+    ? project?.audioClips?.find((clip) => clip.id === selectedLayer.id) ?? null : null;
+  const visibleBeats = useMemo(() => activeAudio && audioTab === 'beats'
+    ? (activeAudio.beats || []).filter((beat) => beat >= activeAudio.trimStart && beat <= activeAudio.trimEnd)
+      .map((beat) => activeAudio.timelineStart + beat - activeAudio.trimStart).sort((a, b) => a - b)
+    : [], [activeAudio?.beats, activeAudio?.trimStart, activeAudio?.trimEnd, activeAudio?.timelineStart, audioTab]);
   useEffect(() => {
-    if (activeDrawer !== 'audio') return;
+    if (activeDrawer !== 'audio' || audioTab === 'general') return;
     setPlayheadSec(playback.getTime());
     let lastUpdate = 0;
     return playback.subscribe((time, playing) => {
       const now = performance.now();
-      if (!playing || now - lastUpdate >= 66) {
+      if (!playing || now - lastUpdate >= 100) {
         lastUpdate = now;
         setPlayheadSec(time);
       }
     });
-  }, [activeDrawer, playback]);
+  }, [activeDrawer, audioTab, playback]);
 
   if (!project) return null;
 
   // ---- AUDIO DRAWER ----
   if (activeDrawer === 'audio') {
-    const activeAudio =
-      selectedLayer?.kind === 'audio'
-        ? (project.audioClips || []).find((a) => a.id === selectedLayer.id) ?? null
-        : null;
-
     return (
       <div data-testid="audio-panel" style={drawerStyle}>
         <input
@@ -300,10 +303,6 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
             })()}
 
             {audioTab === 'beats' && (() => {
-              const visibleBeats = (activeAudio.beats || [])
-                .filter((b) => b >= activeAudio.trimStart && b <= activeAudio.trimEnd)
-                .map((b) => activeAudio.timelineStart + (b - activeAudio.trimStart))
-                .sort((a, b) => a - b);
               const nowT = playheadSec;
               const prevBeat = [...visibleBeats].reverse().find((t) => t < nowT - 0.04);
               const nextBeat = visibleBeats.find((t) => t > nowT + 0.04);
@@ -344,7 +343,10 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
                     type="button"
                     data-testid="detect-beats-btn"
                     disabled={isDetectingBeats}
-                    onClick={() => void detectBeatsForAudioClip(activeAudio.id, beatSens)}
+                    onClick={() => {
+                      playback.pause();
+                      void detectBeatsForAudioClip(activeAudio.id, beatSens);
+                    }}
                     style={{
                       width: '100%',
                       padding: '8px 10px',
@@ -483,6 +485,11 @@ export const AudioTextEffectPanels: React.FC<AudioTextEffectPanelsProps> = ({ pl
 
                   {duck.enabled && (
                     <>
+                      {duckingPending && (
+                        <div role="status" style={{ fontSize: 11, color: '#a1a1aa' }}>
+                          {playback.getIsPlaying() ? 'Pause para concluir a análise de fala.' : 'Analisando fala…'}
+                        </div>
+                      )}
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                         <CapCutSlider
                           label="Redução (%)"

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link2, Maximize2, Pause, Play, Redo2, Undo2 } from 'lucide-react';
 import { getMissingMediaRefs, getTotalProjectDuration } from '../../engine/math/timelineOps';
 import { PlaybackController } from '../../engine/playback/PlaybackController';
+import type { PlaybackStatus } from '../../engine/playback/playbackStatus';
 import { backgroundMediaWork } from '../../engine/media/backgroundMediaWork';
 import { getActiveProjectFromStore, useEditorStore } from '../../store/useEditorStore';
 import { formatTimePrecise } from '../../utils/format';
@@ -40,6 +41,7 @@ export const EditorScreen: React.FC = () => {
   const lastTimeStrRef = useRef(formatTimePrecise(0));
   const isPlayingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>({ phase: 'paused', message: null });
 
   useEffect(() => {
     // Media elements/decoders are external resources. Construct them in the
@@ -52,6 +54,7 @@ export const EditorScreen: React.FC = () => {
 
   useEffect(() => {
     if (!playback) return;
+    const unsubStatus = playback.subscribeStatus(setPlaybackStatus);
     const unsub = playback.subscribe((t, playing) => {
       // Update timecode directly on DOM node (0 React re-renders during playback!)
       const formatted = formatTimePrecise(t);
@@ -69,6 +72,7 @@ export const EditorScreen: React.FC = () => {
     });
     return () => {
       unsub();
+      unsubStatus();
       backgroundMediaWork.setBusy(playback, false);
     };
   }, [playback]);
@@ -224,6 +228,13 @@ export const EditorScreen: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {playbackStatus.message && (
+        <div data-testid="playback-status" role={playbackStatus.phase === 'error' ? 'alert' : 'status'}
+          style={{ padding: '5px 12px', fontSize: 11, color: playbackStatus.phase === 'error' ? '#ff8a80' : '#a1a1aa', flexShrink: 0 }}>
+          {playbackStatus.message}
+        </div>
+      )}
 
       {!isFullscreenPreview && (
         <>

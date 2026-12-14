@@ -1,10 +1,34 @@
-# Desempenho da edição — 1.19.1
+# Desempenho da edição — 1.20.0
 
 As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação da 1.19.1: `npm run check` aprovou **218 testes em 14 arquivos**, TypeScript e build de produção. São **24 regressões específicas de playback/cortes** no novo arquivo de testes.
+Validação da 1.20.0: `npm run check` aprovou 239 testes em 14 arquivos, TypeScript e build de produção. São 21 testes adicionais em relação à 1.19.1. Os cenários de playback exercitam o controlador com eventos e relógios de mídia simulados.
 
 O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## Reprodução com música e recuperação — 1.20.0
+
+O relato confirmado na 1.19.1 era: Safari no iPhone, botão muda para Pause, mas vídeo e tempo não avançam. Foram reproduzidos seis casos de falha antes das correções, incluindo o relógio preso no fim do vídeo e cinco reinícios de uma música em 800 ms de espera pelo próximo clipe. Esses valores vêm de relógios simulados, não de uma captura do aparelho do usuário.
+
+| Caminho | Correção e verificação |
+| --- | --- |
+| Música ultrapassa o fim da faixa de vídeo | O relógio sai do último vídeo e continua até o fim das demais camadas; Play no ponto exato do fim do vídeo também avança |
+| Vídeo esperando decoder/seek | Música é suspensa uma vez e reposicionada ao retomar, evitando recriar vozes a cada 160 ms de atraso |
+| Safari com AudioContext interrompido | Recupera estados não ativos nas rotas de buffer e streaming; não agenda novas vozes enquanto o contexto não roda |
+| AudioContext diz `running`, mas seu relógio está parado | Detecta ausência de avanço, tenta suspend/resume e impede reinícios contínuos de fontes; espera limitada |
+| Promessa de Play rejeitada ou exceção em áudio/render | Limpa o transporte e apresenta uma mensagem; o botão permite tentar novamente, sem estado de reprodução preso e sem rAF |
+| Pre-roll recusado pelo navegador | Aplica uma espera entre novas tentativas, evitando chamar Play a cada quadro; a ativação no corte cancela essa espera |
+| Vídeo sem progresso | Mostra carregamento, tenta uma recarga após 2 s e interrompe a tentativa com mensagem após 6 s sem avanço |
+| Música em streaming futura | Conserva elementos próximos e conexões autorizadas no toque; não destrói o próximo elemento imediatamente após desbloqueá-lo |
+| Pause/Play com música em streaming | Restaura o ganho após o desbloqueio silencioso e ignora promessas antigas; busca inicial separada das correções de drift |
+| Preparação de música | Não inicia decode integral no Play. Reusa PCM já pronto com teto agregado de 16 MiB na prévia; demais fontes usam streaming com GainNode, preservando volume, fades, automação e ducking |
+| Volume/fades/ducking | Atualiza os ganhos sem redesenhar/rebuscar o vídeo parado. Edições só de ganho preservam geometria, duração e referências; 50 mudanças de volume em um projeto de 1.000 clipes fizeram zero leituras dos clipes primários no controlador |
+| Recorte de música reduz a duração total | Corrige playhead, timecode e quadro pausado quando a posição anterior fica além do novo fim |
+| Análise e interface | Análise de fala cede prioridade à reprodução; o painel informa quando é necessário pausar para concluí-la. Detectar batidas pausa a prévia. Cópias de PCM para worker cedem a thread entre blocos; aba Geral do áudio deixa de renderizar pelo relógio do playback |
+
+O tratamento de `interrupted` segue a [documentação de estados do AudioContext](https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext/state). A detecção do relógio congelado também cobre o comportamento descrito em [relatos de interrupção do WebKit](https://bugs.webkit.org/show_bug.cgi?id=263627), sem pressupor que todo travamento seja esse defeito do navegador.
+
+As análises, cache global de PCM, decoders nativos, texturas e áudio de velocidade variável têm orçamentos próprios. O teto de 16 MiB não é o consumo total do editor. Decodes nativos que já começaram não podem ser preemptados pelo JavaScript. Não foram medidos FPS, temperatura, sincronia audível ou estabilidade em Safari físico nesta rodada.
 
 ## Continuidade entre clipes — 1.19.1
 
@@ -33,7 +57,7 @@ As regressões cobrem cortes entre arquivos, saltos dentro do mesmo arquivo, div
 | Vídeos de sobreposição | Pool com todas as camadas ativas e até dois vídeos futuros em uma janela de 2 s; descarte do decoder ao sair da janela | Evita abrir todos os PiPs do projeto ao mesmo tempo, preservando camadas simultâneas |
 | Prévia | Ajustes compostos reutilizados até mudar a revisão ou a camada ativa; uploads reutilizados quando o quadro decodificado é o mesmo | Menos alocações, recombinações e transferências para a GPU |
 | Qualidade adaptativa | Redução gradual da resolução de toda a composição sob carga; recuperação com margem; limite visual de 30 fps sob pressão | Menos pixels processados sem remover efeitos, máscaras ou sobreposições; áudio continua sincronizado a cada tick |
-| Áudio | Decode compartilhado por Blob, fila serial, cache com orçamento e preparação de fontes próximas ao playhead | Evita decodificações repetidas e rajadas de vários arquivos ao mesmo tempo |
+| Áudio | Decode de análise compartilhado por Blob e serial; prévia reusa buffers pequenos já prontos ou faz streaming, preparando fontes próximas ao playhead | O Play não espera uma análise integral da música e evita novas grandes alocações de PCM |
 | Áudio pesado | Resampling/WAV e detecção de batidas em worker; alternativa em pequenos blocos com devolução de controle ao navegador | Evita longos loops de PCM na thread da interface |
 | Mídia em segundo plano | Uma fila de miniaturas, suspensa entre quadros durante reprodução/exportação | Evita disputa de vários decoders com o vídeo que está sendo editado |
 | Salvamento | Fila por projeto/revisão, coalescência de alterações e escrita serial; limpeza de órfãos consulta IDs em vez de carregar todos os arquivos | Menos gravações repetidas e preservação de edições feitas enquanto uma gravação anterior termina |
@@ -52,7 +76,7 @@ Os testes da timeline renderizam o JSX real com `renderToStaticMarkup`; eventos 
 | 30 quadros decodificados em 60 chamadas de composição animada, mantendo fonte/tamanho/caminho | Upload repetido em cada composição | 30 uploads no teste do cache |
 | 20 tarefas de miniatura, incluindo uma falha | Extrações podiam concorrer por arquivo | Concorrência máxima de uma tarefa; fila continua após erro |
 | Três consumidores simultâneos do mesmo áudio | Decode separado por caminho | Uma operação de decode compartilhada |
-| Dez fontes simultâneas com cerca de 69 MiB de PCM por fonte | Preparação sem orçamento agregado | Uma fonte decodificada e nove em streaming, contabilizando jobs pendentes |
+| Dez fontes simultâneas com cerca de 69 MB de PCM por fonte | Decode integral concorria com o playback | Dez fontes preparadas para streaming, zero novos decodes e zero PCM retido pelo controlador nesse teste |
 | 10.001 faixas de áudio, incluindo uma música longa sobreposta | Varredura por quadro | Duas ativas encontradas com menos de 100 nós visitados |
 | 100 cortes alternando sete fontes, excedendo a capacidade de seis entradas do cache | Fontes podiam ser decodificadas novamente a cada corte na análise | Sete decodes, um por Blob, agrupando todos os cortes da fonte |
 | 1.000 PiPs consecutivos de 0,75 s, espaçados a cada segundo, playhead em 0,2 s | 1.000 elementos de vídeo preparados | Três elementos: um ativo e dois próximos; recursos liberados ao buscar outra janela |
@@ -91,10 +115,12 @@ canvas ? JSON.parse(canvas.dataset.playbackCut) : null;
 
 `route` distingue continuidade no mesmo elemento (`continuous`), próximo clipe preparado (`prepared`) e troca sem preparação concluída (`cold`). `sourceErrorMs` registra a diferença inicial para o ponto esperado na fonte; `seekAtCut` indica reposicionamento na entrada. `firstReadyMs` mede até existir um quadro disponível sem seek, e `firstAdvanceMs` até o relógio da mídia avançar após a troca. Esses tempos são amostrados pelo controlador, não comprovam apresentação na tela nem ausência de falha de áudio. Apenas o último corte é retido, sem histórico crescente. No Safari do iPhone, medir primeira reprodução e repetição de cortes consecutivos, saltos no mesmo arquivo e trocas de arquivo, com e sem música/efeitos.
 
+O canvas também publica `data-playback-status`, com fase e mensagem do transporte. O host `[data-testid="playback-media-host"]` indica em `data-ext-audio-mode` se o áudio usa buffer, streaming ou está esperando vídeo/contexto. Os controles mostram os estados de preparação, espera e erro ao usuário; logs de estado não são uma medição de latência.
+
 ## Limites atuais e próxima etapa
 
 - Não foram medidos FPS, consumo total de RAM, temperatura ou sincronismo em aparelho real nesta rodada.
-- O cache compartilhado de áudio tem teto de 96 MiB/6 entradas; esse teto não é um limite de memória do aplicativo inteiro. Buffers ativos, processamento em worker, vídeo, texturas e exportação têm custos adicionais. Áudio longo/excedente deve seguir pela rota de streaming, cuja compatibilidade precisa ser validada em Safari/iOS e Android.
+- O cache compartilhado de análise tem teto de 96 MiB/6 entradas, e a prévia reusa até 16 MiB de buffers externos já prontos. Esses tetos não limitam a memória do aplicativo inteiro. Buffers ativos, processamento em worker, vídeo, texturas e exportação têm custos adicionais. A rota de streaming precisa ser validada com sincronia audível no Safari/iOS e Android reais.
 - Proxies persistentes de mídia ainda não foram implementados. Reduzir a superfície WebGL não elimina o custo de decodificar o original 4K/HEVC. Se essa etapa dominar as medições, implementar transcodificação cancelável de proxies, orçamento de armazenamento, reconexão ao original e uso exclusivo dos originais na exportação.
 - A mixagem da exportação ainda aloca PCM proporcional à duração da timeline. Processar/exportar em blocos é uma etapa distinta.
 - A análise integral de batidas/waveform tem limite de memória. Áudios longos continuam reproduzíveis por streaming, mas a detecção de batidas pede um arquivo menor e o waveform pode usar a representação de fallback já existente.

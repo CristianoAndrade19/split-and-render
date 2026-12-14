@@ -17,6 +17,7 @@ export class AudioDecodeCache {
 
   get byteLength() { return this.bytes; }
   get size() { return this.entries.size; }
+  peek(blob: Blob): AudioBuffer | undefined { return this.entries.get(blob); }
 
   decode(blob: Blob, decode: (data: ArrayBuffer) => Promise<AudioBuffer>): Promise<AudioBuffer> {
     const cached = this.entries.get(blob);

@@ -104,6 +104,9 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     beforeSnap: NonNullable<typeof project>;
   } | null>(null);
 
+  const previewAspect = useMemo(() => project ? resolveAspectNumber(project.aspectRatio, project, mediaMap) : null,
+    [project?.aspectRatio, project?.clips, mediaMap]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const overlay = overlayRef.current;
@@ -146,13 +149,13 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
     const stage = stageRef.current;
     const canvas = canvasRef.current;
     const overlay = overlayRef.current;
-    if (!stage || !canvas || !project) return;
+    if (!stage || !canvas || previewAspect === null) return;
 
     const updateCanvasSize = () => {
       const rect = stage.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const aspect = resolveAspectNumber(project.aspectRatio, project, mediaMap);
+      const aspect = previewAspect;
       const maxW = Math.max(120, rect.width - 12);
       const maxH = Math.max(120, rect.height - 8);
 
@@ -173,7 +176,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
 
       const roundW = Math.round(cssW);
       const roundH = Math.round(cssH);
-      setCanvasCssSize({ w: roundW, h: roundH });
+      setCanvasCssSize((previous) => previous.w === roundW && previous.h === roundH
+        ? previous : { w: roundW, h: roundH });
 
       canvas.style.width = `${roundW}px`;
       canvas.style.height = `${roundH}px`;
@@ -188,14 +192,14 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({ playback }) => {
         overlay.height = targetH;
       }
       playback.markVisualDirty();
-      playback.renderCurrentFrame();
+      if (!playback.getIsPlaying()) playback.renderCurrentFrame();
     };
 
     updateCanvasSize();
     const ro = new ResizeObserver(updateCanvasSize);
     ro.observe(stage);
     return () => ro.disconnect();
-  }, [project, mediaMap, activeDrawer, isFullscreenPreview, playback]);
+  }, [previewAspect, activeDrawer, isFullscreenPreview, playback]);
 
   useEffect(() => {
     playback.updateScene(project, mediaMap);

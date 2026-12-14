@@ -101,6 +101,7 @@ export async function analyzeProjectVideoSpeechEnvelope(
   project: Project,
   mediaMap: Record<string, MediaAsset>,
   signal?: AbortSignal,
+  waitUntilIdle?: () => Promise<void>,
 ): Promise<SpeechEnvelope | null> {
   const fps = 20;
   const totalDur = getTotalTimelineDuration(project.clips);
@@ -125,6 +126,7 @@ export async function analyzeProjectVideoSpeechEnvelope(
   let processedFrames = 0;
   try {
     for (const [blob, clips] of clipsBySource) {
+      await waitUntilIdle?.();
       throwIfAudioAborted(signal);
       let decoded: AudioBuffer;
       try {
@@ -141,7 +143,11 @@ export async function analyzeProjectVideoSpeechEnvelope(
         const endIdx = Math.min(totalFrames - 1, Math.ceil((clip.timelineStart + clipDur) * fps));
 
         for (let f = startIdx; f <= endIdx; f++) {
-          if (++processedFrames % 128 === 0) await yieldAudioWork(signal);
+          if (++processedFrames % 128 === 0) {
+            await yieldAudioWork(signal);
+            await waitUntilIdle?.();
+            throwIfAudioAborted(signal);
+          }
           const local = Math.max(0, f / fps - clip.timelineStart);
           const srcTime = resolveClipSourceTime(clip, local).sourceTime;
           const centerSample = Math.floor(srcTime * sr);

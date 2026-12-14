@@ -11,6 +11,20 @@ const processingQueue = new AudioTaskQueue();
 
 async function processInWorker(task: AudioProcessingTask, signal?: AbortSignal): Promise<AudioProcessingResult> {
   throwIfAudioAborted(signal);
+  // Transferring live Web Audio storage would detach it. Copy in small slices
+  // so sending a long song to a worker does not itself become one long UI task.
+  const channels: Float32Array[] = [];
+  for (const source of task.kind === 'varispeed' ? task.params.srcChannels : task.channels) {
+    throwIfAudioAborted(signal);
+    const copy = new Float32Array(source.length);
+    for (let start = 0; start < source.length; start += 262144) {
+      if (start > 0) await yieldAudioWork(signal);
+      copy.set(source.subarray(start, Math.min(source.length, start + 262144)), start);
+    }
+    channels.push(copy);
+  }
+  throwIfAudioAborted(signal);
+  // Install handlers before yielding again, including for worker startup errors.
   const worker = new Worker(new URL('./audioProcessing.worker.ts', import.meta.url), { type: 'module' });
   try {
     return await new Promise<AudioProcessingResult>((resolve, reject) => {
@@ -27,9 +41,6 @@ async function processInWorker(task: AudioProcessingTask, signal?: AbortSignal):
       worker.onerror = () => finish(new Error('O navegador não iniciou o processamento de áudio em segundo plano.'));
       signal?.addEventListener('abort', aborted, { once: true });
       try {
-        throwIfAudioAborted(signal);
-        // Copy source PCM once; transferring the original would detach live Web Audio buffers.
-        const channels = (task.kind === 'varispeed' ? task.params.srcChannels : task.channels).map((ch) => ch.slice());
         throwIfAudioAborted(signal);
         const payload = task.kind === 'varispeed' ? { ...task, params: { ...task.params, srcChannels: channels } } : { ...task, channels };
         worker.postMessage(payload, channels.map((ch) => ch.buffer));

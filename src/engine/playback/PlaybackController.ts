@@ -21,7 +21,7 @@ import {
 import {
   buildSilentWavBlob,
 } from '../audio/varispeedResampler';
-import { audioBufferBytes, AUDIO_DECODE_CACHE_BYTES, canDecodeAudioInMemory, decodeAudioBlobCached, sharedAudioDecodeCache } from '../audio/audioDecodeCache';
+import { audioBufferBytes, sharedAudioDecodeCache } from '../audio/audioDecodeCache';
 import { buildVarispeedWavAsync } from '../audio/audioProcessing';
 import { AudioTaskQueue, throwIfAudioAborted, waitForAudioTask } from '../audio/audioTaskQueue';
 import { AudioTimelineIndex, duckingSettingsSignature, speechAnalysisSignature } from '../audio/audioPlaybackScheduling';
@@ -38,6 +38,8 @@ import { drawTextOverlays } from '../render/textOverlayRenderer';
 import type { RenderFrameParams, RenderOverlayParams, VideoRenderer } from '../webgl/VideoRenderer';
 import { canUseDirectHardwareVideo } from './previewRouting';
 import { settleCutClockOffset, timeAtForwardCut, type PlaybackCutSample } from './cutPlayback';
+import { playbackErrorMessage, type PlaybackStatus } from './playbackStatus';
+import { backgroundMediaWork } from '../media/backgroundMediaWork';
 import {
   PreparedPreviewOverlays, PreparedPreviewTimeline, PreviewAdjustmentCache,
   reconcilePreviewVideoPool, type EffectivePreviewAdjustments,
@@ -56,7 +58,18 @@ const IS_APPLE_MOBILE =
   (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
-const MAX_EXTERNAL_AUDIO_DECODE_BYTES = 80 * 1024 * 1024;
+const MAX_PREVIEW_MUSIC_PCM_BYTES = 16 * 1024 * 1024;
+
+interface StreamingAudioEntry {
+  el: HTMLAudioElement;
+  mediaId: string;
+  sourceUrl: string;
+  playPending: boolean;
+  playPendingAt: number;
+  playRequest: object | null;
+  needsSeek: boolean;
+  lastSeekAt: number;
+}
 
 export interface ExternalAudioVoice {
   mediaId: string;
@@ -640,6 +653,7 @@ export class PlaybackController {
   private playPendingAtA = 0;
   private playPendingAtB = 0;
   private playRequests = new WeakMap<HTMLVideoElement, object>();
+  private playRetryAfter = new WeakMap<HTMLVideoElement, number>();
   private pendingActiveSeek: string | null = null;
   private pausedSeekGeneration = 0;
   private pausedSeekCleanup: (() => void) | null = null;
@@ -660,15 +674,15 @@ export class PlaybackController {
   private previewOverlays = new PreparedPreviewOverlays([]);
   private previewSuspended = false;
   // External audio track pool (Web Audio API primary mixer + guarded fallback <audio>)
-  private audioElements = new Map<
-    string,
-    { el: HTMLAudioElement; mediaId: string; playPending: boolean; playPendingAt: number }
-  >();
+  private audioElements = new Map<string, StreamingAudioEntry>();
   private externalAudioCtx: AudioContext | null = null;
   private externalAudioCtxUnlocked = false;
   private lastExternalCtxResumePerf = 0;
+  private externalCtxResumePending = false;
+  private externalContextWaitAt: number | null = null;
+  private lastExternalClock = -1;
+  private lastExternalClockAt = 0;
   private decodedExternalAudioCache = new Map<string, AudioBuffer | null>();
-  private decodingExternalAudioIds = new Set<string>();
   private externalAudioVoices = new Map<string, ExternalAudioVoice>();
   private streamingAudioNodes = new Map<string, { source: MediaElementAudioSourceNode; gain: GainNode; lastGain: number }>();
   private lastExternalDiagSig = '';
@@ -677,7 +691,6 @@ export class PlaybackController {
   private audioPreparationSuspended = false;
   private audioProjectId: string | null = null;
   private lastExternalPrewarmPerf = -Infinity;
-  private externalAudioBlobs = new Map<string, Blob>();
   private audioSourceBlobs = new Map<string, Blob>();
   private clipAudioDecodeQueue = new AudioTaskQueue();
 
@@ -688,6 +701,9 @@ export class PlaybackController {
   private lastDuckingGainSig = '';
   private speechAnalysisController: AbortController | null = null;
   private speechAnalysisTimer: ReturnType<typeof setTimeout> | null = null;
+  private duckingGainTimer: ReturnType<typeof setTimeout> | null = null;
+  private speechSignatureInput: { clips: TimelineClip[]; media: Record<string, MediaAsset>; muted: boolean; projectId: string; value: string } | null = null;
+  private audioPreparationListeners = new Set<(pending: boolean) => void>();
 
   // Live Varispeed Audio Engine via native <audio> + zero-RAM MP4/MOV range-sliced WAV (Speed Ramp / <0.5x / >4x / Reverse)
   private varispeedAudioEl: HTMLAudioElement;
@@ -741,6 +757,11 @@ export class PlaybackController {
   private lastPerfNow = 0;
   private lastFrameGapMs = 1000 / 60;
   private lastRafNow: number | null = null;
+  private lastTimelineAdvanceAt = performance.now();
+  private lastTimelineTime = 0;
+  private playbackRecoveryAttempted = false;
+  private playbackStatus: PlaybackStatus = { phase: 'paused', message: null };
+  private statusListeners = new Set<(status: PlaybackStatus) => void>();
   private lastReverseSeekPerf = 0;
 
   private pendingSeekTime: number | null = null;
@@ -770,6 +791,7 @@ export class PlaybackController {
   private listeners = new Set<TimeListener>();
 
   constructor() {
+    configurePlaybackAudioSession();
     this.domHost = document.createElement('div');
     this.domHost.setAttribute('aria-hidden', 'true');
     this.domHost.setAttribute('data-testid', 'playback-media-host');
@@ -795,7 +817,12 @@ export class PlaybackController {
     this.domHost.appendChild(this.videoA);
     this.domHost.appendChild(this.videoB);
     this.domHost.appendChild(this.varispeedAudioEl);
+    document.addEventListener?.('visibilitychange', this.onVisibilityChange);
+    window.addEventListener?.('pagehide', this.onPageHide);
   }
+
+  private onVisibilityChange = () => { if (document.hidden) this.pause(); };
+  private onPageHide = () => this.pause();
 
   private createVideoElement(slot: 'A' | 'B' | 'overlay'): HTMLVideoElement {
     const v = document.createElement('video');
@@ -821,6 +848,11 @@ export class PlaybackController {
     v.addEventListener('loadeddata', onFrameReady);
     v.addEventListener('canplay', onFrameReady);
     v.addEventListener('seeked', onFrameReady);
+    v.addEventListener('error', () => {
+      if (this.isPlaying && slot === this.activeSlot && v.error?.code !== 1) {
+        this.failPlayback(new DOMException('Media playback failed', 'NotSupportedError'));
+      }
+    });
     if (slot !== 'overlay') {
       const prepare = () => {
         if (!this.project || this.previewSuspended) return;
@@ -1040,7 +1072,15 @@ export class PlaybackController {
   }
 
   public updateScene(project: Project | null, mediaMap: Record<string, MediaAsset>) {
+    const previous = this.project;
     const changedProject = this.project?.id !== project?.id;
+    const sourcesChanged = changedProject || this.mediaMap !== mediaMap || previous?.clips !== project?.clips;
+    const audioGeometryChanged = this.audioTimelineIndex.update(project?.audioClips ?? []);
+    const visualChanged = changedProject || this.mediaMap !== mediaMap || !previous || !project ||
+      previous.clips !== project.clips || previous.overlayClips !== project.overlayClips ||
+      previous.textClips !== project.textClips || previous.adjustmentClips !== project.adjustmentClips ||
+      previous.globalAdjustments !== project.globalAdjustments || previous.globalMask !== project.globalMask ||
+      previous.canvasBackground !== project.canvasBackground || previous.aspectRatio !== project.aspectRatio;
     this.project = project;
     if (this.previewTimeline.clips !== project?.clips) {
       this.previewTimeline = new PreparedPreviewTimeline(project?.clips ?? []);
@@ -1050,10 +1090,16 @@ export class PlaybackController {
     if (this.previewOverlays.clips !== project?.overlayClips) {
       this.previewOverlays = new PreparedPreviewOverlays(project?.overlayClips ?? []);
     }
-    this.cachedProjectDuration = project ? getTotalProjectDuration(project) : 0;
+    if (changedProject || previous?.clips !== project?.clips || audioGeometryChanged ||
+      previous?.overlayClips !== project?.overlayClips || previous?.textClips !== project?.textClips ||
+      previous?.adjustmentClips !== project?.adjustmentClips) {
+      this.cachedProjectDuration = project ? getTotalProjectDuration(project) : 0;
+    }
     this.mediaMap = mediaMap;
-    this.visualDirty = true;
-    this.lastTextSig = '';
+    if (visualChanged) {
+      this.visualDirty = true;
+      this.lastTextSig = '';
+    }
     // Saving a thumbnail or changing a grade must not pause/reseek a warmed
     // standby video. The preparation key below invalidates actual source edits.
     if (changedProject) {
@@ -1070,18 +1116,23 @@ export class PlaybackController {
       this.clearOverlay();
       return;
     }
-    this.syncAudioPoolElements(project);
-    this.syncOverlayVideoElements();
+    this.syncAudioPoolElements(project, sourcesChanged || audioGeometryChanged);
+    if (visualChanged) this.syncOverlayVideoElements();
     this.refreshDuckingEnvelopesIfNeeded(project);
-    this.prewarmVarispeedAudioIfNeeded(project);
+    if (sourcesChanged || previous?.globalMuted !== project.globalMuted) this.prewarmVarispeedAudioIfNeeded(project);
 
     const total = this.cachedProjectDuration;
-    if (this.currentTime > total) {
+    const timeClamped = this.currentTime > total;
+    if (timeClamped) {
       this.currentTime = Math.max(0, total);
+      this.lastTimelineTime = this.currentTime;
+      this.lastTimelineAdvanceAt = performance.now();
+      this.visualDirty = true;
+      this.notifyListeners();
     }
-    if (!this.isPlaying) {
+    if (!this.isPlaying && (visualChanged || timeClamped)) {
       this.renderAtTime(this.currentTime, true);
-    } else {
+    } else if (this.isPlaying) {
       // Live-update external audio Volume / Fade In / Fade Out / Mute / Ducking immediately!
       this.syncExternalAudioClips(false);
     }
@@ -1094,14 +1145,33 @@ export class PlaybackController {
       this.speechAnalysisController?.abort();
       if (this.speechAnalysisTimer) clearTimeout(this.speechAnalysisTimer);
       this.speechAnalysisTimer = null;
+      if (this.duckingGainTimer) clearTimeout(this.duckingGainTimer);
+      this.duckingGainTimer = null;
       this.duckingGainCache.clear();
       this.lastDuckingGainSig = '';
       this.lastSpeechSig = '';
+      this.speechAnalysisController = null;
+      this.notifyAudioPreparation();
       return;
     }
-    const speechSig = speechAnalysisSignature(project, this.mediaMap);
+    let input = this.speechSignatureInput;
+    if (!input || input.clips !== project.clips || input.media !== this.mediaMap ||
+      input.muted !== project.globalMuted || input.projectId !== project.id) {
+      input = { clips: project.clips, media: this.mediaMap, muted: project.globalMuted,
+        projectId: project.id, value: speechAnalysisSignature(project, this.mediaMap) };
+      this.speechSignatureInput = input;
+    }
+    const speechSig = input.value;
     if (speechSig === this.lastSpeechSig) {
-      if (gainSig !== this.lastDuckingGainSig) this.rebuildDuckingGains(project, gainSig);
+      if (gainSig !== this.lastDuckingGainSig) {
+        if (this.duckingGainTimer) clearTimeout(this.duckingGainTimer);
+        this.duckingGainTimer = setTimeout(() => {
+          this.duckingGainTimer = null;
+          if (this.project && !this.audioPreparationSuspended) {
+            this.rebuildDuckingGains(this.project, duckingSettingsSignature(this.project));
+          }
+        }, 80);
+      }
       return;
     }
     this.lastSpeechSig = speechSig;
@@ -1109,19 +1179,28 @@ export class PlaybackController {
     if (this.speechAnalysisTimer) clearTimeout(this.speechAnalysisTimer);
     const controller = new AbortController();
     this.speechAnalysisController = controller;
+    this.notifyAudioPreparation();
     // A slider drag changes the scene repeatedly; analyze only its latest audio state.
     this.speechAnalysisTimer = setTimeout(() => {
       this.speechAnalysisTimer = null;
-      void analyzeProjectVideoSpeechEnvelope(project, this.mediaMap, controller.signal).then((envelope) => {
+      void analyzeProjectVideoSpeechEnvelope(project, this.mediaMap, controller.signal,
+        () => waitForAudioTask(backgroundMediaWork.waitForIdle(), controller.signal)).then((envelope) => {
         if (controller.signal.aborted || this.audioPreparationSuspended || this.lastSpeechSig !== speechSig) return;
         this.speechEnvelope = envelope;
         const current = this.project;
         if (current) this.rebuildDuckingGains(current, duckingSettingsSignature(current));
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        if (this.speechAnalysisController === controller) {
+          this.speechAnalysisController = null;
+          this.notifyAudioPreparation();
+        }
+      });
     }, 120);
   }
 
   private rebuildDuckingGains(project: Project, signature: string) {
+    if (this.duckingGainTimer) clearTimeout(this.duckingGainTimer);
+    this.duckingGainTimer = null;
     this.lastDuckingGainSig = signature;
     this.duckingGainCache.clear();
     const identicalSettings = new Map<string, Float32Array | null>();
@@ -1148,6 +1227,17 @@ export class PlaybackController {
   }
 
   private ensureExternalAudioContext(): AudioContext | null {
+    if (this.externalAudioCtx?.state === 'closed') {
+      this.stopAllExternalAudioVoices();
+      for (const nodes of this.streamingAudioNodes.values()) { nodes.source.disconnect(); nodes.gain.disconnect(); }
+      this.streamingAudioNodes.clear();
+      for (const entry of this.audioElements.values()) { entry.el.pause(); entry.el.removeAttribute('src'); entry.el.load(); entry.el.remove(); }
+      this.audioElements.clear();
+      this.externalAudioCtx = null;
+      this.externalAudioCtxUnlocked = false;
+      this.externalCtxResumePending = false;
+      this.lastExternalClock = -1;
+    }
     if (this.externalAudioCtx) return this.externalAudioCtx;
     const AudioCtx =
       typeof window !== 'undefined'
@@ -1163,13 +1253,54 @@ export class PlaybackController {
     }
   }
 
+  private resumeExternalAudioContext(force = false): boolean {
+    const ctx = this.externalAudioCtx;
+    if (!ctx) return false;
+    const now = performance.now();
+    if (ctx.state === 'running') {
+      const hasVoice = this.externalAudioVoices.size > 0 || [...this.audioElements.values()].some((entry) => !entry.el.paused);
+      const advanced = ctx.currentTime > this.lastExternalClock + 0.0001 || this.lastExternalClock < 0;
+      if (advanced || (!hasVoice && this.externalContextWaitAt === null)) {
+        this.lastExternalClock = ctx.currentTime;
+        this.lastExternalClockAt = now;
+        if (advanced) this.externalContextWaitAt = null;
+      }
+      if (this.externalCtxResumePending) return false;
+      // WebKit can report "running" with a frozen audio clock after returning
+      // from another app. One suspend/resume cycle replaces endless voice resets.
+      if ((hasVoice || this.externalContextWaitAt !== null) && now - this.lastExternalClockAt > 120) {
+        if (now - this.lastExternalCtxResumePerf < 1000) return false;
+        this.externalCtxResumePending = true;
+        this.lastExternalCtxResumePerf = now;
+        void ctx.suspend().then(() => {
+          if (this.isPlaying && this.externalAudioCtx === ctx) return ctx.resume();
+        }).catch(() => {}).finally(() => {
+          if (this.externalAudioCtx === ctx) {
+            this.externalCtxResumePending = false;
+            this.lastExternalClockAt = performance.now();
+          }
+        });
+        return false;
+      }
+      return this.externalContextWaitAt === null;
+    }
+    if (ctx.state === 'closed') return false;
+    // Safari also exposes "interrupted". Both buffered and streaming voices
+    // must wait for a running context instead of repeatedly starting at time 0.
+    if (force || (!this.externalCtxResumePending && now - this.lastExternalCtxResumePerf >= 500)) {
+      this.lastExternalCtxResumePerf = now;
+      this.externalCtxResumePending = true;
+      void ctx.resume().catch(() => {}).finally(() => {
+        if (this.externalAudioCtx === ctx) this.externalCtxResumePending = false;
+      });
+    }
+    return false;
+  }
+
   private unlockExternalAudioInUserGesture() {
     const ctx = this.ensureExternalAudioContext();
     if (!ctx) return;
-    if (ctx.state !== 'running') {
-      this.lastExternalCtxResumePerf = performance.now();
-      ctx.resume().catch(() => {});
-    }
+    this.resumeExternalAudioContext(true);
     if (!this.externalAudioCtxUnlocked) {
       try {
         const buf = ctx.createBuffer(1, 1, Math.max(8000, ctx.sampleRate || 48000));
@@ -1190,6 +1321,7 @@ export class PlaybackController {
       const nodes = this.ensureStreamingAudioNodes(clip.id, entry.el);
       if (!nodes) continue;
       nodes.gain.gain.setValueAtTime(0, ctx.currentTime);
+      nodes.lastGain = Number.NaN;
       const started = entry.el.play();
       entry.el.pause();
       started?.catch(() => {});
@@ -1225,69 +1357,50 @@ export class PlaybackController {
     this.updateExternalAudioDomDiagnostics('idle', 0, 0);
   }
 
-  private prewarmExternalAudioBuffers(project: Project) {
-    if (this.audioPreparationSuspended || project.globalMuted) return;
+  private prewarmExternalAudioBuffers(_project: Project) {
+    if (this.audioPreparationSuspended) return;
     this.lastExternalPrewarmPerf = performance.now();
-    const candidates = this.audioTimelineIndex.preloadAt(this.currentTime)
-      .filter((clip) => !clip.muted && (clip.volume > 0.001 || clip.volumeKeyframes.some((key) => key.volume > 0.001)));
+    const candidates = this.audioTimelineIndex.preloadAt(this.currentTime);
     const neededMediaIds = new Set(candidates.map((clip) => clip.mediaId));
-    const activeIds = new Set(this.audioTimelineIndex.activeAt(this.currentTime).map((clip) => clip.mediaId));
     for (const mediaId of this.decodedExternalAudioCache.keys()) {
-      if (!neededMediaIds.has(mediaId)) {
-        this.decodedExternalAudioCache.delete(mediaId);
-        this.externalAudioBlobs.delete(mediaId);
-      }
+      if (!neededMediaIds.has(mediaId)) this.decodedExternalAudioCache.delete(mediaId);
     }
     let cachedBytes = 0;
     for (const buffer of this.decodedExternalAudioCache.values()) if (buffer) cachedBytes += audioBufferBytes(buffer);
-    for (const mediaId of this.decodingExternalAudioIds) cachedBytes += Math.max(0, this.mediaMap[mediaId]?.duration || 0) * 48000 * 2 * 4;
-    const signal = this.audioLifecycle.signal;
     for (const mediaId of neededMediaIds) {
-      if (this.decodedExternalAudioCache.has(mediaId) || this.decodingExternalAudioIds.has(mediaId)) continue;
+      if (this.decodedExternalAudioCache.has(mediaId)) continue;
       const asset = this.mediaMap[mediaId];
       if (!asset?.blob?.size) continue;
-      const estimatedPcmBytes = Math.max(0, asset.duration) * 48000 * 2 * 4;
-      if (!canDecodeAudioInMemory(asset.duration, asset.sizeBytes, MAX_EXTERNAL_AUDIO_DECODE_BYTES)) {
-        this.decodedExternalAudioCache.set(mediaId, null);
-        continue;
+      // Play must not wait behind a waveform/beat/ducking decode of an entire
+      // song. Reuse small ready buffers; otherwise stream through the gain node.
+      const cached = sharedAudioDecodeCache.peek(asset.blob);
+      const bytes = cached ? audioBufferBytes(cached) : 0;
+      const admitted = cached && cachedBytes + bytes <= MAX_PREVIEW_MUSIC_PCM_BYTES;
+      this.decodedExternalAudioCache.set(mediaId, admitted ? cached : null);
+      if (admitted) cachedBytes += bytes;
+    }
+    for (const clip of candidates) {
+      const asset = this.mediaMap[clip.mediaId];
+      if (asset && this.decodedExternalAudioCache.get(clip.mediaId) === null) {
+        const entry = this.getOrCreateFallbackAudioEntry(clip, asset.objectUrl);
+        this.stageStreamingAudio(entry, clip, false);
       }
-      if (cachedBytes + estimatedPcmBytes > AUDIO_DECODE_CACHE_BYTES) {
-        if (activeIds.has(mediaId)) this.decodedExternalAudioCache.set(mediaId, null);
-        continue;
-      }
-      const decodeCtx = this.getDecodeAudioContext() || this.ensureExternalAudioContext();
-      if (!decodeCtx) { this.decodedExternalAudioCache.set(mediaId, null); continue; }
-      cachedBytes += estimatedPcmBytes;
-      this.decodingExternalAudioIds.add(mediaId);
-      this.externalAudioBlobs.set(mediaId, asset.blob);
-      void waitForAudioTask(decodeAudioBlobCached(asset.blob, (data) => decodeCtx.decodeAudioData(data)), signal)
-        .then((decoded) => {
-          if (signal.aborted || this.mediaMap[mediaId]?.blob !== asset.blob) return;
-          const stillNeeded = this.audioTimelineIndex.preloadAt(this.currentTime).some((clip) => clip.mediaId === mediaId);
-          if (stillNeeded) {
-            let retainedBytes = 0;
-            for (const buffer of this.decodedExternalAudioCache.values()) if (buffer) retainedBytes += audioBufferBytes(buffer);
-            this.decodedExternalAudioCache.set(mediaId, retainedBytes + audioBufferBytes(decoded) <= AUDIO_DECODE_CACHE_BYTES ? decoded : null);
-          }
-        }).catch(() => {
-          if (!signal.aborted) this.decodedExternalAudioCache.set(mediaId, null);
-        }).finally(() => {
-          if (signal.aborted) return;
-          this.decodingExternalAudioIds.delete(mediaId);
-          if (this.isPlaying && this.project) this.syncExternalAudioClips(false);
-        });
     }
   }
 
   private getOrCreateFallbackAudioEntry(clip: AudioTrackClip, objectUrl: string) {
     const existing = this.audioElements.get(clip.id);
     if (existing) {
-      if (existing.mediaId !== clip.mediaId) {
+      if (existing.mediaId !== clip.mediaId || existing.sourceUrl !== objectUrl) {
         existing.el.pause();
         existing.el.src = objectUrl;
         existing.mediaId = clip.mediaId;
+        existing.sourceUrl = objectUrl;
         existing.playPending = false;
         existing.playPendingAt = 0;
+        existing.playRequest = null;
+        existing.needsSeek = true;
+        existing.el.load();
       }
       return existing;
     }
@@ -1295,9 +1408,31 @@ export class PlaybackController {
     el.preload = 'auto';
     el.src = objectUrl;
     this.domHost.appendChild(el);
-    const created = { el, mediaId: clip.mediaId, playPending: false, playPendingAt: 0 };
+    const created: StreamingAudioEntry = { el, mediaId: clip.mediaId, sourceUrl: objectUrl,
+      playPending: false, playPendingAt: 0, playRequest: null, needsSeek: true, lastSeekAt: -Infinity };
     this.audioElements.set(clip.id, created);
+    el.addEventListener('loadedmetadata', () => {
+      if (this.previewSuspended || this.audioElements.get(clip.id) !== created) return;
+      const current = this.audioTimelineIndex.preloadAt(this.currentTime).find((item) => item.id === clip.id);
+      if (current) this.stageStreamingAudio(created, current, false);
+    });
+    el.load();
     return created;
+  }
+
+  private stageStreamingAudio(entry: StreamingAudioEntry, clip: AudioTrackClip, force: boolean) {
+    if (force) { entry.needsSeek = true; entry.playRequest = null; entry.playPending = false; }
+    const el = entry.el;
+    const sourceTime = clip.trimStart + Math.max(0, Math.min(getAudioClipDuration(clip), this.currentTime - clip.timelineStart));
+    const now = performance.now();
+    const drifted = !el.paused && !entry.playPending && now - entry.lastSeekAt >= 500 &&
+      Math.abs(el.currentTime - sourceTime) > 0.14;
+    if (el.readyState < 1 || el.seeking || (!entry.needsSeek && !drifted)) return;
+    if (Math.abs(el.currentTime - sourceTime) > 0.015) {
+      try { el.currentTime = sourceTime; } catch { return; }
+      entry.lastSeekAt = now;
+    }
+    entry.needsSeek = false;
   }
 
   private ensureStreamingAudioNodes(clipId: string, element: HTMLAudioElement) {
@@ -1316,7 +1451,11 @@ export class PlaybackController {
     } catch { return null; }
   }
 
-  private syncAudioPoolElements(project: Project) {
+  private syncAudioPoolElements(project: Project, sourcesChanged = true) {
+    if (!sourcesChanged && this.audioProjectId === project.id) {
+      this.prewarmExternalAudioBuffers(project);
+      return;
+    }
     const referencedMedia = new Set([...project.clips, ...(project.audioClips || [])].map((clip) => clip.mediaId));
     const relinked = Array.from(referencedMedia).some((id) => this.audioSourceBlobs.has(id)
       && this.audioSourceBlobs.get(id) !== this.mediaMap[id]?.blob);
@@ -1356,8 +1495,13 @@ export class PlaybackController {
     this.audioLifecycle.abort();
     this.audioLifecycle = new AbortController();
     this.speechAnalysisController?.abort();
+    this.speechAnalysisController = null;
+    this.speechSignatureInput = null;
+    this.notifyAudioPreparation();
     if (this.speechAnalysisTimer) clearTimeout(this.speechAnalysisTimer);
     this.speechAnalysisTimer = null;
+    if (this.duckingGainTimer) clearTimeout(this.duckingGainTimer);
+    this.duckingGainTimer = null;
     this.lastSpeechSig = '';
     this.lastDuckingGainSig = '';
     this.speechEnvelope = null;
@@ -1368,8 +1512,6 @@ export class PlaybackController {
     for (const entry of this.audioElements.values()) { entry.el.pause(); entry.el.removeAttribute('src'); entry.el.load(); entry.el.remove(); }
     this.audioElements.clear();
     this.decodedExternalAudioCache.clear();
-    this.decodingExternalAudioIds.clear();
-    this.externalAudioBlobs.clear();
     this.decodedClipRangeCache.clear();
     this.decodedClipRangeBytes = 0;
     this.decodingClipRangePending.clear();
@@ -1452,8 +1594,50 @@ export class PlaybackController {
 
   private notifyListeners() {
     for (const cb of this.listeners) {
-      cb(this.currentTime, this.isPlaying);
+      try { cb(this.currentTime, this.isPlaying); } catch (error) { console.error('Playback subscriber failed', error); }
     }
+  }
+
+  public getPlaybackStatus(): PlaybackStatus { return { ...this.playbackStatus }; }
+
+  public subscribeAudioPreparation(listener: (pending: boolean) => void): () => void {
+    this.audioPreparationListeners.add(listener);
+    listener(this.speechAnalysisController !== null);
+    return () => { this.audioPreparationListeners.delete(listener); };
+  }
+
+  private notifyAudioPreparation() {
+    for (const listener of this.audioPreparationListeners) {
+      try { listener(this.speechAnalysisController !== null); } catch (error) { console.error('Audio preparation subscriber failed', error); }
+    }
+  }
+
+  public subscribeStatus(listener: (status: PlaybackStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    listener(this.getPlaybackStatus());
+    return () => { this.statusListeners.delete(listener); };
+  }
+
+  private setPlaybackStatus(phase: PlaybackStatus['phase'], message: string | null = null) {
+    if (this.playbackStatus.phase === phase && this.playbackStatus.message === message) return;
+    this.playbackStatus = { phase, message };
+    if (this.webglCanvas) this.webglCanvas.dataset.playbackStatus = JSON.stringify(this.playbackStatus);
+    for (const listener of this.statusListeners) {
+      try { listener(this.getPlaybackStatus()); } catch (error) { console.error('Playback status subscriber failed', error); }
+    }
+  }
+
+  private failPlayback(error: unknown) {
+    // A thrown media/GPU operation must never leave isPlaying=true with no RAF.
+    try { this.pause(); } catch { /* A failed paused redraw must not prevent cleanup. */ }
+    this.isPlaying = false;
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.rafId = null;
+    this.invalidatePlayRequest('A');
+    this.invalidatePlayRequest('B');
+    backgroundMediaWork.setBusy(this, false);
+    this.setPlaybackStatus('error', playbackErrorMessage(error));
+    this.notifyListeners();
   }
 
   public getTime(): number {
@@ -1978,13 +2162,19 @@ export class PlaybackController {
   }
 
   public play() {
-    if (!this.project || this.isPlaying) return;
+    try { this.startPlayback(); } catch (error) { this.failPlayback(error); }
+  }
+
+  private startPlayback() {
+    if (!this.project || this.isPlaying || this.previewSuspended) return;
     this.cancelPausedSeek();
     const total = getTotalProjectDuration(this.project);
     if (total <= 0) return;
     if (this.currentTime >= total - 0.02) {
       this.currentTime = 0;
     }
+    this.setPlaybackStatus('starting', 'Preparando reprodução…');
+    backgroundMediaWork.setBusy(this, true);
 
     configurePlaybackAudioSession();
     const hitNow = this.previewTimeline.findClip(this.currentTime);
@@ -2016,6 +2206,11 @@ export class PlaybackController {
     this.renderer?.setLivePlaying(true);
     this.lastPerfNow = performance.now();
     this.lastRafNow = null;
+    this.lastTimelineAdvanceAt = this.lastPerfNow;
+    this.lastTimelineTime = this.currentTime;
+    this.playbackRecoveryAttempted = false;
+    this.externalContextWaitAt = null;
+    this.lastExternalClock = -1;
 
     if (hitNow && !hitNow.clip.isFreezeFrame) {
       const jumpNow = this.nextJump(hitNow.index);
@@ -2034,12 +2229,15 @@ export class PlaybackController {
     this.notifyListeners();
 
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
-    this.rafId = requestAnimationFrame(this.tick);
+    if (this.isPlaying) this.rafId = requestAnimationFrame(this.tick);
   }
 
   public pause() {
     if (!this.isPlaying && this.rafId === null) return;
     this.isPlaying = false;
+    backgroundMediaWork.setBusy(this, false);
+    this.setPlaybackStatus('paused');
+    this.externalContextWaitAt = null;
     this.cancelPausedSeek();
     this.invalidatePlayRequest('A');
     this.invalidatePlayRequest('B');
@@ -2067,7 +2265,12 @@ export class PlaybackController {
     this.playPendingAtA = 0;
     this.playPendingAtB = 0;
     this.stopAllExternalAudioVoices();
-    for (const entry of this.audioElements.values()) entry.el.pause();
+    for (const entry of this.audioElements.values()) {
+      entry.playRequest = null;
+      entry.playPending = false;
+      entry.needsSeek = true;
+      entry.el.pause();
+    }
     for (const entry of this.overlayVideos.values()) entry.el.pause();
     this.notifyListeners();
     this.visualDirty = true;
@@ -2085,6 +2288,8 @@ export class PlaybackController {
     const total = getTotalProjectDuration(this.project);
     const clamped = Math.max(0, Math.min(total, timeSec));
     this.currentTime = clamped;
+    this.lastTimelineTime = clamped;
+    this.lastTimelineAdvanceAt = performance.now();
     this.prerollingClipId = null;
     this.preloadedTargetClipId = null;
     this.preparedSourceKey = null;
@@ -2264,7 +2469,9 @@ export class PlaybackController {
   }
 
   private invalidatePlayRequest(slot: 'A' | 'B') {
-    this.playRequests.delete(slot === 'A' ? this.videoA : this.videoB);
+    const video = slot === 'A' ? this.videoA : this.videoB;
+    this.playRequests.delete(video);
+    this.playRetryAfter.delete(video);
     if (slot === 'A') { this.playPendingA = false; this.playPendingAtA = 0; }
     else { this.playPendingB = false; this.playPendingAtB = 0; }
   }
@@ -2273,7 +2480,8 @@ export class PlaybackController {
     const nowPerf = performance.now();
     const isPending = slot === 'A' ? this.playPendingA : this.playPendingB;
     const pendingAt = slot === 'A' ? this.playPendingAtA : this.playPendingAtB;
-    if ((isPending && nowPerf - pendingAt < 350) || !video.paused) return;
+    if ((isPending && nowPerf - pendingAt < 350) || !video.paused ||
+      nowPerf < (this.playRetryAfter.get(video) ?? 0)) return;
     if (slot === 'A') {
       this.playPendingA = true;
       this.playPendingAtA = nowPerf;
@@ -2292,6 +2500,7 @@ export class PlaybackController {
     if (p && typeof p.then === 'function') {
       p.then(() => {
         if (!isCurrent()) return;
+        this.playRetryAfter.delete(video);
         if (slot === 'A') {
           this.playPendingA = false;
           this.playPendingAtA = 0;
@@ -2309,11 +2518,17 @@ export class PlaybackController {
           this.playPendingAtB = 0;
         }
         if (err?.name === 'AbortError') return;
+        if (slot === this.activeSlot) {
+          this.failPlayback(err);
+          return;
+        }
         if (allowMuteFallback && err?.name === 'NotAllowedError' && !video.muted) {
-          // A standby autoplay rejection must not mute the currently audible clip.
-          if (slot === this.activeSlot) this.autoplayMutedFallback = true;
           video.muted = true;
-          video.play().catch(() => {});
+          this.safePlayVideo(slot, video, false);
+        } else {
+          // A refused pre-roll must not issue another native play on every RAF.
+          // Activating the slot invalidates this delay so the cut can start now.
+          this.playRetryAfter.set(video, performance.now() + 500);
         }
       });
     } else {
@@ -2329,10 +2544,14 @@ export class PlaybackController {
 
   private syncActiveClipForPlayback(forceSeek: boolean) {
     if (!this.project) return;
-    const hit = this.previewTimeline.findClip(this.currentTime);
+    // The evaluator's final-frame fallback is for painting a paused preview,
+    // not for repeatedly re-entering the final video while music continues.
+    const hit = this.currentTime < this.previewTimeline.duration
+      ? this.previewTimeline.findClip(this.currentTime) : null;
     if (!hit) {
       this.videoA.pause();
       this.videoB.pause();
+      this.stopLiveVarispeedAudio();
       return;
     }
 
@@ -2623,10 +2842,17 @@ export class PlaybackController {
     if (forceSeek || performance.now() - this.lastExternalPrewarmPerf >= 500) this.prewarmExternalAudioBuffers(this.project);
     const clips: AudioTrackClip[] = this.isPlaying ? this.audioTimelineIndex.activeAt(this.currentTime) : [];
     const activeIds = new Set(clips.map((clip) => clip.id));
+    const retainedIds = new Set(this.audioTimelineIndex.preloadAt(this.currentTime).map((clip) => clip.id));
     for (const id of this.externalAudioVoices.keys()) if (!activeIds.has(id)) this.stopExternalAudioVoice(id);
     for (const [id, entry] of this.audioElements) {
       if (!activeIds.has(id)) {
-        entry.el.pause();
+        entry.playRequest = null;
+        entry.playPending = false;
+        entry.needsSeek = true;
+        if (!entry.el.paused) entry.el.pause();
+        // Keep the next two nearby streams, including their user-gesture
+        // authorization and MediaElementSource. Recreating them loses both.
+        if (retainedIds.has(id)) continue;
         this.streamingAudioNodes.get(id)?.source.disconnect();
         this.streamingAudioNodes.get(id)?.gain.disconnect();
         this.streamingAudioNodes.delete(id);
@@ -2638,6 +2864,31 @@ export class PlaybackController {
     }
     if (clips.length === 0) {
       this.stopAllExternalAudioVoices();
+      return;
+    }
+
+    const mainHit = this.previewTimeline && this.currentTime < this.previewTimeline.duration
+      ? this.previewTimeline.findClip(this.currentTime) : null;
+    const main = this.videoA && this.getActiveVideo();
+    const waitingForVideo = mainHit && !mainHit.clip.isFreezeFrame && main && (
+      main.readyState < 2 || main.seeking || (!mainHit.clip.reversed && main.paused) ||
+      (this.currentTime === this.lastTimelineTime && performance.now() - this.lastTimelineAdvanceAt > 120)
+    );
+    if (waitingForVideo) {
+      // A stopped master clock must not restart music at the same offset every
+      // drift-tolerance interval. Resume once at the new time when video moves.
+      this.holdExternalAudio();
+      this.updateExternalAudioDomDiagnostics('waiting-video', 0, 0);
+      return;
+    }
+    this.ensureExternalAudioContext();
+    if (this.externalAudioCtx && !this.resumeExternalAudioContext()) {
+      this.holdExternalAudio();
+      this.updateExternalAudioDomDiagnostics('waiting-context', 0, 0);
+      this.externalContextWaitAt ??= performance.now();
+      if (performance.now() - this.externalContextWaitAt > 6000) {
+        this.failPlayback(new DOMException('Audio context did not resume', 'TimeoutError'));
+      }
       return;
     }
 
@@ -2683,14 +2934,6 @@ export class PlaybackController {
         const ctx = this.ensureExternalAudioContext();
         if (!ctx) continue;
 
-        if (ctx.state === 'suspended') {
-          const nowPerf = performance.now();
-          if (nowPerf - this.lastExternalCtxResumePerf > 500) {
-            this.lastExternalCtxResumePerf = nowPerf;
-            ctx.resume().catch(() => {});
-          }
-        }
-
         const voice = this.externalAudioVoices.get(clip.id);
         const voicePos = voice
           ? voice.startedAtSourceOffset + Math.max(0, ctx.currentTime - voice.startedAtCtxTime)
@@ -2714,10 +2957,12 @@ export class PlaybackController {
           const remainingBuf = Math.max(0.02, decodedState.duration - safeOffset);
           const playDur = Math.min(remainingClip, remainingBuf);
 
+          let source: AudioBufferSourceNode | null = null;
+          let gainNode: GainNode | null = null;
           try {
-            const source = ctx.createBufferSource();
+            source = ctx.createBufferSource();
             source.buffer = decodedState;
-            const gainNode = ctx.createGain();
+            gainNode = ctx.createGain();
             gainNode.gain.setValueAtTime(targetGain, ctx.currentTime);
             source.connect(gainNode);
             gainNode.connect(ctx.destination);
@@ -2737,16 +2982,20 @@ export class PlaybackController {
             this.externalAudioVoices.set(clip.id, newVoice);
             activeWebAudioVoices++;
             sampleGain = targetGain;
-          } catch {
-            // ignore Web Audio start errors
+          } catch (error) {
+            source?.disconnect();
+            gainNode?.disconnect();
+            this.failPlayback(error);
+            return;
           }
         } else {
           if (Math.abs(voice.lastTargetGain - targetGain) > 0.002) {
             try {
               voice.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
               voice.lastTargetGain = targetGain;
-            } catch {
-              // ignore
+            } catch (error) {
+              this.failPlayback(error);
+              return;
             }
           }
           activeWebAudioVoices++;
@@ -2755,7 +3004,7 @@ export class PlaybackController {
         continue;
       }
 
-      // Path B: Still asynchronously decoding -> wait for Web Audio completion instead of spawning a blocking <audio> element!
+      // Missing media has no playback source. Preparation never waits on decode.
       if (decodedState === undefined) {
         continue;
       }
@@ -2766,7 +3015,10 @@ export class PlaybackController {
       const entry = this.getOrCreateFallbackAudioEntry(clip, asset.objectUrl);
       const el = entry.el;
       const streaming = this.ensureStreamingAudioNodes(clip.id, el);
-      if (IS_APPLE_MOBILE && !streaming) continue;
+      if (IS_APPLE_MOBILE && !streaming) {
+        this.failPlayback(new Error('Não foi possível preparar a mixagem de áudio.'));
+        return;
+      }
       const shouldMute = targetGain <= 0.001;
       if (streaming) {
         el.muted = false;
@@ -2785,17 +3037,7 @@ export class PlaybackController {
         }
       }
 
-      if (
-        el.readyState >= 1 &&
-        !el.seeking &&
-        (forceSeek || Math.abs(el.currentTime - sourceTime) > 0.14)
-      ) {
-        try {
-          el.currentTime = sourceTime;
-        } catch {
-          // ignore
-        }
-      }
+      this.stageStreamingAudio(entry, clip, forceSeek);
       const nowPerf = performance.now();
       if (
         el.paused &&
@@ -2803,14 +3045,20 @@ export class PlaybackController {
       ) {
         entry.playPending = true;
         entry.playPendingAt = nowPerf;
+        const request = {};
+        entry.playRequest = request;
+        const isCurrent = () => this.isPlaying && this.audioElements.get(clip.id) === entry && entry.playRequest === request;
         const p = el.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
+            if (!isCurrent()) return;
             entry.playPending = false;
             entry.playPendingAt = 0;
-          }).catch(() => {
+          }).catch((error) => {
+            if (!isCurrent()) return;
             entry.playPending = false;
             entry.playPendingAt = 0;
+            if (error?.name !== 'AbortError') this.failPlayback(error);
           });
         } else {
           entry.playPending = false;
@@ -2834,7 +3082,24 @@ export class PlaybackController {
     );
   }
 
+  private holdExternalAudio() {
+    for (const id of this.externalAudioVoices.keys()) this.stopExternalAudioVoice(id);
+    for (const entry of this.audioElements.values()) {
+      entry.playRequest = null;
+      entry.playPending = false;
+      entry.playPendingAt = 0;
+      entry.needsSeek = true;
+      if (!entry.el.paused) entry.el.pause();
+    }
+  }
+
   private tick = (now: number) => {
+    this.rafId = null;
+    try { this.advancePlayback(now); } catch (error) { this.failPlayback(error); }
+    if (this.isPlaying) this.rafId = requestAnimationFrame(this.tick);
+  };
+
+  private advancePlayback(now: number) {
     if (!this.isPlaying || !this.project) return;
     // The first RAF after play has an arbitrary phase relative to the gesture;
     // calibrate display cadence only from consecutive RAF timestamps.
@@ -2849,7 +3114,8 @@ export class PlaybackController {
       return;
     }
 
-    const hit = this.previewTimeline.findClip(this.currentTime);
+    const hit = this.currentTime < this.previewTimeline.duration
+      ? this.previewTimeline.findClip(this.currentTime) : null;
     const video = this.getActiveVideo();
 
     if (hit && this.activeVarispeedClipId === hit.clip.id) {
@@ -2910,6 +3176,25 @@ export class PlaybackController {
       this.currentTime += dt;
     }
 
+    if (this.currentTime > this.lastTimelineTime + 0.001) {
+      this.lastTimelineTime = this.currentTime;
+      this.lastTimelineAdvanceAt = now;
+      this.playbackRecoveryAttempted = false;
+      this.setPlaybackStatus('playing');
+    } else if (now - this.lastTimelineAdvanceAt > 400) {
+      this.setPlaybackStatus('buffering', 'Carregando trecho…');
+      if (now - this.lastTimelineAdvanceAt > 6000) {
+        this.failPlayback(new DOMException('Playback clock did not advance', 'TimeoutError'));
+        return;
+      }
+      if (!this.playbackRecoveryAttempted && hit && !hit.clip.isFreezeFrame && now - this.lastTimelineAdvanceAt > 2000) {
+        this.playbackRecoveryAttempted = true;
+        this.invalidatePlayRequest(this.activeSlot);
+        this.pendingActiveSeek = hit.clip.id;
+        video.load();
+      }
+    }
+
     if (this.currentTime >= total) {
       this.currentTime = total;
       this.notifyListeners();
@@ -2923,8 +3208,7 @@ export class PlaybackController {
     this.renderSceneAt(this.currentTime);
     this.notifyListeners();
 
-    this.rafId = requestAnimationFrame(this.tick);
-  };
+  }
 
   public renderCurrentFrame() {
     this.renderAtTime(this.currentTime, false);
@@ -3603,6 +3887,11 @@ export class PlaybackController {
   }
 
   public dispose() {
+    document.removeEventListener?.('visibilitychange', this.onVisibilityChange);
+    window.removeEventListener?.('pagehide', this.onPageHide);
+    backgroundMediaWork.setBusy(this, false);
+    this.statusListeners.clear();
+    this.audioPreparationListeners.clear();
     this.cancelPausedSeek();
     this.invalidatePlayRequest('A');
     this.invalidatePlayRequest('B');
@@ -3616,7 +3905,6 @@ export class PlaybackController {
     this.pause();
     this.stopAllExternalAudioVoices();
     this.decodedExternalAudioCache.clear();
-    this.decodingExternalAudioIds.clear();
     if (this.externalAudioCtx) {
       this.externalAudioCtx.close().catch(() => {});
       this.externalAudioCtx = null;

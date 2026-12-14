@@ -8,10 +8,10 @@ export class AudioTimelineIndex {
   private spans: Array<{ id: string; start: number; end: number; maxEnd: number }> = [];
   private queryVisits = 0;
   get lastQueryVisits(): number { return this.queryVisits; }
-  update(clips: AudioTrackClip[]): void {
+  update(clips: AudioTrackClip[]): boolean {
     this.byId = new Map(clips.map((clip) => [clip.id, clip]));
-    const signature = clips.map((clip) => `${clip.id}:${clip.timelineStart}:${clip.trimStart}:${clip.trimEnd}`).join('|');
-    if (signature === this.signature) return;
+    const signature = clips.map((clip) => `${clip.id}:${clip.mediaId}:${clip.timelineStart}:${clip.trimStart}:${clip.trimEnd}`).join('|');
+    if (signature === this.signature) return false;
     this.signature = signature;
     this.spans = clips.map((clip) => ({ id: clip.id, start: clip.timelineStart,
       end: clip.timelineStart + getAudioClipDuration(clip), maxEnd: 0 })).sort((a, b) => a.start - b.start);
@@ -23,6 +23,7 @@ export class AudioTimelineIndex {
       return span.maxEnd;
     };
     indexSubtree(0, this.spans.length);
+    return true;
   }
   private upperBound(time: number): number {
     let lo = 0;
