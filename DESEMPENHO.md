@@ -1,10 +1,27 @@
-# Desempenho da edição — 1.20.2
+# Desempenho da edição — 1.20.3
 
 As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação da 1.20.2: 287 testes em 15 arquivos, TypeScript e build de produção em `npm run check`. São 37 testes adicionais em relação à 1.20.1. Os cenários de playback exercitam o controlador e o renderer com eventos, relógios de mídia e chamadas WebGL simulados. Isso não substitui medir decodificação e apresentação no Safari físico.
+Validação da 1.20.3: 302 testes em 16 arquivos, TypeScript e build de produção em `npm run check`. São 15 testes adicionais em relação à 1.20.2. Os cenários de playback exercitam o controlador e o renderer com eventos, relógios de mídia e chamadas WebGL simulados. Isso não substitui medir decodificação e apresentação no Safari físico.
 
 O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## Música ausente no MP4 — 1.20.3
+
+Relato: música adicionada, exportação nas configurações máximas, tanto Mesclar quanto Fluxo óptico, com MP4 sem som. O usuário lembra uma indicação de AAC nos detalhes. Os dois modos visuais passam pela mesma preparação de áudio. Sem o arquivo exportado do aparelho, não foi possível atribuir o relato a uma única causa.
+
+Foram reproduzidas quatro falhas antes das correções: descrição AAC vazia aceita como válida; música sem mídia reconectada descartada; trecho musical sem amostras decodificadas omitido; e gravação de compatibilidade concluída com `AudioContext.state === 'running'`, mas relógio parado.
+
+- A saída AAC recebe uma configuração válida de frequência/canais mesmo quando a descrição do encoder está vazia. Pacotes ADTS têm o cabeçalho removido antes de entrar no MP4; configuração incompatível, pacote vazio/truncado ou codificação incompleta aciona o caminho de compatibilidade com a mesma mixagem já pronta. A distinção entre AAC bruto, ADTS e `AudioSpecificConfig` segue o [registro AAC do WebCodecs](https://www.w3.org/TR/webcodecs-aac-codec-registration/).
+- Após fechar o MP4, a exportação lê o arquivo e confere existência da faixa, quantidade de pacotes, frequência, canais, duração e limites dos dados. Uma falha impede oferecer o resultado como concluído e libera o arquivo temporário. Isso verifica estrutura e cobertura; não decodifica toda a trilha em produção.
+- Música adicionada com arquivo ausente ou trecho incompleto gera erro específico, em vez de sumir silenciosamente da exportação. Projetos intencionalmente mudos continuam permitidos.
+- No gravador de compatibilidade, o relógio de áudio precisa avançar antes de iniciar. Uma recuperação de suspend/resume é permitida nessa preparação. Durante a gravação, um monitor independente do render detecta parada do áudio, e o encerramento acompanha o tempo efetivamente processado, inclusive quando um quadro visual demora.
+
+O teste integrado executa `exportProjectVideo` com música adicionada, vídeo principal mudo, 1080p/60, bitrate customizado de 60 Mbps e cada modo de interpolação. Usa pacotes reais de um fixture sintético de 0,5 s, substituindo as chamadas dos codecs nativos e do renderer. A preparação de áudio, normalização AAC, muxer MP4 e escrita do Blob são reais. Portanto, o teste verifica a passagem das configurações e a integridade do arquivo; não mede a qualidade visual do fluxo óptico nem a codificação de 60 Mbps no iPhone.
+
+Os quatro arquivos gerados (Mesclar/Fluxo óptico × descrição vazia/ADTS) foram inspecionados por `ffprobe` e decodificados por `ffmpeg`: 1920×1080 a 60 fps, AAC estéreo a 48 kHz, sem erro de decodificação. RMS por canal: aproximadamente 0,1372/0,1369; frequências dominantes: 439,2/880,8 Hz, correspondendo aos tons sintéticos de 440/880 Hz. Não eram trilhas silenciosas. O fixture e as instruções para reproduzir a verificação estão em `src/engine/__tests__/fixtures/README.md`.
+
+Ainda falta testar o arquivo do relato e a nova versão no Safari físico. Não houve audição do MP4 do usuário nem teste nativo dos codecs Apple nesta rodada.
 
 ## Gravação das pausas nos cortes — 1.20.2
 

@@ -10,6 +10,7 @@ import type {
 import { prepareExportAudio, renderMixedAudioBuffer, type PreparedAudioTrack, type EncodedAudioPacket } from './audio/exportAudio';
 import { recordCanvasExport, type AudioActivationRequest } from './audio/mediaRecorderExport';
 import { throwIfExportAborted, waitForExportOperation } from './audio/exportAbort';
+import { verifyMp4AudioTrack } from './audio/exportAudioValidation';
 export { buildPassThroughAacTimeline } from './audio/exportAudio';
 export type { PreparedAudioTrack, EncodedAudioPacket } from './audio/exportAudio';
 import {
@@ -1190,6 +1191,17 @@ async function exportWithWebCodecs(opts: {
 
     muxer.finalize();
     const { blob, cleanup } = await sink.finish();
+    if (hasValidAudio && preparedAudio) {
+      try {
+        await waitForExportOperation(verifyMp4AudioTrack(blob, {
+          packets: totalAudioPackets, sampleRate: preparedAudio.sampleRate,
+          numberOfChannels: preparedAudio.numberOfChannels, duration: totalDuration,
+        }), signal);
+      } catch (error) {
+        cleanup?.();
+        throw error;
+      }
+    }
     sinkFinished = true;
 
     onProgress({

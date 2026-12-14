@@ -10,8 +10,10 @@ class FakeStream {
 class FakeAudioContext extends EventTarget {
   static instances: FakeAudioContext[] = [];
   static initialState = 'running';
+  static frozenClock = false;
+  static recoverOnResume = false;
   state = FakeAudioContext.initialState;
-  get currentTime() { return performance.now() / 1000; }
+  get currentTime() { return FakeAudioContext.frozenClock ? 0 : performance.now() / 1000; }
   stream = new FakeStream();
   source = { buffer: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
   destination = { stream: this.stream, disconnect: vi.fn() };
@@ -22,7 +24,11 @@ class FakeAudioContext extends EventTarget {
   }
   createMediaStreamDestination = () => this.destination;
   createBufferSource = () => this.source;
-  resume = vi.fn(async () => { this.state = 'running'; });
+  resume = vi.fn(async () => {
+    this.state = 'running';
+    if (FakeAudioContext.recoverOnResume && this.resume.mock.calls.length > 1) FakeAudioContext.frozenClock = false;
+  });
+  suspend = vi.fn(async () => { this.state = 'suspended'; });
   close = vi.fn(async () => { this.state = 'closed'; });
 }
 class FakeRecorder {
@@ -49,11 +55,13 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   FakeAudioContext.instances = [];
   FakeAudioContext.initialState = 'running';
+  FakeAudioContext.frozenClock = false;
+  FakeAudioContext.recoverOnResume = false;
   FakeRecorder.instances = [];
   vi.stubGlobal('MediaRecorder', FakeRecorder);
   vi.stubGlobal('window', { AudioContext: FakeAudioContext });
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function options(patch: Partial<Parameters<typeof recordCanvasExport>[0]> = {}) {
   const stream = new FakeStream();
@@ -64,6 +72,43 @@ function options(patch: Partial<Parameters<typeof recordCanvasExport>[0]> = {}) 
 }
 
 describe('compatibility recording with mixed audio', () => {
+  it('recovers a frozen audio device before starting the recording, keeping the whole song', async () => {
+    FakeAudioContext.frozenClock = true;
+    FakeAudioContext.recoverOnResume = true;
+    const { args } = options();
+    const pending = recordCanvasExport(args);
+    await vi.advanceTimersByTimeAsync(1500);
+    await pending;
+    const recorder = FakeRecorder.instances[0];
+    expect(recorder.startedAt).toBeGreaterThanOrEqual(500);
+    expect(recorder.stoppedAt - recorder.startedAt).toBeCloseTo(300);
+    expect(FakeAudioContext.instances[0].suspend).toHaveBeenCalledOnce();
+    expect(FakeAudioContext.instances[0].resume).toHaveBeenCalledTimes(2);
+    expect(FakeAudioContext.instances[0].source.start).toHaveBeenCalledWith(recorder.startedAt / 1000, 0, 0.3);
+  });
+
+  it('detects a clock frozen during a slow frame even when its state still reports running', async () => {
+    const { args } = options({ renderFrame: vi.fn((time: number) => time === 0 ? Promise.resolve() : new Promise<void>(() => {})) });
+    const pending = recordCanvasExport(args);
+    const rejected = expect(pending).rejects.toThrow('áudio parou');
+    await vi.advanceTimersByTimeAsync(100);
+    vi.spyOn(FakeAudioContext.instances[0], 'currentTime', 'get').mockReturnValue(0.1);
+    await vi.advanceTimersByTimeAsync(1500);
+    await rejected;
+    expect(FakeRecorder.instances[0].stop).toHaveBeenCalledOnce();
+    expect(FakeAudioContext.instances[0].close).toHaveBeenCalledOnce();
+  });
+
+  it('does not finish successfully with silent audio when a running context has a frozen clock', async () => {
+    FakeAudioContext.frozenClock = true;
+    const { args } = options();
+    const pending = recordCanvasExport(args);
+    const rejected = expect(pending).rejects.toThrow('áudio');
+    await vi.advanceTimersByTimeAsync(7000);
+    await rejected;
+    expect(FakeAudioContext.instances[0].close).toHaveBeenCalledOnce();
+  });
+
   it('records audio and video, returns the actual MIME and releases every media resource', async () => {
     const { args, stream } = options();
     const pending = recordCanvasExport(args);
@@ -73,7 +118,8 @@ describe('compatibility recording with mixed audio', () => {
     expect(result.mimeType).toBe('video/webm;codecs=vp8,opus');
     expect(result.blob.type).toBe(result.mimeType);
     expect(result.blob.size).toBeGreaterThan(0);
-    expect(FakeAudioContext.instances[0].source.start).toHaveBeenCalledWith(0, 0, 0.3);
+    expect(FakeAudioContext.instances[0].source.start)
+      .toHaveBeenCalledWith(FakeRecorder.instances[0].startedAt / 1000, 0, 0.3);
     expect(FakeAudioContext.instances[0].close).toHaveBeenCalledOnce();
     for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
   });

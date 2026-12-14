@@ -4,6 +4,7 @@ import { createDefaultAdjustments } from '../../constants/adjustments';
 import { createDefaultAudioDucking, createDefaultCanvasBackground, createDefaultCrop, createDefaultMask } from '../math/timelineOps';
 import { createDefaultSpeedRamp } from '../math/speedRamp';
 import { buildPassThroughAacTimeline, getPassThroughSpans, prepareExportAudio, renderMixedAudioBuffer } from '../export/audio/exportAudio';
+import { normalizeAacPacket } from '../export/audio/aacPacket';
 
 const parseTrack = vi.hoisted(() => vi.fn());
 vi.mock('../audio/mp4AudioExtractor', async (importOriginal) => ({
@@ -94,6 +95,74 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('faithful export audio', () => {
+  it.each(['empty', 'wrong channels', 'truncated ADTS'])('rejects %s AAC instead of muxing undecodable audio', (kind) => {
+    const bytes = kind === 'empty' ? new Uint8Array() : kind === 'truncated ADTS'
+      ? new Uint8Array([0xff, 0xf1, 0x4c]) : new Uint8Array([0x21, 0, 0, 0, 0, 0x1c]);
+    const description = kind === 'wrong channels' ? new Uint8Array([0x11, 0x88]) : undefined;
+    expect(() => normalizeAacPacket(bytes, 48000, 2, description)).toThrow();
+  });
+
+  it('falls back with the complete mix if the encoder silently outputs only its first packet', async () => {
+    let emitted = false;
+    const close = vi.fn();
+    class PartialEncoder {
+      static async isConfigSupported(config: AudioEncoderConfig) { return { supported: true, config }; }
+      state = 'configured'; encodeQueueSize = 0;
+      constructor(private callbacks: AudioEncoderInit) {}
+      configure() {}
+      encode() {
+        if (emitted) return;
+        emitted = true;
+        this.callbacks.output({ byteLength: 6, type: 'key', timestamp: 0, duration: 21333,
+          copyTo: (out: Uint8Array) => out.set([0x21, 0, 0, 0, 0, 0x1c]),
+        } as unknown as EncodedAudioChunk, {});
+      }
+      async flush() {}
+      close = close;
+    }
+    vi.stubGlobal('AudioEncoder', PartialEncoder);
+    vi.stubGlobal('AudioData', class { close() {} });
+    const plan = await prepareExportAudio(project({ clips: [clip({ muted: true })], audioClips: [audio()] }), { media }, 1);
+    expect(plan.mode).toBe('record');
+    if (plan.mode === 'record') expect(plan.audioBuffer.duration).toBe(1);
+    expect(close).toHaveBeenCalledOnce();
+    expect(FakeOfflineContext.decode).toHaveBeenCalledOnce();
+  });
+
+  it('does not export without an imported song when its media is missing', async () => {
+    const p = project({ clips: [clip({ muted: true })], audioClips: [audio()] });
+    await expect(prepareExportAudio(p, {}, 1)).rejects.toThrow('Music');
+  });
+
+  it('does not silently omit a music track when decoding provides none of its trimmed range', async () => {
+    FakeOfflineContext.decode.mockResolvedValue(buffer(2, 4800));
+    const p = project({ clips: [clip({ muted: true })], audioClips: [audio({ trimStart: 0.5 })] });
+    await expect(prepareExportAudio(p, { media: { ...media, kind: 'audio' } }, 1)).rejects.toThrow('áudio');
+  });
+
+  it('writes a valid AAC config when the encoder supplies an empty description', async () => {
+    class Encoder {
+      static isConfigSupported = vi.fn(async (config: AudioEncoderConfig) => ({ supported: true, config }));
+      state = 'configured'; encodeQueueSize = 0;
+      constructor(private callbacks: AudioEncoderInit) {}
+      configure() {}
+      encode(data: { init: AudioDataInit }) {
+        this.callbacks.output({ byteLength: 6, type: 'key', timestamp: data.init.timestamp,
+          duration: data.init.numberOfFrames / data.init.sampleRate * 1e6,
+          copyTo: (out: Uint8Array) => out.set([0x21, 0, 0, 0, 0, 0x1c]),
+        } as unknown as EncodedAudioChunk, { decoderConfig: { codec: 'mp4a.40.2', sampleRate: 48000,
+          numberOfChannels: 2, description: new Uint8Array() } });
+      }
+      flush = vi.fn(async () => {});
+      close() { this.state = 'closed'; }
+    }
+    vi.stubGlobal('AudioEncoder', Encoder);
+    vi.stubGlobal('AudioData', class { constructor(public init: AudioDataInit) {} close() {} });
+    const plan = await prepareExportAudio(project({ clips: [clip({ muted: true })], audioClips: [audio()] }), { media }, 1);
+    expect(plan.mode).toBe('encoded');
+    if (plan.mode === 'encoded') expect(plan.track?.packets[0].description).toEqual(new Uint8Array([0x11, 0x90]));
+  });
+
   it('mixes the only audible overlay even with all primary clips muted', async () => {
     const result = await renderMixedAudioBuffer(project({ clips: [clip({ muted: true })], overlayClips: [overlay()] }), { media }, 1);
     const ctx = FakeOfflineContext.instances[0];

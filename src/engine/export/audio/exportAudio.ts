@@ -1,9 +1,10 @@
 import type { AudioTrackClip, MediaAsset, Project } from '../../../types/editor';
 import { analyzeProjectVideoSpeechEnvelope, computeDuckingGainEnvelope, evaluateAudioClipGainAtTime } from '../../audio/audioDucking';
-import { buildAudioSpecificConfig, buildSilentAacFrame, extractAudioRangeAsAdts, extractAudioRangeAsMp4, extractRawAudioPacketsInRange, parseMp4AudioTrackFromBlob, sampleRateToFreqIndex, type Mp4AudioTrackInfo } from '../../audio/mp4AudioExtractor';
+import { buildSilentAacFrame, extractAudioRangeAsAdts, extractAudioRangeAsMp4, extractRawAudioPacketsInRange, parseMp4AudioTrackFromBlob, type Mp4AudioTrackInfo } from '../../audio/mp4AudioExtractor';
 import { buildVarispeedAudioBuffer } from '../../audio/varispeedResampler';
 import { getAudioClipDuration, getClipDuration, getOverlayClipDuration } from '../../math/timelineOps';
 import { throwIfExportAborted, waitForExportDelay, waitForExportOperation } from './exportAbort';
+import { normalizeAacPacket } from './aacPacket';
 
 async function selectSupportedAudioConfig(): Promise<{
   muxerCodec: 'aac';
@@ -230,9 +231,11 @@ export async function renderMixedAudioBuffer(
     }
     if (!isAudioTrackAudible(aClip)) continue;
     const asset = mediaMap[aClip.mediaId];
-    if (!asset) continue;
+    if (!asset || asset.blob.size === 0) {
+      throw new Error(`Reconecte o arquivo de áudio "${aClip.name}" antes de exportar.`);
+    }
     const rangeDecoded = await decodeClipAudioRangeSafe(asset, aClip.trimStart, aClip.trimEnd);
-    if (!rangeDecoded) continue;
+    if (!rangeDecoded) throw new Error(`Não foi possível decodificar o áudio de "${aClip.name}".`);
 
     const decoded = rangeDecoded.buffer;
     const relTrimStart = Math.max(0, aClip.trimStart - rangeDecoded.bufferOffsetSec);
@@ -243,7 +246,9 @@ export async function renderMixedAudioBuffer(
     const gainNode = offlineCtx.createGain();
     gainNodes.push(gainNode);
     const dur = Math.min(getAudioClipDuration(aClip), Math.max(0, decoded.duration - relTrimStart));
-    if (dur <= 0) continue;
+    if (dur <= 0 || dur < Math.min(getAudioClipDuration(aClip), totalDuration - aClip.timelineStart) - 0.15) {
+      throw new Error(`O navegador não decodificou todo o trecho de áudio de "${aClip.name}".`);
+    }
     const duckEnv = aClip.ducking?.enabled
       ? computeDuckingGainEnvelope(
           speechEnv,
@@ -536,20 +541,28 @@ async function encodeMixedAudio(
   const packets: EncodedAudioPacket[] = [];
   let encoderError: Error | null = null;
   let lastTimestamp = -1;
+  let savedDescription: Uint8Array | undefined;
   const sampleRate = config.sampleRate;
   const numberOfChannels = config.numberOfChannels;
   const encoder = new AudioEncoder({
     output: (chunk, metadata) => {
-      const data = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(data);
-      const raw = metadata?.decoderConfig?.description;
-      const description = raw
-        ? new Uint8Array(ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw))
-        : undefined;
-      const timestamp = Math.max(lastTimestamp + 1, Math.max(0, Math.round(chunk.timestamp)));
-      lastTimestamp = timestamp;
-      packets.push({ data, type: chunk.type, timestamp,
-        duration: Math.max(1, Math.round(chunk.duration ?? (1024 / sampleRate) * 1_000_000)), description });
+      try {
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        const raw = metadata?.decoderConfig?.description;
+        const description = raw && raw.byteLength >= 2
+          ? new Uint8Array(ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw))
+          : undefined;
+        const timestamp = Math.max(lastTimestamp + 1, Math.max(0, Math.round(chunk.timestamp)));
+        lastTimestamp = timestamp;
+        const packet = normalizeAacPacket(data, sampleRate, numberOfChannels, description ?? savedDescription);
+        savedDescription = packet.description;
+        packets.push({ data: packet.data, type: 'key', timestamp,
+          duration: Math.max(1, Math.round(chunk.duration ?? (1024 / sampleRate) * 1_000_000)),
+          description: packets.length === 0 ? packet.description : undefined });
+      } catch (error) {
+        encoderError = error instanceof Error ? error : new Error(String(error));
+      }
     },
     error: (error) => { encoderError = error; },
   });
@@ -576,9 +589,8 @@ async function encodeMixedAudio(
     }
     await waitForExportOperation(encoder.flush(), signal, 30_000, 'O codificador de áudio não concluiu a exportação.');
     if (encoderError || packets.length === 0) return null;
-    if (!packets[0].description) {
-      packets[0].description = buildAudioSpecificConfig(2, sampleRateToFreqIndex(sampleRate), numberOfChannels);
-    }
+    const encodedEnd = packets[packets.length - 1].timestamp + packets[packets.length - 1].duration;
+    if (encodedEnd < audioBuffer.duration * 1_000_000 - 100_000) return null;
     return { muxerCodec: 'aac', codecString: 'mp4a.40.2', sampleRate, numberOfChannels, packets, usedPassThrough: false };
   } catch {
     throwIfExportAborted(signal);

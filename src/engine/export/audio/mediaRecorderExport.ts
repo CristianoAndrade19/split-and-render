@@ -22,6 +22,26 @@ export function selectRecordingMimeType(hasAudio: boolean): string | undefined {
   return candidates.find((mime) => MediaRecorder.isTypeSupported(mime));
 }
 
+async function waitForAudioClock(context: AudioContext, signal: AbortSignal): Promise<boolean> {
+  const start = context.currentTime;
+  for (let i = 0; i < 25; i++) {
+    await waitForExportDelay(20, signal);
+    if (context.state === 'running' && context.currentTime > start + 0.001) return true;
+  }
+  return false;
+}
+
+async function ensureRecordingAudioClock(context: AudioContext, signal: AbortSignal) {
+  if (await waitForAudioClock(context, signal)) return;
+  // Safari can report running after resume without processing audio. Recover
+  // once before starting either recording clock; never accept a silent export.
+  await waitForExportOperation(context.suspend(), signal, 1500, 'O dispositivo de áudio não respondeu.');
+  await waitForExportOperation(context.resume(), signal, 1500, 'O dispositivo de áudio não respondeu.');
+  if (!await waitForAudioClock(context, signal)) {
+    throw new Error('O relógio de áudio não iniciou. Tente exportar novamente.');
+  }
+}
+
 /** Compatibility recording uses one real-time clock for the mixed audio and canvas frames. */
 export async function recordCanvasExport(options: CanvasRecordingOptions): Promise<{
   blob: Blob;
@@ -47,6 +67,7 @@ export async function recordCanvasExport(options: CanvasRecordingOptions): Promi
   const chunks: Blob[] = [];
   let renderedFrames = 0;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let audioWatchdog: ReturnType<typeof setTimeout> | undefined;
   try {
     // Decode the first picture before starting either clock.
     await waitForExportOperation(renderFrame(0, signal), signal);
@@ -75,6 +96,7 @@ export async function recordCanvasExport(options: CanvasRecordingOptions): Promi
           'O navegador bloqueou o áudio. Interaja com a página e tente exportar novamente.');
       }
       if (audioContext.state !== 'running') throw new Error('O navegador ainda não liberou o áudio para exportar.');
+      await ensureRecordingAudioClock(audioContext, signal);
     }
     const mimeType = selectRecordingMimeType(Boolean(audioBuffer));
     // A default recorder still receives both tracks if MIME negotiation is delegated to the browser.
@@ -104,11 +126,34 @@ export async function recordCanvasExport(options: CanvasRecordingOptions): Promi
     const elapsed = () => Math.max(0, clock() - startedAt);
     let reachedEnd = false;
     const finishAtDeadline = () => {
+      // Wall time can overtake a stalled audio device. Stop on the audio clock;
+      // the watchdog below rejects if it never reaches the end of the mix.
+      const remaining = duration - elapsed();
+      if (audioContext && remaining > 0.001) {
+        deadlineTimer = setTimeout(finishAtDeadline, Math.max(4, Math.min(50, remaining * 1000)));
+        return;
+      }
       reachedEnd = true;
       if (activeRecorder.state !== 'inactive') activeRecorder.stop();
       frames.abort();
     };
     deadlineTimer = setTimeout(finishAtDeadline, duration * 1000);
+    if (audioContext) {
+      let lastAudioTime = clock();
+      let lastAdvance = performance.now();
+      const watchAudio = () => {
+        const current = clock();
+        if (current > lastAudioTime + 0.001) {
+          lastAudioTime = current;
+          lastAdvance = performance.now();
+        } else if (performance.now() - lastAdvance >= 1000) {
+          rejectRecording(new Error('O áudio parou durante a exportação. Tente novamente com o aplicativo aberto.'));
+          return;
+        }
+        if (!reachedEnd) audioWatchdog = setTimeout(watchAudio, 100);
+      };
+      audioWatchdog = setTimeout(watchAudio, 100);
+    }
     const run = async () => {
       while (!reachedEnd && elapsed() < duration) {
         throwIfExportAborted(signal);
@@ -143,6 +188,7 @@ export async function recordCanvasExport(options: CanvasRecordingOptions): Promi
     lifecycle.abort();
     frames.abort();
     if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+    if (audioWatchdog !== undefined) clearTimeout(audioWatchdog);
     options.signal?.removeEventListener('abort', onExternalAbort);
     if (onAudioStateChange) audioContext?.removeEventListener('statechange', onAudioStateChange);
     if (recorder) {
