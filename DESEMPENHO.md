@@ -1,8 +1,28 @@
-# Desempenho da edição — 1.19
+# Desempenho da edição — 1.19.1
 
-Esta rodada trata trabalho repetido no playback, concorrência de processamento e elementos fora da tela. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
+As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação final: `npm run check` aprovou **194 testes em 13 arquivos**, TypeScript e build de produção, incluindo o bundle do worker. O benchmark de CPU abaixo também foi executado separadamente.
+Validação da 1.19.1: `npm run check` aprovou **218 testes em 14 arquivos**, TypeScript e build de produção. São **24 regressões específicas de playback/cortes** no novo arquivo de testes.
+
+O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## Continuidade entre clipes — 1.19.1
+
+| Problema identificado no código | Correção |
+| --- | --- |
+| Próximo vídeo preparado antes do ponto de entrada; início atrasado podia manter a timeline esperando até alcançar o corte | Preparação no ponto de entrada e pre-roll limitado a 40 ms de timeline/25 ms de fonte, após disponibilizar o quadro inicial |
+| Espera de até 300 ms e exigência de `readyState >= 3` antes de preparar o próximo clipe | Preparação assim que o atual possui um quadro, com retomada por eventos de metadata e seek; clipes curtos ganham tempo para carregar |
+| Metadata do próximo vídeo chegando depois da troca perdia a busca do ponto de entrada | Pedido de seek permanece pendente até poder ser aplicado |
+| Ajuste do relógio podia consumir todo o avanço de um quadro, principalmente em câmera lenta | Correção limitada a uma fração do avanço efetivo da mídia; nenhuma correção enquanto o decoder está parado |
+| Cortes contínuos descartavam o tempo que passou entre a borda e o rAF seguinte | Mesmo elemento continua tocando, preservando esse tempo; lacunas removidas da fonte continuam sendo cortes reais |
+| Edição visual ou snapshot podia interromper a preparação já concluída | Estado reaproveitado enquanto fonte, recorte, direção e velocidade permanecem iguais |
+| Transição entre cortes do mesmo arquivo podia usar um único slot ou perder o quadro de saída | Parceiro preparado em outro slot e preservado até terminar a transição |
+| Play pendente do pre-roll podia atrasar a retomada ao ativar o áudio no corte | Pedido anterior invalidado na troca; retomada imediata se o elemento pausar, sem esperar a janela de 350 ms |
+| Promessas de play/seek antigas podiam atuar depois de pausar ou trocar a fonte | Cancelamento por geração/pedido; recusa de autoplay do standby não silencia o vídeo ativo |
+
+No caminho de iPhone/iPad, o pre-roll permanece mudo e o vídeo de saída é pausado/silenciado antes de ativar o som do próximo. O teste simula a pausa ao desmutar descrita nas [políticas de mídia do WebKit](https://webkit.org/blog/6784/new-video-policies-for-ios/); o comportamento exato ainda precisa ser conferido na versão de Safari do aparelho. A disponibilidade de um quadro (`readyState = 2`) não garante dados suficientes para reprodução contínua, conforme a [definição de readyState](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/readyState).
+
+As regressões cobrem cortes entre arquivos, saltos dentro do mesmo arquivo, divisões contíguas, clipes curtos, metadata tardia, relink, transições, pause/play, seek pendente, relógio em 24/30/60/120 Hz, caminho Apple e continuidade de uma música Web Audio adicionada. Elas verificam agendamento, seeks e reinícios; não medem pausas audíveis, FPS ou latência real do codec.
 
 ## Mudanças entregues
 
@@ -61,6 +81,15 @@ const timeline = document.querySelector('[data-rendered-clips]');
 ```
 
 A prévia WebGL publica uma amostra por segundo: nível de qualidade, resolução, uploads/reusos e percentis de CPU do render e intervalo do rAF. As amostras de timing usam uma janela fixa de 120 registros. CPU do render não mede diretamente o tempo da GPU; intervalo do rAF não equivale a FPS de vídeo entregue. O caminho de vídeo nativo pode não produzir amostras WebGL novas.
+
+Para investigar o último corte, inclusive no caminho de vídeo nativo:
+
+```js
+const canvas = document.querySelector('canvas[data-playback-cut]');
+canvas ? JSON.parse(canvas.dataset.playbackCut) : null;
+```
+
+`route` distingue continuidade no mesmo elemento (`continuous`), próximo clipe preparado (`prepared`) e troca sem preparação concluída (`cold`). `sourceErrorMs` registra a diferença inicial para o ponto esperado na fonte; `seekAtCut` indica reposicionamento na entrada. `firstReadyMs` mede até existir um quadro disponível sem seek, e `firstAdvanceMs` até o relógio da mídia avançar após a troca. Esses tempos são amostrados pelo controlador, não comprovam apresentação na tela nem ausência de falha de áudio. Apenas o último corte é retido, sem histórico crescente. No Safari do iPhone, medir primeira reprodução e repetição de cortes consecutivos, saltos no mesmo arquivo e trocas de arquivo, com e sem música/efeitos.
 
 ## Limites atuais e próxima etapa
 

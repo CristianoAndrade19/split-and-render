@@ -1,0 +1,421 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDefaultAdjustments } from '../../constants/adjustments';
+import type { AudioTrackClip, MediaAsset, Project, TimelineClip } from '../../types/editor';
+import { createDefaultAudioDucking, createDefaultCanvasBackground, createDefaultCrop, createDefaultMask, recomputeTimelineStarts } from '../math/timelineOps';
+import { createDefaultSpeedRamp } from '../math/speedRamp';
+import { PlaybackController, isContiguousVideoCut } from '../playback/PlaybackController';
+import { settleCutClockOffset } from '../playback/cutPlayback';
+
+class FakeMedia extends EventTarget {
+  style = {};
+  readyState = 0;
+  paused = true;
+  seeking = false;
+  ended = false;
+  private isMuted = false;
+  pauseOnUnmute = false;
+  get muted() { return this.isMuted; }
+  set muted(value: boolean) {
+    if (this.isMuted && !value && this.pauseOnUnmute) this.pause();
+    this.isMuted = value;
+  }
+  volume = 1;
+  playbackRate = 1;
+  videoWidth = 1920;
+  videoHeight = 1080;
+  private url = '';
+  private position = 0;
+  seeks: number[] = [];
+  get src() { return this.url; }
+  set src(value: string) { this.url = value; this.readyState = 0; this.position = 0; this.seeking = false; this.paused = true; }
+  get currentTime() { return this.position; }
+  set currentTime(value: number) { this.position = value; this.seeking = true; this.seeks.push(value); }
+  nativeTime(value: number) { this.position = value; }
+  metadata() { this.readyState = 1; this.dispatchEvent(new Event('loadedmetadata')); }
+  decoded() { this.readyState = 2; this.seeking = false; this.dispatchEvent(new Event('seeked')); }
+  play = vi.fn((): Promise<void> => { this.paused = false; return Promise.resolve(); });
+  pause = vi.fn(() => { this.paused = true; });
+  load = vi.fn();
+  remove = vi.fn();
+  setAttribute = vi.fn();
+  removeAttribute = vi.fn();
+  appendChild = vi.fn();
+}
+
+interface Internals {
+  videoA: FakeMedia;
+  videoB: FakeMedia;
+  activeSlot: 'A' | 'B';
+  currentTime: number;
+  currentClipId: string | null;
+  currentClipRef: TimelineClip | null;
+  isPlaying: boolean;
+  lastPerfNow: number;
+  lastObservedVideoCt: number;
+  lastVideoAdvancePerf: number;
+  prerollingClipId: string | null;
+  preloadedTargetClipId: string | null;
+  pendingActiveSeek: string | null;
+  autoplayMutedFallback: boolean;
+  externalAudioCtx: AudioContext | null;
+  decodedExternalAudioCache: Map<string, AudioBuffer | null>;
+  ensureSlotMedia(slot: 'A' | 'B', id: string): void;
+  preloadNextClip(index: number, id: string): void;
+  syncActiveClipForPlayback(force: boolean): void;
+  safePlayVideo(slot: 'A' | 'B', video: FakeMedia, fallback: boolean): void;
+  performSeekAndRender(time: number): void;
+  tick(time: number): void;
+}
+
+function clip(id: string, mediaId = id, trimStart = 0, duration = 1): TimelineClip {
+  return {
+    id, mediaId, name: id, sourceDuration: 120, timelineStart: 0, trimStart, trimEnd: trimStart + duration,
+    speed: 1, speedRamp: createDefaultSpeedRamp(), reversed: false, isFreezeFrame: false,
+    volume: 1, muted: false, rotation: 0, mirrorH: false, mirrorV: false, scaleMode: 'fit',
+    crop: createDefaultCrop(), mask: createDefaultMask(), keyframes: [], adjustments: createDefaultAdjustments(),
+    animation: { inType: 'none', inDuration: 0.5, outType: 'none', outDuration: 0.5 },
+  };
+}
+
+let now = 1000;
+const controllers: PlaybackController[] = [];
+beforeEach(() => {
+  now = 1000;
+  vi.useFakeTimers();
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.stubGlobal('window', { setTimeout, clearTimeout });
+  vi.stubGlobal('document', { createElement: () => new FakeMedia(), body: { appendChild: vi.fn() } });
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+});
+afterEach(() => {
+  for (const controller of controllers.splice(0)) controller.dispose();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function setup(
+  clips = [clip('a'), clip('b', 'b', 45), clip('c')],
+  Controller = PlaybackController,
+) {
+  const project: Project = {
+    id: 'cuts', name: 'Cuts', createdAt: 0, updatedAt: 0, clips: recomputeTimelineStarts(clips),
+    overlayClips: [], audioClips: [], textClips: [], adjustmentClips: [],
+    aspectRatio: 'original', canvasBackground: createDefaultCanvasBackground(),
+    globalAdjustments: createDefaultAdjustments(), globalMask: createDefaultMask(),
+    globalMuted: false, hasGlobalAdjustmentLayer: false,
+    exportSettings: { resolution: '1080p', fps: 30, bitratePreset: 'recommended', customBitrateMbps: 16 },
+  };
+  const media: Record<string, MediaAsset> = {};
+  for (const c of clips) media[c.mediaId] = { id: c.mediaId, name: c.mediaId, kind: 'video',
+    duration: 120, width: 1920, height: 1080, sizeBytes: 1, thumbnails: [],
+    blob: new Blob(['video']), objectUrl: `blob:${c.mediaId}` };
+  const controller = new Controller();
+  controllers.push(controller);
+  vi.spyOn(controller, 'renderAtTime').mockImplementation(() => {});
+  controller.updateScene(project, media);
+  const internal = controller as unknown as Internals;
+  internal.ensureSlotMedia('A', clips[0].mediaId);
+  internal.currentClipId = clips[0].id;
+  internal.currentClipRef = project.clips[0];
+  internal.videoA.readyState = 2;
+  internal.videoA.nativeTime(clips[0].trimStart);
+  internal.videoA.paused = false;
+  internal.isPlaying = true;
+  internal.lastPerfNow = now;
+  internal.lastVideoAdvancePerf = now;
+  internal.lastObservedVideoCt = clips[0].trimStart;
+  const prepare = () => {
+    internal.preloadNextClip(0, clips[0].id);
+    internal.videoB.metadata();
+    internal.videoB.decoded();
+  };
+  return { controller, internal, project, media, prepare };
+}
+
+describe('real controller cut scheduling with delayed media events', () => {
+  it.each([0, 45])('stages entry %ss on metadata, and marks prepared only after a decoded seek', (entry) => {
+    const { internal } = setup([clip('a'), clip('b', 'b', entry), clip('c')]);
+    const target = Math.max(0.001, entry);
+    internal.preloadNextClip(0, 'a');
+    expect(internal.preloadedTargetClipId).toBeNull();
+    internal.videoB.metadata();
+    expect(internal.videoB.seeks).toEqual([target]);
+    expect(internal.preloadedTargetClipId).toBeNull();
+    internal.videoB.decoded();
+    expect(internal.preloadedTargetClipId).toBe('b');
+    for (let i = 0; i < 10; i++) internal.preloadNextClip(0, 'a');
+    expect(internal.videoB.seeks).toEqual([target]);
+  });
+
+  it('begins preload with readyState 2 during a short clip instead of waiting 30% of its duration', () => {
+    const { internal } = setup([clip('a', 'a', 0, 0.12), clip('b', 'b', 45)]);
+    internal.currentTime = 0.01;
+    internal.videoA.nativeTime(0.01);
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.videoB.load).toHaveBeenCalledOnce();
+    internal.videoB.metadata();
+    expect(internal.videoB.seeks).toEqual([45]);
+  });
+
+  it('hands off a prepared paused frame without a seek or a 160ms pre-entry catch-up', () => {
+    const { internal, controller, prepare } = setup();
+    prepare();
+    internal.currentTime = 1.002;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.activeSlot).toBe('B');
+    expect(internal.videoB.seeks).toEqual([45]);
+    expect(internal.videoB.play).toHaveBeenCalledOnce();
+    expect(controller.getLastCutDiagnostics()).toMatchObject({ route: 'prepared', seekAtCut: false, firstReadyMs: 0 });
+    internal.videoB.nativeTime(45.018);
+    internal.tick(now += 16);
+    expect(controller.getTime()).toBeCloseTo(1.018, 3);
+    expect(controller.getLastCutDiagnostics()?.firstAdvanceMs).toBe(16);
+  });
+
+  it('applies a trimmed entry when metadata arrives after the slot has already changed', () => {
+    const { internal, controller } = setup();
+    internal.preloadNextClip(0, 'a');
+    internal.currentTime = 1.001;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.pendingActiveSeek).toBe('b');
+    internal.videoB.metadata();
+    expect(internal.videoB.seeks).toEqual([45.001]);
+    internal.videoB.decoded();
+    internal.videoB.nativeTime(45.02);
+    internal.tick(now += 16);
+    expect(controller.getTime()).toBeCloseTo(1.02, 3);
+  });
+
+  it('preserves elapsed media time across a contiguous split without pause, seek or slot swap', () => {
+    const { internal, controller } = setup([clip('a', 'shared'), clip('b', 'shared', 1), clip('c')]);
+    internal.currentTime = 0.99;
+    internal.videoA.nativeTime(1.017);
+    internal.videoA.pause.mockClear();
+    internal.tick(now += 17);
+    expect(controller.getTime()).toBeCloseTo(1.017, 5);
+    expect(internal.activeSlot).toBe('A');
+    expect(internal.videoA.pause).not.toHaveBeenCalled();
+    expect(internal.videoA.seeks).toEqual([]);
+    expect(controller.getLastCutDiagnostics()?.route).toBe('continuous');
+  });
+
+  it('keeps warmed standby playback through visual edits and save snapshots', () => {
+    const { internal, controller, project, media, prepare } = setup();
+    prepare();
+    internal.prerollingClipId = 'b';
+    internal.videoB.paused = false;
+    internal.videoB.pause.mockClear();
+    controller.updateScene({ ...project, updatedAt: 10, globalAdjustments: { ...project.globalAdjustments, contrast: 15 } }, { ...media });
+    internal.preloadNextClip(0, 'a');
+    expect(internal.prerollingClipId).toBe('b');
+    expect(internal.videoB.pause).not.toHaveBeenCalled();
+    expect(internal.videoB.seeks).toEqual([45]);
+  });
+
+  it('reserves separate slots for a transition even between contiguous cuts of the same file', () => {
+    const a = { ...clip('a', 'shared'), transitionOut: { type: 'dissolve' as const, duration: 0.4 } };
+    const { internal, prepare } = setup([a, clip('b', 'shared', 1), clip('c')]);
+    internal.currentTime = 0.9;
+    prepare();
+    expect(internal.videoB.seeks).toEqual([1]);
+    internal.currentTime = 1.01;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.activeSlot).toBe('B');
+    expect(internal.videoA.src).toBe('blob:shared');
+    internal.currentTime = 1.1;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.videoA.src).toBe('blob:shared');
+    internal.currentTime = 1.21;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.videoA.src).toBe('blob:c');
+  });
+
+  it('does not advance then freeze the timeline while play remains paused', () => {
+    const { internal, controller } = setup();
+    internal.currentTime = 0.2;
+    internal.videoA.nativeTime(0.2);
+    internal.videoA.paused = true;
+    internal.videoA.play.mockImplementation(() => new Promise(() => {}));
+    internal.tick(now += 16);
+    internal.tick(now += 16);
+    expect(controller.getTime()).toBe(0.2);
+    expect(internal.videoA.play).toHaveBeenCalledOnce();
+  });
+
+  it('cancels a pending paused seek when Play starts at a newer scrub position', () => {
+    const { internal, controller } = setup();
+    internal.isPlaying = false;
+    internal.videoA.readyState = 0;
+    internal.videoA.paused = true;
+    internal.currentTime = 0.3;
+    internal.performSeekAndRender(0.3);
+    controller.seek(0.5);
+    controller.play();
+    internal.videoA.metadata();
+    expect(internal.videoA.seeks).toEqual([0.5]);
+  });
+
+  it('reloads the prepared slot when a source is relinked under the same media ID', () => {
+    const { internal, controller, project, media, prepare } = setup();
+    prepare();
+    const loadCount = internal.videoB.load.mock.calls.length;
+    controller.updateScene(project, { ...media, b: { ...media.b, objectUrl: 'blob:replacement', blob: new Blob(['new']) } });
+    internal.preloadNextClip(0, 'a');
+    expect(internal.videoB.load).toHaveBeenCalledTimes(loadCount + 1);
+    expect(internal.preloadedTargetClipId).toBeNull();
+    internal.videoB.metadata();
+    internal.videoB.decoded();
+    expect(internal.preloadedTargetClipId).toBe('b');
+  });
+
+  it('reapplies the current entry after relinking an active source with delayed metadata', () => {
+    const { internal, controller, project, media } = setup();
+    internal.currentTime = 0.3;
+    internal.videoA.nativeTime(0.3);
+    controller.updateScene(project, { ...media, a: { ...media.a, objectUrl: 'blob:new-active', blob: new Blob(['new']) } });
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.pendingActiveSeek).toBe('a');
+    internal.videoA.metadata();
+    expect(internal.videoA.seeks).toEqual([0.3]);
+    internal.videoA.decoded();
+    internal.videoA.nativeTime(0.32);
+    internal.tick(now += 20);
+    expect(controller.getTime()).toBeCloseTo(0.32, 5);
+  });
+});
+
+describe('cut clock and async play lifecycle', () => {
+  it.each([24, 30, 60, 120])('settles phase at %i Hz without subtracting a whole frame of media progress', (hz) => {
+    let offset = 0.16;
+    let source = 10;
+    for (let frame = 0; frame < hz; frame++) {
+      const before = source + offset;
+      const step = 0.25 / hz;
+      source += step;
+      offset = settleCutClockOffset(offset, step);
+      expect(source + offset - before).toBeCloseTo(step * 0.75, 8);
+    }
+    expect(settleCutClockOffset(offset, 0)).toBe(offset);
+  });
+
+  it('treats a deleted 30ms source interval as a real cut', () => {
+    expect(isContiguousVideoCut(clip('a', 'shared'), clip('b', 'shared', 1.03))).toBe(false);
+  });
+
+  it.each(['pause', 'reload'])('ignores a late play rejection after %s', async (action) => {
+    const { internal, controller, prepare } = setup();
+    prepare();
+    internal.prerollingClipId = 'b';
+    internal.videoB.muted = false;
+    let reject!: (reason: Error) => void;
+    internal.videoB.play.mockImplementationOnce(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+    internal.safePlayVideo('B', internal.videoB, true);
+    if (action === 'pause') controller.pause();
+    else internal.ensureSlotMedia('B', 'c');
+    reject(new DOMException('not allowed', 'NotAllowedError'));
+    await Promise.resolve(); await Promise.resolve();
+    expect(internal.videoB.play).toHaveBeenCalledOnce();
+    expect(internal.autoplayMutedFallback).toBe(false);
+  });
+
+  it('does not mute the active clip when only standby playback needs the muted fallback', async () => {
+    const { internal, prepare } = setup();
+    prepare();
+    internal.prerollingClipId = 'b';
+    internal.videoB.muted = false;
+    internal.videoB.play.mockRejectedValueOnce(new DOMException('not allowed', 'NotAllowedError'));
+    internal.safePlayVideo('B', internal.videoB, true);
+    await Promise.resolve(); await Promise.resolve();
+    expect(internal.videoB.muted).toBe(true);
+    expect(internal.autoplayMutedFallback).toBe(false);
+    expect(internal.videoA.muted).toBe(false);
+  });
+});
+
+describe('iPhone Safari controller policy', () => {
+  async function setupIPhone(clips?: TimelineClip[]) {
+    vi.stubGlobal('navigator', { userAgent: 'iPhone', platform: 'iPhone', maxTouchPoints: 5 });
+    vi.resetModules();
+    const { PlaybackController: IPhoneController } = await import('../playback/PlaybackController');
+    return setup(clips, IPhoneController);
+  }
+
+  it.each(['different files', 'trimmed same file'])('retries immediately if Safari pauses a pending preroll on unmute: %s', async (kind) => {
+    const clips = kind === 'different files' ? undefined : [clip('a', 'shared'), clip('b', 'shared', 45), clip('c')];
+    const { internal, controller, prepare } = await setupIPhone(clips);
+    prepare();
+    internal.videoB.pauseOnUnmute = true;
+    internal.videoB.play.mockImplementationOnce(() => {
+      internal.videoB.paused = false;
+      return new Promise(() => {});
+    });
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(0.98);
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.videoB.play).toHaveBeenCalledOnce();
+    expect(internal.videoB.muted).toBe(true);
+    expect(internal.videoA.muted).toBe(false);
+    expect(internal.videoA.paused).toBe(false);
+
+    internal.currentTime = 1.001;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.activeSlot).toBe('B');
+    expect(internal.videoA.paused).toBe(true);
+    expect(internal.videoA.muted).toBe(true);
+    expect(internal.videoB.muted).toBe(false);
+    expect(internal.videoB.play).toHaveBeenCalledTimes(2);
+    expect(internal.videoB.paused).toBe(false);
+    expect(internal.videoB.seeks).toEqual([45]);
+    internal.videoB.nativeTime(45.017);
+    internal.tick(now += 17);
+    expect(controller.getTime()).toBeCloseTo(1.017, 3);
+  });
+
+  it('keeps the audible element playing across a contiguous same-file cut', async () => {
+    const { internal, controller } = await setupIPhone([clip('a', 'shared'), clip('b', 'shared', 1)]);
+    internal.videoA.pauseOnUnmute = true;
+    internal.videoA.pause.mockClear();
+    internal.currentTime = 0.99;
+    internal.videoA.nativeTime(1.018);
+    internal.tick(now += 18);
+    expect(internal.activeSlot).toBe('A');
+    expect(internal.videoA.pause).not.toHaveBeenCalled();
+    expect(internal.videoA.play).not.toHaveBeenCalled();
+    expect(internal.videoA.muted).toBe(false);
+    expect(internal.videoA.seeks).toEqual([]);
+    expect(controller.getTime()).toBeCloseTo(1.018, 5);
+  });
+
+  it('keeps an added Web Audio music voice running through a video slot change', async () => {
+    const { internal, controller, project, media, prepare } = await setupIPhone();
+    prepare();
+    const source = { connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+    const gainNode = { connect: vi.fn(), disconnect: vi.fn(), gain: { setValueAtTime: vi.fn(), setTargetAtTime: vi.fn() } };
+    const ctx = {
+      state: 'running', currentTime: 0.99, destination: {}, close: vi.fn(async () => {}),
+      createBufferSource: vi.fn(() => source), createGain: vi.fn(() => gainNode),
+    };
+    internal.externalAudioCtx = ctx as unknown as AudioContext;
+    internal.decodedExternalAudioCache.set('music', { duration: 120, length: 48000, numberOfChannels: 2 } as AudioBuffer);
+    const music: AudioTrackClip = {
+      id: 'music', mediaId: 'music', name: 'music', sourceDuration: 120,
+      trimStart: 0, trimEnd: 3, timelineStart: 0, volume: 0.7, muted: false,
+      fadeIn: 0, fadeOut: 0, beats: [], ducking: createDefaultAudioDucking(), volumeKeyframes: [],
+    };
+    internal.currentTime = 0.99;
+    controller.updateScene({ ...project, audioClips: [music] }, media);
+    expect(source.start).toHaveBeenCalledOnce();
+    internal.videoA.nativeTime(1.015);
+    ctx.currentTime = 1.015;
+    internal.tick(now += 25);
+    expect(internal.activeSlot).toBe('B');
+    internal.videoB.nativeTime(45.03);
+    ctx.currentTime = 1.03;
+    internal.tick(now += 15);
+    expect(source.stop).not.toHaveBeenCalled();
+    expect(source.start).toHaveBeenCalledOnce();
+    expect(ctx.createBufferSource).toHaveBeenCalledOnce();
+  });
+});

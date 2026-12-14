@@ -53,7 +53,6 @@ import {
   buildDirectVignetteCss,
   canUseDirectHardwareVideo,
   computeExternalAudioGain,
-  computePrerollPlaybackRate,
   computePrerollStageTime,
   findNextJumpClip,
   hasWebGlOnlyAdjustments,
@@ -1137,35 +1136,21 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     expect(findNextJumpClip([c1, c2, c3], 0)).toBeNull();
   });
 
-  it('pre-stages jump cuts 160ms early with a short 220ms pre-roll runway (no dual-4K60 decoder saturation) and steers standby rate via PLL', () => {
-    // Jump to 45.0s inside a 4K match video at 1x speed -> stages 0.16s early (44.84s) with 0.22s pre-roll window
+  it('prepares the entry frame with a rate-bounded preroll instead of staging before the visible clip', () => {
     const stage1x = computePrerollStageTime(45.0, 1.0, false, 55.0);
-    expect(stage1x.stageTime).toBeCloseTo(44.84, 2);
-    expect(stage1x.prerollWindowSec).toBeCloseTo(0.22, 2);
-    expect(stage1x.hasLongLead).toBe(true);
+    expect(stage1x.stageTime).toBe(45);
+    expect(stage1x.prerollWindowSec).toBeCloseTo(0.025, 3);
+    expect(stage1x.hasLongLead).toBe(false);
 
-    // Jump to 45.0s at 0.5x slow-mo -> scales lead by 0.5x (0.08s -> 44.92s)
     const stageHalf = computePrerollStageTime(45.0, 0.5, false, 55.0);
-    expect(stageHalf.stageTime).toBeCloseTo(44.92, 3);
-    expect(stageHalf.hasLongLead).toBe(true);
+    expect(stageHalf.stageTime).toBe(45);
+    expect(stageHalf.prerollWindowSec).toBe(0.04);
+    expect(computePrerollStageTime(45, 4, false, 55).prerollWindowSec * 4).toBeCloseTo(0.025);
 
-    // Jump to a clip starting at 0:00 -> stages at 0.001s with short 85ms wake-up window
     const stageZero = computePrerollStageTime(0, 1.0, false, 10.0);
     expect(stageZero.stageTime).toBeCloseTo(0.001, 3);
-    expect(stageZero.prerollWindowSec).toBeCloseTo(0.085, 3);
+    expect(stageZero.prerollWindowSec).toBeCloseTo(0.025, 3);
     expect(stageZero.hasLongLead).toBe(false);
-
-    // PLL rate controller:
-    // Ideal at remaining=0.25s before trimStart=45.0s (1x) is 44.75s.
-    // If iOS decoder woke up slow (currently at 44.55s -> 0.20s behind), speeds up cleanly without seeking!
-    const catchUpRate = computePrerollPlaybackRate(44.55, 45.0, 0.25, 1.0);
-    expect(catchUpRate).toBeGreaterThan(1.3);
-    expect(catchUpRate).toBeLessThanOrEqual(1.65);
-
-    // If decoder woke up fast (currently at 44.85s -> 0.10s ahead), brakes smoothly!
-    const brakeRate = computePrerollPlaybackRate(44.85, 45.0, 0.25, 1.0);
-    expect(brakeRate).toBeLessThan(0.85);
-    expect(brakeRate).toBeGreaterThanOrEqual(0.55);
 
     // On iOS/WebKit (`skipLead = true`), pre-stages paused directly at trimStart with no muted pre-roll window!
     const stageIosDirect = computePrerollStageTime(5.0, 1.0, false, 10.0, true);
@@ -1173,8 +1158,7 @@ describe('Zero-Stutter Cut Continuity & Standby Lookahead', () => {
     expect(stageIosDirect.prerollWindowSec).toBe(0);
     expect(stageIosDirect.hasLongLead).toBe(false);
 
-    // Inside final 40ms before the cut -> locks cleanly onto exact targetRate!
-    expect(computePrerollPlaybackRate(44.95, 45.0, 0.03, 1.0)).toBe(1.0);
+    expect(computePrerollStageTime(5, 1, true, 10).stageTime).toBe(10);
   });
 
   it('moves playhead to exact junction point when deleting a middle, first, last, or sole clip', () => {
