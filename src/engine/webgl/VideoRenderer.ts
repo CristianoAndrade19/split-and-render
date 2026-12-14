@@ -160,6 +160,8 @@ function hexToRgbNorm(hex: string): [number, number, number] {
 export interface RenderFrameParams {
   source: TexImageSource;
   sourceFrameId?: number | string;
+  /** Keep an already cached transition frame at its existing preview resolution. */
+  holdSourceFrame?: boolean;
   sourceNext?: TexImageSource | null;
   interpolationMode?: FrameInterpolationMode;
   interpolationAlpha?: number;
@@ -197,6 +199,22 @@ export interface RenderOverlayParams {
   blendMode: BlendModeType;
   mask?: MaskConfig;
   adjustments?: ClipAdjustments;
+}
+
+interface TransitionSourceFrame {
+  fbo: WebGLFramebuffer;
+  texture: WebGLTexture;
+  width: number;
+  height: number;
+  params: RenderFrameParams | null;
+}
+
+function sameGradedSource(a: RenderFrameParams | null, b: RenderFrameParams): boolean {
+  return Boolean(a && b.sourceFrameId !== undefined && !a.sourceNext && !b.sourceNext &&
+    a.source === b.source && a.sourceFrameId === b.sourceFrameId &&
+    a.sourceWidth === b.sourceWidth && a.sourceHeight === b.sourceHeight &&
+    a.sourceRotation === b.sourceRotation && a.adjustments === b.adjustments && a.mask === b.mask &&
+    a.showMaskOverlay === b.showMaskOverlay && a.bypassAdjustments === b.bypassAdjustments);
 }
 
 const MASK_TYPE_INDEX: Record<MaskShapeType, number> = {
@@ -297,6 +315,10 @@ export class VideoRenderer {
   private fboWidth = 0;
   private fboHeight = 0;
   private previewPass1Targets = new Map<string, { fbo: WebGLFramebuffer; texture: WebGLTexture }>();
+  // Two preview-sized graded sources, independent of the shared upload texture.
+  // A held transition partner no longer uploads/grades the same native frame
+  // every tick, even while the other partner or an overlay uses videoTex.
+  private transitionSourceFrames: [TransitionSourceFrame | null, TransitionSourceFrame | null] = [null, null];
   private lastCurvesRef: ClipAdjustments['curves'] | null = null;
   private lastCurvesModified = false;
   private lastCurvesSig = '';
@@ -319,6 +341,7 @@ export class VideoRenderer {
   private uploadCache = new PreviewTextureUploadCache<WebGLTexture, TexImageSource>();
   private textureUploads = 0;
   private reusedUploads = 0;
+  private reusedTransitionSources = 0;
   private timingSamples = new PreviewTimingSamples();
   private lastDiagnosticsAt = 0;
   private videoUploadMode: 'direct' | 'probe' | 'staging';
@@ -327,11 +350,32 @@ export class VideoRenderer {
   private stagingCanvas: HTMLCanvasElement | null = null;
   private stagingCtx: CanvasRenderingContext2D | null = null;
   private probePixel = new Uint8Array(4);
+  private nextWebKitProbeAt = Number.NEGATIVE_INFINITY;
 
   public setLivePlaying(playing: boolean) {
     if (this.isExport || this.isLivePlaying === playing) return;
     this.isLivePlaying = playing;
+    if (!playing) this.clearTransitionSourceFrames();
     this.updatePreviewBounds();
+  }
+
+  public clearTransitionSourceFrames() {
+    for (const entry of this.transitionSourceFrames) if (entry) entry.params = null;
+  }
+
+  public hasTransitionSourceFrame(slot: 0 | 1, params: RenderFrameParams): boolean {
+    return !this.isExport && this.isLivePlaying &&
+      sameGradedSource(this.transitionSourceFrames[slot]?.params ?? null, params);
+  }
+
+  public preparePausedSource(params: RenderFrameParams) {
+    // Native preview normally does not draw to WebGL. Resolve Safari's upload
+    // compatibility check while paused so the first transition need not do it.
+    if (this.isExport || this.isLivePlaying || this.videoUploadMode !== 'probe' ||
+      performance.now() < this.nextWebKitProbeAt) return;
+    this.gradeClipSource(params);
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+    this.gl.bindVertexArray(null);
   }
 
   public setTurboMode(enabled: boolean) {
@@ -365,7 +409,8 @@ export class VideoRenderer {
 
   public getPreviewDiagnostics() {
     return { qualityLevel: this.previewQuality.level, textureUploads: this.textureUploads,
-      reusedUploads: this.reusedUploads, width: this.canvas.width, height: this.canvas.height,
+      reusedUploads: this.reusedUploads, reusedTransitionSources: this.reusedTransitionSources,
+      videoUploadMode: this.videoUploadMode, width: this.canvas.width, height: this.canvas.height,
       ...this.timingSamples.summary() };
   }
 
@@ -490,6 +535,7 @@ export class VideoRenderer {
     const gl = this.gl;
     const tex = gl.createTexture();
     if (!tex) throw new Error('Falha ao criar textura WebGL2.');
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -652,6 +698,7 @@ export class VideoRenderer {
     this.fboWidth = width;
     this.fboHeight = height;
 
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texPass1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 
@@ -666,6 +713,7 @@ export class VideoRenderer {
     this.screenFboW = width;
     this.screenFboH = height;
 
+    gl.activeTexture(gl.TEXTURE0);
     for (const [fbo, tex] of [
       [this.fboScreenA, this.texScreenA],
       [this.fboScreenB, this.texScreenB],
@@ -859,7 +907,8 @@ export class VideoRenderer {
       runWebKitProbe?: boolean;
       sourceFrameId?: number | string;
     },
-  ): { fboW: number; fboH: number; displayW: number; displayH: number } {
+    target?: TransitionSourceFrame,
+  ): { fboW: number; fboH: number; displayW: number; displayH: number; texture: WebGLTexture } {
     const gl = this.gl;
     const swappedSrc = sourceRotation === 90 || sourceRotation === 270;
     const displayW = swappedSrc ? sourceHeight : sourceWidth;
@@ -871,7 +920,7 @@ export class VideoRenderer {
       this.maxShortDim,
       this.maxLongDim,
     );
-    this.ensurePass1FboSize(fboW, fboH);
+    if (!target) this.ensurePass1FboSize(fboW, fboH);
 
     const rawUploadW = swappedSrc ? fboH : fboW;
     const rawUploadH = swappedSrc ? fboW : fboH;
@@ -902,7 +951,7 @@ export class VideoRenderer {
     const bypassAdjustments = opts?.bypassAdjustments ?? false;
     const skipPass1Grading = bypassAdjustments || !hasPass1ColorWork(adjustments, mask);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPass1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target?.fbo ?? this.fboPass1);
     gl.viewport(0, 0, fboW, fboH);
     gl.useProgram(this.pass1Program);
 
@@ -976,7 +1025,8 @@ export class VideoRenderer {
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    if (opts?.runWebKitProbe && this.videoUploadMode === 'probe') {
+    if (opts?.runWebKitProbe && this.videoUploadMode === 'probe' &&
+      (this.isExport || performance.now() >= this.nextWebKitProbeAt)) {
       const isVideoEl =
         typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement;
       const isVideoFrame =
@@ -984,6 +1034,9 @@ export class VideoRenderer {
       const isVideoSourceReady =
         isVideoFrame || (isVideoEl && source.readyState >= 2);
       if (isVideoSourceReady) {
+        // A legitimately black pixel leaves the probe inconclusive. Do not
+        // synchronously read back GPU + canvas pixels on every live frame.
+        this.nextWebKitProbeAt = performance.now() + 500;
         gl.readPixels(fboW >> 1, fboH >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.probePixel);
         if (this.probePixel[0] + this.probePixel[1] + this.probePixel[2] > 2) {
           this.videoUploadMode = 'direct';
@@ -1006,24 +1059,59 @@ export class VideoRenderer {
       }
     }
 
-    return { fboW, fboH, displayW, displayH };
+    return { fboW, fboH, displayW, displayH, texture: target?.texture ?? this.texPass1 };
+  }
+
+  private gradeClipSource(params: RenderFrameParams, transitionSlot?: 0 | 1) {
+    const rotation = params.sourceRotation ?? 0;
+    const swapped = rotation === 90 || rotation === 270;
+    const displayW = swapped ? params.sourceHeight : params.sourceWidth;
+    const displayH = swapped ? params.sourceWidth : params.sourceHeight;
+    const { width, height } = scaleSourceToBounds(displayW, displayH, this.maxShortDim, this.maxLongDim);
+    let target: TransitionSourceFrame | undefined;
+    if (!this.isExport && this.isLivePlaying && transitionSlot !== undefined &&
+      params.sourceFrameId !== undefined && !params.sourceNext) {
+      let entry = this.transitionSourceFrames[transitionSlot];
+      if (entry && sameGradedSource(entry.params, params) &&
+        (params.holdSourceFrame || (entry.width === width && entry.height === height))) {
+        this.reusedTransitionSources++;
+        return { fboW: entry.width, fboH: entry.height, displayW, displayH, texture: entry.texture };
+      }
+      if (!entry) {
+        entry = { fbo: this.createFbo(), texture: this.createLinearTexture(), width: 0, height: 0, params: null };
+        this.transitionSourceFrames[transitionSlot] = entry;
+      }
+      if (entry.width !== width || entry.height !== height) {
+        const gl = this.gl;
+        // Allocate on the input unit that the next pass explicitly replaces.
+        // Leaving the target on a LUT sampler can create framebuffer feedback.
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, entry.texture, 0);
+        entry.width = width;
+        entry.height = height;
+      }
+      target = entry;
+    }
+    const result = this.runPass1Grading(
+      params.source, params.sourceWidth, params.sourceHeight, rotation, params.adjustments,
+      { ...params, runWebKitProbe: true }, target,
+    );
+    if (target) target.params = params;
+    return result;
   }
 
   /**
    * Renders a single clip (Pass 1 + Pass 2) to either a target FBO or the default screen framebuffer.
    */
-  private renderClipToTarget(params: RenderFrameParams, targetFbo: WebGLFramebuffer | null) {
+  private renderClipToTarget(params: RenderFrameParams, targetFbo: WebGLFramebuffer | null, transitionSlot?: 0 | 1) {
     const gl = this.gl;
     const {
-      source,
-      sourceWidth,
-      sourceHeight,
-      sourceRotation = 0,
       adjustments,
       effectPreset = 'none',
       effectPresets,
-      mask,
-      showMaskOverlay = false,
       canvasBackground,
       bgImageSource,
       bypassAdjustments = false,
@@ -1037,31 +1125,16 @@ export class VideoRenderer {
       timeSec,
     } = params;
 
-    const { fboW, fboH, displayW, displayH } = this.runPass1Grading(
-      source,
-      sourceWidth,
-      sourceHeight,
-      sourceRotation,
-      adjustments,
-      {
-        sourceNext: params.sourceNext,
-        sourceFrameId: params.sourceFrameId,
-        interpolationMode: params.interpolationMode,
-        interpolationAlpha: params.interpolationAlpha,
-        mask,
-        showMaskOverlay,
-        bypassAdjustments,
-        runWebKitProbe: true,
-      },
-    );
+    const { fboW, fboH, displayW, displayH, texture } = this.gradeClipSource(params, transitionSlot);
 
     // ---- PASS 2: Canvas Background, Crop, Rotation, Keyframe Zoom/Pan, Effects ----
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(this.pass2Program);
+    gl.bindVertexArray(this.vao);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texPass1);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(this.p2Locs.u_pass1Tex, 0);
     gl.uniform2f(this.p2Locs.u_texelSize, 1 / fboW, 1 / fboH);
 
@@ -1231,6 +1304,7 @@ export class VideoRenderer {
   }
 
   public renderFrame(params: RenderFrameParams, overlays: RenderOverlayParams[] = []) {
+    this.clearTransitionSourceFrames();
     this.preparePreviewSurface();
     const gl = this.gl;
     if (
@@ -1278,8 +1352,8 @@ export class VideoRenderer {
     }
 
     this.ensureScreenFbosSize(this.canvas.width, this.canvas.height);
-    this.renderClipToTarget(paramsA, this.fboScreenA);
-    this.renderClipToTarget(paramsB, this.fboScreenB);
+    this.renderClipToTarget(paramsA, this.fboScreenA, 0);
+    this.renderClipToTarget(paramsB, this.fboScreenB, 1);
 
     const activeOverlays = overlays.filter(
       (o) => o.sourceWidth > 0 && o.sourceHeight > 0 && o.opacity > 0.005,
@@ -1328,6 +1402,12 @@ export class VideoRenderer {
   public dispose() {
     this.uploadCache.clear();
     const gl = this.gl;
+    for (const entry of this.transitionSourceFrames) {
+      if (!entry) continue;
+      gl.deleteTexture(entry.texture);
+      gl.deleteFramebuffer(entry.fbo);
+    }
+    this.transitionSourceFrames = [null, null];
     gl.deleteVertexArray(this.vao);
     gl.deleteBuffer(this.vbo);
     gl.deleteTexture(this.videoTex);

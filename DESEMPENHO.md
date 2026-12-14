@@ -1,10 +1,32 @@
-# Desempenho da edição — 1.20.1
+# Desempenho da edição — 1.20.2
 
 As melhorias tratam trabalho repetido no playback, concorrência de processamento, elementos fora da tela e continuidade entre clipes. Os números abaixo são verificações de lógica/estrutura; não são uma medição de FPS em celular.
 
-Validação da 1.20.1: `npm run check` aprovou 250 testes em 14 arquivos, TypeScript e build de produção. São 11 testes adicionais em relação à 1.20.0. Os cenários de playback exercitam o controlador com eventos e relógios de mídia simulados.
+Validação da 1.20.2: 287 testes em 15 arquivos, TypeScript e build de produção em `npm run check`. São 37 testes adicionais em relação à 1.20.1. Os cenários de playback exercitam o controlador e o renderer com eventos, relógios de mídia e chamadas WebGL simulados. Isso não substitui medir decodificação e apresentação no Safari físico.
 
 O benchmark de CPU abaixo foi executado na rodada 1.19. A validação dos cortes usa o controlador real com eventos de mídia simulados; não exercita o decoder nem as políticas de áudio de um iPhone físico.
+
+## Gravação das pausas nos cortes — 1.20.2
+
+Foi inspecionada a gravação `WhatsApp Video 2026-12-14 at 01.07.28.mp4`, de 18,010 s, 384 × 848. O usuário confirmou que o projeto mistura recortes do mesmo original e arquivos diferentes. A gravação tem timestamps variáveis: seus quadros não permitem atribuir um FPS exato ao editor.
+
+- Na primeira transição, o contador mantém os mesmos pixels de aproximadamente 5,280 a 5,647 s e de 5,878 a 6,378 s da gravação. A prévia ainda muda em parte desse intervalo; isso não comprova um congelamento integral do vídeo.
+- Na troca seguinte, há outro intervalo de aproximadamente 12,668 a 12,968 s sem atualização visível do contador.
+- A primeira troca passa de vídeo direto para GPU e volta ao vídeo direto. O efeito colorido pertence à transição; não foi tratado como corrupção de imagem. O áudio do arquivo não pôde ser ouvido nesta sessão.
+
+As regressões abaixo foram reproduzidas no código. Elas explicam trabalho que pode provocar espera nos cortes, mas não isolam todas as causas da gravação no aparelho.
+
+| Falha ou trabalho repetido | Correção e evidência |
+| --- | --- |
+| rAF atrasado 80 ms jogava fora a entrada já decodificada | Mantém o próximo quadro preparado e compensa a pequena diferença de relógio sem novo seek. Testes falharam antes da correção em saltos no mesmo arquivo e em arquivos diferentes; agora também cobrem velocidades de 0,25× a 4×. Busca explícita, recorte alterado e salto maior continuam reposicionando |
+| Após o corte, o render da transição rebuscava o vídeo de saída enquanto o próximo começava | Conserva na GPU o último quadro de saída apresentado durante a primeira metade. Se não existe cache válido, ou após seek/pausa, usa o tempo exato do parceiro. Não grava no cache uma transição com decoder ainda em seek |
+| Parceiro parado era reenviado e corrigido em cor a cada quadro | Dois buffers de prévia guardam as fontes já corrigidas. Em 60 quadros simulados de transição, os uploads de vídeo passam de 120 para 61 e as chamadas de desenho de 300 para 241. Composição, efeitos animados, máscaras e transformações continuam atualizados. Os buffers são limitados à resolução da prévia e liberados ao descartar o renderer |
+| Alterar apenas música ou salvar o projeto recriava os ajustes visuais | Cache depende dos ajustes visuais, mantendo referências entre mudanças de volume/fade e snapshots. O teste integrado de controlador, renderer e música mantém uma única voz/stream através do corte atrasado, inclusive ao mudar volume/fade |
+| Checagem de upload do WebKit repetia leituras síncronas em cenas escuras | Faz a checagem no preview nativo pausado quando possível; um resultado inconclusivo aguarda 500 ms antes de tentar novamente na prévia. O teste passa de 30 leituras em 30 quadros para uma, preservando a detecção posterior de upload incompatível e o fallback |
+
+A reutilização do quadro de saída só vale para reprodução ao vivo: ela segura o último quadro realmente renderizado antes do corte, que pode preceder o ponto exato de saída por um intervalo de apresentação. Scrub pausado e exportação conservam os tempos exatos. A qualidade adaptativa não força reenviar esse quadro durante a transição. Mudanças de fonte, cor, máscara, rotação ou bypass invalidam o conteúdo correspondente.
+
+Os testes do renderer verificam comandos, estado e liberação de recursos WebGL; não executam shaders em uma GPU real. A exportação mantém seu caminho de resolução e renderização sem esse cache de prévia. Ainda é necessário validar a mesma sequência, com música e Play repetido, no iPhone do relato. Esta rodada não fornece uma nova gravação do aparelho nem comprova sincronia audível.
 
 ## Música simples e segundo Play — 1.20.1
 
@@ -121,7 +143,7 @@ const timeline = document.querySelector('[data-rendered-clips]');
 } });
 ```
 
-A prévia WebGL publica uma amostra por segundo: nível de qualidade, resolução, uploads/reusos e percentis de CPU do render e intervalo do rAF. As amostras de timing usam uma janela fixa de 120 registros. CPU do render não mede diretamente o tempo da GPU; intervalo do rAF não equivale a FPS de vídeo entregue. O caminho de vídeo nativo pode não produzir amostras WebGL novas.
+A prévia WebGL publica uma amostra por segundo: nível de qualidade, resolução, uploads/reusos, reusos de fontes de transição (`reusedTransitionSources`), caminho de upload (`videoUploadMode`) e percentis de CPU do render e intervalo do rAF. As amostras de timing usam uma janela fixa de 120 registros. CPU do render não mede diretamente o tempo da GPU; intervalo do rAF não equivale a FPS de vídeo entregue. O caminho de vídeo nativo pode não produzir amostras WebGL novas.
 
 Para investigar o último corte, inclusive no caminho de vídeo nativo:
 

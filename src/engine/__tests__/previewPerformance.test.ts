@@ -89,6 +89,20 @@ describe('prepared main-track lookup', () => {
 });
 
 describe('preview grade cache', () => {
+  it('preserves graded frames through music-only edits and save snapshots', () => {
+    const project = fixture();
+    const cache = new PreviewAdjustmentCache();
+    const first = cache.get(project.clips[0], project, 4);
+    for (let i = 0; i < 20; i++) {
+      const changed = { ...project, audioClips: [...project.audioClips], updatedAt: i, globalMuted: Boolean(i % 2) };
+      expect(cache.get(project.clips[0], changed, 4)).toBe(first);
+    }
+    const maskChange = { ...project, globalMask: { ...project.globalMask, type: 'radial' as const } };
+    expect(cache.get(project.clips[0], maskChange, 4)).not.toBe(first);
+    const disabled = { ...project, hasGlobalAdjustmentLayer: false };
+    expect(cache.get(project.clips[0], disabled, 4)).toEqual(getEffectiveAdjustmentsAtTime(project.clips[0], disabled, 4));
+  });
+
   it('reuses one merged grade for repeated frames in the same layer window', () => {
     const project = fixture();
     const cache = new PreviewAdjustmentCache();

@@ -746,6 +746,18 @@ export class PlaybackController {
   private mediaMap: Record<string, MediaAsset> = {};
 
   private renderMode: 'hardware' | 'webgl' = 'webgl';
+  private transitionOutgoingFrame: {
+    outgoing: TimelineClip;
+    incoming: TimelineClip;
+    source: TexImageSource;
+    sourceUrl: string | undefined;
+    frameId: number | string;
+  } | null = null;
+
+  private clearTransitionFrame() {
+    this.transitionOutgoingFrame = null;
+    this.renderer?.clearTransitionSourceFrames();
+  }
   private turboMode = false;
   private lastDirectStyleSig = '';
   private modeListeners = new Set<(mode: 'hardware' | 'webgl', turbo: boolean) => void>();
@@ -1087,6 +1099,7 @@ export class PlaybackController {
       previous.canvasBackground !== project.canvasBackground || previous.aspectRatio !== project.aspectRatio;
     this.project = project;
     if (this.previewTimeline.clips !== project?.clips) {
+      this.clearTransitionFrame();
       this.previewTimeline = new PreparedPreviewTimeline(project?.clips ?? []);
       this.upcomingJumpCache.clear();
       this.cancelPausedSeek();
@@ -2057,6 +2070,10 @@ export class PlaybackController {
     return this.upcomingJumpCache.get(currentIndex) ?? null;
   }
 
+  private preparedClipKey(slot: 'A' | 'B', clip: TimelineClip): string {
+    return `${slot}|${clip.id}|${this.mediaMap[clip.mediaId]?.objectUrl}|${getVarispeedClipSignature(clip)}`;
+  }
+
   private preloadNextClip(currentIndex: number, currentClipId: string) {
     if (!this.project) return;
     // After the midpoint both slots still belong to the transition. Before it,
@@ -2073,8 +2090,7 @@ export class PlaybackController {
     const nextClip = jump.clip;
     const standbySlot = this.activeSlot === 'A' ? 'B' : 'A';
     const standbyVideo = this.getStandbyVideo();
-    const asset = this.mediaMap[nextClip.mediaId];
-    const key = `${standbySlot}|${nextClip.id}|${asset?.objectUrl}|${getVarispeedClipSignature(nextClip)}`;
+    const key = this.preparedClipKey(standbySlot, nextClip);
     if (key === this.preparedSourceKey && this.preloadedTargetClipId === nextClip.id) {
       return;
     }
@@ -2291,6 +2307,7 @@ export class PlaybackController {
 
   public pause() {
     if (!this.isPlaying && this.rafId === null) return;
+    this.clearTransitionFrame();
     this.isPlaying = false;
     backgroundMediaWork.setBusy(this, false);
     this.setPlaybackStatus('paused');
@@ -2342,6 +2359,7 @@ export class PlaybackController {
 
   public seek(timeSec: number) {
     if (!this.project) return;
+    this.clearTransitionFrame();
     const total = getTotalProjectDuration(this.project);
     const clamped = Math.max(0, Math.min(total, timeSec));
     this.currentTime = clamped;
@@ -2663,7 +2681,8 @@ export class PlaybackController {
         const standbyLoaded = standbySlot === 'A' ? this.loadedMediaA : this.loadedMediaB;
         if (standbyLoaded === clip.mediaId) {
           wasPrerolledHit =
-            this.prerollingClipId === clip.id || this.preloadedTargetClipId === clip.id;
+            (this.prerollingClipId === clip.id || this.preloadedTargetClipId === clip.id) &&
+            this.preparedSourceKey === this.preparedClipKey(standbySlot, clip);
           this.activeSlot = standbySlot;
           // Unmuting a preroll can pause it under Safari's media policy. Do not
           // let its still-pending muted play request delay the audible restart.
@@ -2791,6 +2810,15 @@ export class PlaybackController {
 
     // Keep video synced without triggering 4K GOP-flush seek storms!
     // Never mid-clip seek for constant-speed decoupled audio (AudioBufferSourceNode already re-syncs for free!).
+    // A late animation frame carries up to 100ms past the cut. Seeking that
+    // small overshoot discards the already decoded entry and stalls both the
+    // video clock and music. Keep the entry and settle its phase below instead.
+    // Explicit seeks, ramps and unprepared/relinked sources still seek exactly.
+    if (switchedClip && wasPrerolledHit && !forceSeek && !clip.speedRamp?.enabled &&
+      !drivenByWebAudio && video.readyState >= 2 && !video.seeking &&
+      Math.abs(video.currentTime - sourceTime) <= 0.1 * targetRate + 0.035) {
+      this.pendingActiveSeek = null;
+    }
     const pendingEntry = this.pendingActiveSeek === clip.id;
     const effectiveSeekTol = pendingEntry ? 0.035 : 0.18;
     const nowPerf = performance.now();
@@ -3476,15 +3504,37 @@ export class PlaybackController {
         this.ensureSlotMedia(slot, tr.incomingClip.mediaId);
       }
 
-      // Hold the partner at the same source time selected by export; preroll
-      // must not move that frame while it participates in the transition.
+      const paramsA = this.buildRenderParamsForClip(
+        tr.outgoingClip, tr.outgoingLocalTime, timeSec, vidA,
+      );
+      const paramsB = this.buildRenderParamsForClip(
+        tr.incomingClip, tr.incomingLocalTime, timeSec, vidB,
+      );
+
+      // After a live cut, keep the last outgoing frame already on the GPU.
+      // Rewinding its native decoder to trimEnd here competes with the incoming
+      // decoder just as it starts. Paused/explicit seeks still use exact times.
+      let heldOutgoing = false;
+      const held = this.transitionOutgoingFrame;
+      if (this.isPlaying && !activeIsOutgoing && paramsA && held &&
+        held.outgoing === tr.outgoingClip && held.incoming === tr.incomingClip &&
+        held.source === paramsA.source && held.sourceUrl === this.mediaMap[tr.outgoingClip.mediaId]?.objectUrl) {
+        const candidate = { ...paramsA, sourceFrameId: held.frameId, holdSourceFrame: true };
+        if (this.renderer.hasTransitionSourceFrame(0, candidate)) {
+          Object.assign(paramsA, candidate);
+          heldOutgoing = true;
+        }
+      }
+
+      // Incoming preroll stays at the entry. A cold transition or paused scrub
+      // without a cached outgoing frame falls back to the exact partner time.
       const partnerClip = activeIsOutgoing ? tr.incomingClip : tr.outgoingClip;
       const partnerTime = activeIsOutgoing ? tr.incomingSourceTime : tr.outgoingSourceTime;
       if (!partnerClip.isFreezeFrame) {
-        standbyVideo.pause();
+        if (!standbyVideo.paused) standbyVideo.pause();
         standbyVideo.muted = true;
         const target = clampSafeSourceSeekTime(partnerTime, partnerClip.sourceDuration);
-        if (standbyVideo.readyState >= 1 && !standbyVideo.seeking &&
+        if (!heldOutgoing && standbyVideo.readyState >= 1 && !standbyVideo.seeking &&
           Math.abs(standbyVideo.currentTime - target) > 0.015) {
           try {
             standbyVideo.currentTime = target;
@@ -3494,20 +3544,9 @@ export class PlaybackController {
         }
       }
 
-      const paramsA = this.buildRenderParamsForClip(
-        tr.outgoingClip,
-        tr.outgoingLocalTime,
-        timeSec,
-        vidA,
-      );
-      const paramsB = this.buildRenderParamsForClip(
-        tr.incomingClip,
-        tr.incomingLocalTime,
-        timeSec,
-        vidB,
-      );
-
-      if (paramsA && paramsB) {
+      const outgoingReady = tr.outgoingClip.isFreezeFrame || heldOutgoing || !vidA.seeking;
+      const incomingReady = tr.incomingClip.isFreezeFrame || !vidB.seeking;
+      if (paramsA && paramsB && outgoingReady && incomingReady) {
         this.renderer.renderTransitionFrame(
           paramsA,
           paramsB,
@@ -3515,6 +3554,12 @@ export class PlaybackController {
           tr.progress,
           overlays,
         );
+        if (this.isPlaying && activeIsOutgoing && !vidA.seeking && paramsA.sourceFrameId !== undefined) {
+          this.transitionOutgoingFrame = {
+            outgoing: tr.outgoingClip, incoming: tr.incomingClip, source: paramsA.source,
+            sourceUrl: this.mediaMap[tr.outgoingClip.mediaId]?.objectUrl, frameId: paramsA.sourceFrameId,
+          };
+        }
         const finishedAt = performance.now();
         this.renderer.recordPreviewTiming(finishedAt - renderStartedAt, this.lastFrameGapMs, finishedAt);
         this.setRenderMode('webgl');
@@ -3522,6 +3567,8 @@ export class PlaybackController {
         this.renderTextOverlayAt(timeSec);
         return;
       }
+    } else if (this.transitionOutgoingFrame) {
+      this.clearTransitionFrame();
     }
 
     const hit = this.previewTimeline.findClip(timeSec);
@@ -3703,6 +3750,10 @@ export class PlaybackController {
         }
       }
 
+      if (!this.isPlaying) {
+        const params = this.buildRenderParamsForClip(hit.clip, hit.localTime, timeSec, activeVideo);
+        if (params) this.renderer.preparePausedSource(params);
+      }
       // Reveal hardware layer ONLY AFTER styles & decoded texture on activeVideo are applied!
       this.setRenderMode('hardware');
       this.visualDirty = false;

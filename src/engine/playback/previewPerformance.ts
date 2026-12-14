@@ -179,14 +179,20 @@ export class PreviewAdjustmentCache {
   private entries = new Map<string, { clip: TimelineClip; value: EffectivePreviewAdjustments }>();
 
   get(clip: TimelineClip, project: Project, time: number): EffectivePreviewAdjustments {
-    if (project !== this.project) {
-      this.project = project;
+    const previous = this.project;
+    // Audio controls and autosave replace Project without changing its grade.
+    // Retain the references used by the GPU cache across those updates.
+    if (!previous || previous.id !== project.id ||
+      previous.adjustmentClips !== project.adjustmentClips ||
+      previous.globalAdjustments !== project.globalAdjustments || previous.globalMask !== project.globalMask ||
+      previous.hasGlobalAdjustmentLayer !== project.hasGlobalAdjustmentLayer) {
       this.entries.clear();
       this.boundaries = (project.adjustmentClips || []).flatMap((layer) => [
         { time: layer.timelineStart - 1e-4, exclusive: false },
         { time: layer.timelineStart + layer.duration + 1e-4, exclusive: true },
       ]).sort((a, b) => a.time - b.time || Number(a.exclusive) - Number(b.exclusive));
     }
+    this.project = project;
     // The evaluator includes both layer endpoints. Enter at >= start, leave at > end.
     let low = 0;
     let high = this.boundaries.length;

@@ -5,6 +5,8 @@ import { createDefaultAudioDucking, createDefaultCanvasBackground, createDefault
 import { createDefaultSpeedRamp } from '../math/speedRamp';
 import { PlaybackController, isContiguousVideoCut } from '../playback/PlaybackController';
 import { settleCutClockOffset } from '../playback/cutPlayback';
+import { VideoRenderer } from '../webgl/VideoRenderer';
+import { createMockWebGLCanvas } from './helpers/mockWebGL';
 
 class FakeMedia extends EventTarget {
   style = {};
@@ -43,6 +45,7 @@ class FakeMedia extends EventTarget {
 }
 
 interface Internals {
+  renderer: VideoRenderer | null;
   videoA: FakeMedia;
   videoB: FakeMedia;
   activeSlot: 'A' | 'B';
@@ -68,6 +71,7 @@ interface Internals {
   syncActiveClipForPlayback(force: boolean): void;
   safePlayVideo(slot: 'A' | 'B', video: FakeMedia, fallback: boolean): void;
   performSeekAndRender(time: number): void;
+  getImageForMedia(id: string): HTMLImageElement | null;
   renderSceneAt(time: number): void;
   tick(time: number): void;
 }
@@ -166,6 +170,18 @@ function setup(
   return { controller, internal, project, media, prepare };
 }
 
+function attachRenderer(internal: Internals) {
+  const renderer = {
+    renderFrame: vi.fn(), renderTransitionFrame: vi.fn(), clearBlack: vi.fn(),
+    shouldRenderPreview: vi.fn(() => true), recordPreviewTiming: vi.fn(),
+    hasTransitionSourceFrame: vi.fn(() => true), clearTransitionSourceFrames: vi.fn(),
+    preparePausedSource: vi.fn(),
+    setLivePlaying: vi.fn(), dispose: vi.fn(),
+  };
+  internal.renderer = renderer as unknown as VideoRenderer;
+  return renderer;
+}
+
 describe('real controller cut scheduling with delayed media events', () => {
   it.each([0, 45])('stages entry %ss on metadata, and marks prepared only after a decoded seek', (entry) => {
     const { internal } = setup([clip('a'), clip('b', 'b', entry), clip('c')]);
@@ -204,6 +220,165 @@ describe('real controller cut scheduling with delayed media events', () => {
     internal.tick(now += 16);
     expect(controller.getTime()).toBeCloseTo(1.018, 3);
     expect(controller.getLastCutDiagnostics()?.firstAdvanceMs).toBe(16);
+  });
+
+  it.each(['shared', 'different'])('keeps a decoded entry after a late frame on a %s source cut', (mediaId) => {
+    const { internal, controller, prepare } = setup([clip('a', 'shared'), clip('b', mediaId, 45)]);
+    prepare();
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(1.08);
+    internal.tick(now += 100);
+    expect(internal.activeSlot).toBe('B');
+    expect(internal.videoB.seeks).toEqual([45]);
+    expect(internal.videoB.seeking).toBe(false);
+    expect(controller.getLastCutDiagnostics()).toMatchObject({ route: 'prepared', seekAtCut: false });
+    const atCut = controller.getTime();
+    internal.videoB.nativeTime(45.02);
+    internal.tick(now += 20);
+    expect(controller.getTime()).toBeGreaterThan(atCut);
+  });
+
+  it.each([0.25, 2, 4])('keeps a late prepared cut at %sx speed', (speed) => {
+    const { internal, prepare } = setup([clip('a'), { ...clip('b', 'b', 45), speed }]);
+    prepare();
+    internal.videoA.nativeTime(1.08);
+    internal.tick(now += 100);
+    expect(internal.videoB.seeks).toEqual([45]);
+    expect(internal.videoB.playbackRate).toBe(speed);
+  });
+
+  it.each(['explicit seek', 'large jump', 'edited trim'])('still seeks a prepared slot on an %s', (kind) => {
+    const { internal, controller, project, media, prepare } = setup();
+    prepare();
+    if (kind === 'edited trim') {
+      const clips = project.clips.map((c) => c.id === 'b' ? { ...c, trimStart: 50, trimEnd: 51 } : c);
+      controller.updateScene({ ...project, clips }, media);
+    }
+    internal.currentTime = kind === 'large jump' ? 1.4 : 1.08;
+    internal.syncActiveClipForPlayback(kind === 'explicit seek');
+    expect(internal.videoB.seeks).toHaveLength(2);
+    expect(internal.videoB.seeks[1]).toBeCloseTo(kind === 'edited trim' ? 50.08 : kind === 'large jump' ? 45.4 : 45.08);
+  });
+
+  it.each(['shared', 'different'])('does not restart both decoders during a rendered %s source transition', (mediaId) => {
+    const a = { ...clip('a', 'shared'), transitionOut: { type: 'glitch' as const, duration: 0.4 } };
+    const { internal, prepare } = setup([a, clip('b', mediaId, 45)]);
+    const renderer = attachRenderer(internal);
+    prepare();
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(0.98);
+    internal.renderSceneAt(0.98);
+    expect(renderer.renderTransitionFrame).toHaveBeenCalledOnce();
+    const lastOutgoingFrame = renderer.renderTransitionFrame.mock.calls[0][0].sourceFrameId;
+    internal.videoA.nativeTime(1.08);
+    internal.tick(now += 100);
+    expect(internal.videoB.seeks).toEqual([45]);
+    expect(internal.videoA.seeks).toEqual([]);
+    expect(renderer.renderTransitionFrame.mock.lastCall?.[0].sourceFrameId).toBe(lastOutgoingFrame);
+    internal.videoB.nativeTime(45.03);
+    internal.tick(now += 30);
+    expect(internal.videoA.seeks).toEqual([]);
+  });
+
+  it('retargets a small trim edit instead of treating it as late-frame overshoot', () => {
+    const { internal, controller, project, media, prepare } = setup();
+    prepare();
+    const clips = project.clips.map((c) => c.id === 'b' ? { ...c, trimStart: 45.08, trimEnd: 46.08 } : c);
+    controller.updateScene({ ...project, clips }, media);
+    internal.currentTime = 1.001;
+    internal.syncActiveClipForPlayback(false);
+    expect(internal.videoB.seeks).toHaveLength(2);
+    expect(internal.videoB.seeks[1]).toBeCloseTo(45.081);
+  });
+
+  it.each(['cold cache', 'paused', 'seek'])('positions the transition partner exactly after %s', (kind) => {
+    const a = { ...clip('a'), transitionOut: { type: 'dissolve' as const, duration: 0.4 } };
+    const { internal, controller, prepare } = setup([a, clip('b', 'b', 45)]);
+    const renderer = attachRenderer(internal);
+    prepare();
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(0.98);
+    internal.renderSceneAt(0.98);
+    internal.videoA.nativeTime(1.08);
+    internal.tick(now += 100);
+    expect(internal.videoA.seeks).toEqual([]);
+    if (kind === 'cold cache') renderer.hasTransitionSourceFrame.mockReturnValue(false);
+    if (kind === 'paused') controller.pause();
+    if (kind === 'seek') {
+      controller.seek(1.1);
+      internal.videoB.decoded();
+    }
+    internal.renderSceneAt(1.1);
+    expect(internal.videoA.seeks).toEqual([1]);
+    expect(renderer.renderTransitionFrame.mock.lastCall?.[0].holdSourceFrame).toBe(true);
+    // No new transition draw using a partner whose exact seek is unfinished.
+    expect(renderer.renderTransitionFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['outgoing', 'incoming'])('renders an %s freeze-frame transition independently of unused decoder state', (side) => {
+    const a = { ...clip('a'), isFreezeFrame: side === 'outgoing',
+      transitionOut: { type: 'dissolve' as const, duration: 0.4 } };
+    const b = { ...clip('b', 'b', 45), isFreezeFrame: side === 'incoming' };
+    const { internal } = setup([a, b]);
+    const renderer = attachRenderer(internal);
+    vi.spyOn(internal, 'getImageForMedia').mockReturnValue({ naturalWidth: 1920, naturalHeight: 1080 } as HTMLImageElement);
+    internal.ensureSlotMedia('B', 'b');
+    internal.videoB.readyState = 2;
+    internal.videoB.nativeTime(45);
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(0.98);
+    if (side === 'outgoing') internal.videoA.seeking = true;
+    else internal.videoB.seeking = true;
+    internal.renderSceneAt(0.98);
+    expect(renderer.renderTransitionFrame).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('keeps music running through the rendered late cut (streaming=%s)', (streaming) => {
+    const a = { ...clip('a'), transitionOut: { type: 'glitch' as const, duration: 0.4 } };
+    const { internal, controller, project, media, prepare } = setup([a, clip('b', 'b', 45)]);
+    vi.stubGlobal('HTMLVideoElement', FakeMedia);
+    vi.stubGlobal('HTMLImageElement', class {});
+    vi.stubGlobal('navigator', { userAgent: 'Chrome', platform: 'Win32', maxTouchPoints: 0 });
+    const { canvas, texImage2D } = createMockWebGLCanvas();
+    const renderer = new VideoRenderer(canvas);
+    renderer.setLivePlaying(true);
+    internal.renderer = renderer;
+    const { ctx, sources } = attachMusic(internal, streaming);
+    internal.currentTime = 0.98;
+    internal.videoA.nativeTime(0.98);
+    ctx.currentTime = 0.98;
+    const music = musicClip();
+    const scene = { ...project, audioClips: [music] };
+    const assets = { ...media, music: { ...media.a, id: 'music', kind: 'audio' as const, objectUrl: 'blob:music' } };
+    controller.updateScene(scene, assets);
+    const stream = internal.audioElements.get('music')?.el;
+    if (streaming) stream!.decoded();
+    prepare();
+    internal.renderSceneAt(0.98);
+    const streamSeekCount = stream?.seeks.length;
+    internal.videoA.nativeTime(1.08);
+    ctx.currentTime = 1.08;
+    stream?.nativeTime(1.08);
+    internal.tick(now += 100);
+    controller.updateScene({ ...scene, audioClips: [{ ...music, volume: 0.4, fadeIn: 2 }] }, assets);
+    internal.videoB.nativeTime(45.03);
+    ctx.currentTime = 1.11;
+    stream?.nativeTime(1.11);
+    internal.tick(now += 30);
+    expect(internal.videoA.seeks).toEqual([]);
+    expect(internal.videoB.seeks).toEqual([45]);
+    expect(texImage2D.mock.calls.filter((call) => call.at(-1) === internal.videoA)).toHaveLength(1);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    if (streaming) {
+      expect(stream!.play).toHaveBeenCalledOnce();
+      expect(stream!.seeks).toHaveLength(streamSeekCount!);
+      expect(stream!.paused).toBe(false);
+    } else {
+      expect(sources).toHaveLength(1);
+      expect(sources[0].stop).not.toHaveBeenCalled();
+    }
+    expect(controller.getTime()).toBeGreaterThan(1.08);
+    renderer.dispose();
   });
 
   it('applies a trimmed entry when metadata arrives after the slot has already changed', () => {
